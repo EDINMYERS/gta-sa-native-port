@@ -31,6 +31,33 @@ namespace ps2_stubs
         uint32_t g_cdStReadTraceCount = 0u;
         CdStreamTimingState g_cdStreamTiming;
 
+        // Diagnostic only: one shared, rate-limited log line for CD read / lookup
+        // failures (sceCdRead, sceCdReadChain, sceCdStRead, sceCdSearchFile).
+        // Logs the first 64 failures process-wide; never changes behavior.
+        std::atomic<uint32_t> g_cdFailureLogCount{0u};
+
+        void logCdFailure(const char *site, const char *reason, uint32_t lbn, uint32_t sectors, const std::string &path = std::string())
+        {
+            const uint32_t n = g_cdFailureLogCount.fetch_add(1u, std::memory_order_relaxed);
+            if (n >= 64u)
+            {
+                return;
+            }
+            std::cerr << "[cd-fail] " << site << " reason=" << reason
+                      << " lsn=0x" << std::hex << lbn << std::dec
+                      << " sectors=" << sectors
+                      << " lastErr=" << g_lastCdError;
+            if (!path.empty())
+            {
+                std::cerr << " path=\"" << sanitizeForLog(path) << "\"";
+            }
+            if (n == 63u)
+            {
+                std::cerr << " (further CD failures suppressed)";
+            }
+            std::cerr << std::endl;
+        }
+
         uint64_t currentCdStreamTick(PS2Runtime *runtime)
         {
             return runtime != nullptr ? runtime->eeScheduler().currentVSyncTick() : 0u;
@@ -310,6 +337,9 @@ namespace ps2_stubs
                               << " a2=0x" << a2 << std::dec << std::endl;
                     ++unresolvedLogCount;
                 }
+                logCdFailure("sceCdRead",
+                             isResolvableCdLbn(a0) ? "host-read-failed" : "lsn-unresolved/out-of-range",
+                             a0, a1);
             }
         }
 
@@ -475,6 +505,7 @@ namespace ps2_stubs
             uint32_t *entry = reinterpret_cast<uint32_t *>(getMemPtr(rdram, chainAddr + (i * 16)));
             if (!entry)
             {
+                logCdFailure("sceCdReadChain", "chain-entry-unmapped", chainAddr + (i * 16), 0u);
                 ok = false;
                 break;
             }
@@ -497,6 +528,9 @@ namespace ps2_stubs
 
             if (!readCdSectors(lbn, sectors, rdram + offset, bytes))
             {
+                logCdFailure("sceCdReadChain",
+                             isResolvableCdLbn(lbn) ? "host-read-failed" : "lsn-unresolved/out-of-range",
+                             lbn, sectors);
                 ok = false;
                 break;
             }
@@ -611,6 +645,7 @@ namespace ps2_stubs
             }
             ++emptyNormalizedCount;
             g_lastCdError = -1;
+            logCdFailure("sceCdSearchFile", "normalized-path-empty", 0u, 0u, path);
             setReturnS32(ctx, 0);
             return;
         }
@@ -640,6 +675,7 @@ namespace ps2_stubs
                           << " (root: " << getCdRootPath().string()
                           << ", repeat=" << samePathFailCount << ")" << std::endl;
             }
+            logCdFailure("sceCdSearchFile", "file-not-found", 0u, 0u, path);
             setReturnS32(ctx, 0);
             return;
         }
@@ -647,6 +683,7 @@ namespace ps2_stubs
         if (!writeCdSearchResult(rdram, fileAddr, path, resolvedEntry))
         {
             g_lastCdError = -1;
+            logCdFailure("sceCdSearchFile", "result-write-failed", resolvedEntry.baseLbn, resolvedEntry.sectors, path);
             setReturnS32(ctx, 0);
             return;
         }
@@ -825,6 +862,7 @@ namespace ps2_stubs
                 if (sectors == 0u)
                 {
                     g_lastCdError = -1;
+                    logCdFailure("sceCdStRead", "zero-sectors(no-data/dest-out-of-range)", g_cdStreamingLbn, remaining);
                     finishCdStRead(rdram, ctx, state, g_lastCdError);
                     return;
                 }
@@ -833,6 +871,9 @@ namespace ps2_stubs
                 const size_t readBytes = static_cast<size_t>(sectors) * kCdSectorSize;
                 if (!readCdSectors(readLbn, sectors, rdram + offset, readBytes))
                 {
+                    logCdFailure("sceCdStRead",
+                                 isResolvableCdLbn(readLbn) ? "host-read-failed" : "lsn-unresolved/out-of-range",
+                                 readLbn, sectors);
                     finishCdStRead(rdram, ctx, state, g_lastCdError);
                     return;
                 }

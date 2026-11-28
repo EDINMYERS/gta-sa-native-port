@@ -820,6 +820,10 @@ bool PS2Runtime::initialize(const char *title)
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
+        // raylib's default exit key is KEY_ESCAPE, which makes WindowShouldClose()
+        // return true when the player presses Esc (games use Esc / Start mappings).
+        // Disable the exit key; the window close button still sets WindowShouldClose().
+        SetExitKey(KEY_NULL);
         SetTargetFPS(60);
         if (m_debugUiInitCallback)
         {
@@ -1258,21 +1262,52 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupOverlayFunction(uint32_t addres
     uint32_t overlayId = 0u;
     std::memcpy(&magic, rdram + (state.start & 0x01FFFFFFu), sizeof(magic));
     std::memcpy(&overlayId, rdram + ((state.start + state.idOffset) & 0x01FFFFFFu), sizeof(overlayId));
+
+    // Diagnostic only: report misses inside the configured overlay window.
+    // Rate-limited to the first 32 misses process-wide. This function is const
+    // and reached from hasFunction(), so the counter is a static atomic.
+    const auto logMiss = [&](const char *reason) {
+        static std::atomic<uint32_t> s_overlayMissLogs{0u};
+        const uint32_t n = s_overlayMissLogs.fetch_add(1u, std::memory_order_relaxed);
+        if (n >= 32u)
+        {
+            return;
+        }
+        const auto missIt = state.tables.find(overlayId);
+        const bool hasTable = missIt != state.tables.end();
+        std::cerr << "[overlay-window] miss pc=0x" << std::hex << address
+                  << " magic=0x" << magic
+                  << " expected=0x" << state.magic
+                  << std::dec << " id=" << overlayId
+                  << " table=" << (hasTable ? "yes" : "no")
+                  << " entries=" << (hasTable ? missIt->second.size() : 0u)
+                  << " reason=" << reason
+                  << (n == 31u ? " (further misses suppressed)" : "")
+                  << std::endl;
+    };
+
     if (magic != state.magic)
     {
+        logMiss("magic-mismatch");
         return nullptr;
     }
 
     const auto tableIt = state.tables.find(overlayId);
     if (tableIt == state.tables.end())
     {
+        logMiss("no-table");
         return nullptr;
     }
 
     const auto &table = tableIt->second;
     const auto it = std::lower_bound(table.begin(), table.end(), address,
                                      [](const OverlayFunctionEntry &e, uint32_t pc) { return e.pc < pc; });
-    return (it != table.end() && it->pc == address) ? it->fn : nullptr;
+    if (it != table.end() && it->pc == address)
+    {
+        return it->fn;
+    }
+    logMiss("no-entry");
+    return nullptr;
 }
 
 const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
