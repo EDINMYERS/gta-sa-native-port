@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <system_error>
 
 namespace ps2x::iop::detail
@@ -19,6 +21,7 @@ namespace ps2x::iop::detail
         constexpr int32_t kEnoent = -2;
         constexpr int32_t kEio = -5;
         constexpr int32_t kEbadf = -9;
+        constexpr int32_t kEnomem = -12;
         constexpr int32_t kEfault = -14;
         constexpr int32_t kEnodev = -19;
         constexpr int32_t kEinval = -22;
@@ -26,10 +29,35 @@ namespace ps2x::iop::detail
         constexpr int32_t kErofs = -30;
 
         // SCE open flags (ioman, not the EE newlib values).
+        constexpr uint32_t kOpenAccessMask = 0x0003u; // RDONLY 1, WRONLY 2, RDWR 3
         constexpr uint32_t kOpenWriteOnly = 0x0002u;
+        constexpr uint32_t kOpenDirectory = 0x0008u;
         constexpr uint32_t kOpenAppend = 0x0100u;
         constexpr uint32_t kOpenCreate = 0x0200u;
         constexpr uint32_t kOpenTruncate = 0x0400u;
+
+        // iop_device_t: name, type, version, desc, ops (+16).
+        constexpr uint32_t kDeviceOpsOffset = 16u;
+        // iop_device_ops_t (old ioman / iomanX share the first 17 slots).
+        constexpr uint32_t kOpFormat = 8u;
+        constexpr uint32_t kOpOpen = 12u;
+        constexpr uint32_t kOpClose = 16u;
+        constexpr uint32_t kOpRead = 20u;
+        constexpr uint32_t kOpWrite = 24u;
+        constexpr uint32_t kOpLseek = 28u;
+        constexpr uint32_t kOpIoctl = 32u;
+        constexpr uint32_t kOpRemove = 36u;
+        constexpr uint32_t kOpMkdir = 40u;
+        constexpr uint32_t kOpRmdir = 44u;
+        constexpr uint32_t kOpDopen = 48u;
+        constexpr uint32_t kOpDclose = 52u;
+        constexpr uint32_t kOpDread = 56u;
+        constexpr uint32_t kOpGetstat = 60u;
+        constexpr uint32_t kOpChstat = 64u;
+        // iop_file_t: mode, unit, device, privdata (16 bytes); padded for iomanX's extra fields.
+        constexpr uint32_t kFileStructSize = 32u;
+
+        constexpr size_t kMaxFailureLogs = 64u;
 
         // fd 0..2 belong to the tty that stdio opens at boot.
         constexpr int32_t kFirstFileDescriptor = 3;
@@ -66,10 +94,177 @@ namespace ps2x::iop::detail
     {
     }
 
+    IopIoman::~IopIoman()
+    {
+        closeAllFiles();
+    }
+
     void IopIoman::reset()
     {
         m_devices.clear();
         closeAllFiles();
+    }
+
+    const IopIoman::Device *IopIoman::findGuestDevice(const std::string &path, uint32_t &unit, size_t &colon) const
+    {
+        unit = 0u;
+        colon = path.find(':');
+        if (colon == std::string::npos || colon == 0u || m_devices.empty())
+            return nullptr;
+
+        // "mc0:" -> device "mc", unit 0; ioman strips the trailing unit digits.
+        size_t nameEnd = colon;
+        while (nameEnd > 0u && path[nameEnd - 1u] >= '0' && path[nameEnd - 1u] <= '9')
+            --nameEnd;
+        if (nameEnd == 0u)
+            return nullptr;
+        for (size_t i = nameEnd; i < colon; ++i)
+            unit = unit * 10u + static_cast<uint32_t>(path[i] - '0');
+
+        const std::string deviceName = path.substr(0u, nameEnd);
+        const auto device = std::find_if(
+            m_devices.begin(), m_devices.end(),
+            [&](const Device &candidate)
+            { return candidate.name == deviceName; });
+        return device != m_devices.end() ? &*device : nullptr;
+    }
+
+    uint32_t IopIoman::deviceOperation(uint32_t deviceAddress, uint32_t offset) const
+    {
+        const uint32_t operations = m_memory.read32(deviceAddress + kDeviceOpsOffset);
+        return operations != 0u ? m_memory.read32(operations + offset) : 0u;
+    }
+
+    int32_t IopIoman::nextDescriptor() const
+    {
+        int32_t fd = kFirstFileDescriptor;
+        while (m_files.count(fd) != 0u || m_guestFiles.count(fd) != 0u)
+            ++fd;
+        return fd;
+    }
+
+    bool IopIoman::guestPathOperation(uint16_t ordinal, uint32_t nameAddress, uint32_t a1, uint32_t a2,
+                                      IopGuestExecutor &executor, int32_t &result)
+    {
+        if (nameAddress == 0u || m_devices.empty())
+            return false;
+        const std::string name = m_memory.readString(nameAddress, kMaxPathLength);
+        uint32_t unit = 0u;
+        size_t colon = 0u;
+        const Device *device = findGuestDevice(name, unit, colon);
+        if (!device)
+            return false;
+
+        uint32_t offset = 0u;
+        uint32_t mode = 0u;
+        switch (ordinal)
+        {
+        case 4:
+            offset = kOpOpen;
+            mode = a1;
+            break;
+        case 10:
+            offset = kOpRemove;
+            break;
+        case 11:
+            offset = kOpMkdir;
+            break;
+        case 12:
+            offset = kOpRmdir;
+            break;
+        case 13:
+            offset = kOpDopen;
+            mode = kOpenDirectory;
+            break;
+        case 16:
+            offset = kOpGetstat;
+            break;
+        case 17:
+            offset = kOpChstat;
+            break;
+        case 18:
+            offset = kOpFormat;
+            break;
+        default:
+            return false;
+        }
+
+        const uint32_t function = deviceOperation(device->address, offset);
+        if (function == 0u)
+        {
+            result = kEnodev;
+            return true;
+        }
+        const bool opensDescriptor = ordinal == 4 || ordinal == 13;
+        if (opensDescriptor && m_files.size() + m_guestFiles.size() >= kMaxOpenFiles)
+        {
+            result = kEmfile;
+            return true;
+        }
+
+        const uint32_t file = m_memory.allocate(kFileStructSize, 16u);
+        if (file == 0u || !m_memory.zeroRam(file, kFileStructSize))
+        {
+            result = kEnomem;
+            return true;
+        }
+        m_memory.write32(file + 0u, mode);
+        m_memory.write32(file + 4u, unit);
+        m_memory.write32(file + 8u, device->address);
+
+        // Drivers see the path after "dev<unit>:"; format gets the full device string.
+        const uint32_t subPath = nameAddress + static_cast<uint32_t>(colon) + 1u;
+        const uint32_t deviceAddress = device->address;
+        const uint32_t gp = device->gp;
+        const uint32_t pathArgument = ordinal == 18 ? nameAddress : subPath;
+        // open(file, name, flags, mode), getstat(file, name, stat), chstat(file, name, stat, mask), others (file, name).
+        result = static_cast<int32_t>(executor.executeGuestFunction(function, file, pathArgument, a1, a2, gp));
+
+        if (opensDescriptor && result >= 0)
+        {
+            const int32_t fd = nextDescriptor();
+            m_guestFiles[fd] = {deviceAddress, gp, file};
+            result = fd;
+            return true;
+        }
+        (void)m_memory.freeAllocation(file);
+        return true;
+    }
+
+    bool IopIoman::guestFileOperation(int32_t fd, uint32_t offset, uint32_t a1, uint32_t a2,
+                                      IopGuestExecutor &executor, int32_t &result)
+    {
+        const auto found = m_guestFiles.find(fd);
+        if (found == m_guestFiles.end())
+            return false;
+
+        const GuestFile file = found->second;
+        const uint32_t function = deviceOperation(file.device, offset);
+        result = function != 0u
+                     ? static_cast<int32_t>(executor.executeGuestFunction(function, file.file, a1, a2, 0u, file.gp))
+                     : kEnodev;
+
+        if (offset == kOpClose || offset == kOpDclose)
+        {
+            // The descriptor is released even if the driver reports an error, as ioman does.
+            m_guestFiles.erase(fd);
+            (void)m_memory.freeAllocation(file.file);
+        }
+        return true;
+    }
+
+    void IopIoman::logPathFailure(const char *operation, const std::string &guestPath, int32_t error)
+    {
+        if (!m_host || m_loggedFailures.size() >= kMaxFailureLogs)
+            return;
+        if (!m_loggedFailures.insert(std::string(operation) + '|' + guestPath).second)
+            return;
+        const std::string translated = m_host->translateGuestPath(guestPath);
+        // A failed open is worth a warning; getstat is often just a probe.
+        const LogLevel level = std::string_view(operation) == "open" ? LogLevel::Warning : LogLevel::Info;
+        m_host->log(level, "[IOP ioman] " + std::string(operation) + " failed path=" + guestPath +
+                                           " host=" + (translated.empty() ? std::string("<none>") : translated) +
+                                           " err=" + std::to_string(error));
     }
 
     void IopIoman::closeAllFiles()
@@ -83,6 +278,8 @@ namespace ps2x::iop::detail
             }
         }
         m_files.clear();
+        // Guest iop_file_t blocks live in IOP RAM, which the emulator resets on its own; drivers are not called.
+        m_guestFiles.clear();
     }
 
     uint64_t IopIoman::openHostFile(const std::string &guestPath, uint64_t &size)
@@ -116,20 +313,32 @@ namespace ps2x::iop::detail
             return kEnoent;
         if (!m_host)
             return kEnodev;
-        if ((flags & (kOpenWriteOnly | kOpenAppend | kOpenCreate | kOpenTruncate)) != 0u)
-            return writeError(name);
-        if (m_files.size() >= kMaxOpenFiles)
+
+        const bool readOnlyDevice = isReadOnlyDevice(name);
+        constexpr uint32_t kModifyFlags = kOpenAppend | kOpenCreate | kOpenTruncate;
+        // cdfs ignores the write bit of RDWR, so only write-only and modifying opens fail there.
+        const bool rejected = readOnlyDevice
+                                  ? (flags & kModifyFlags) != 0u || (flags & kOpenAccessMask) == kOpenWriteOnly
+                                  : (flags & (kOpenWriteOnly | kModifyFlags)) != 0u;
+        if (rejected)
+        {
+            const int32_t error = writeError(name);
+            logPathFailure("open", name, error);
+            return error;
+        }
+        if (m_files.size() + m_guestFiles.size() >= kMaxOpenFiles)
             return kEmfile;
 
         uint64_t size = 0u;
         const uint64_t handle = openHostFile(name, size);
         if (handle == 0u)
+        {
+            logPathFailure("open", name, kEnoent);
             return kEnoent;
+        }
 
-        int32_t fd = kFirstFileDescriptor;
-        while (m_files.count(fd) != 0u)
-            ++fd;
-        m_files[fd] = {handle, size, 0u};
+        const int32_t fd = nextDescriptor();
+        m_files[fd] = {handle, size, 0u, readOnlyDevice};
         return fd;
     }
 
@@ -170,8 +379,9 @@ namespace ps2x::iop::detail
     int32_t IopIoman::writeFile(int32_t fd, uint32_t buffer, uint32_t size)
     {
         // Every file this bridge opens is read-only; stdout/stderr text goes to the host log.
-        if (m_files.count(fd) != 0u)
-            return kEbadf;
+        const auto found = m_files.find(fd);
+        if (found != m_files.end())
+            return found->second.readOnlyDevice ? kErofs : kEbadf;
         if ((fd == 1 || fd == 2) && m_host)
         {
             std::string text;
@@ -239,7 +449,10 @@ namespace ps2x::iop::detail
             const std::string translated = m_host->translateGuestPath(name);
             std::error_code error;
             if (translated.empty() || !std::filesystem::is_directory(std::filesystem::path(translated), error))
+            {
+                logPathFailure("getstat", name, kEnoent);
                 return kEnoent;
+            }
             mode = kStatModeDirectory | kStatModeReadable;
         }
 
@@ -269,6 +482,48 @@ namespace ps2x::iop::detail
         {
             setResult(nameAddress != 0u ? writeError(m_memory.readString(nameAddress, kMaxPathLength)) : kEinval);
         };
+
+        // Paths on a device an IRX registered with AddDrv (e.g. "mc" from MCMAN) go to that driver, not the host.
+        int32_t guestResult = 0;
+        switch (ordinal)
+        {
+        case 4:
+        case 10:
+        case 11:
+        case 12:
+        case 13:
+        case 16:
+        case 17:
+        case 18:
+            if (guestPathOperation(ordinal, a0, a1, a2, executor, guestResult))
+            {
+                setResult(guestResult);
+                return true;
+            }
+            break;
+        case 5:
+        case 6:
+        case 7:
+        case 8:
+        case 9:
+        case 14:
+        case 15:
+        {
+            static constexpr uint32_t kDescriptorOps[] = {kOpClose, kOpRead, kOpWrite, kOpLseek, kOpIoctl,
+                                                          0u, 0u, 0u, 0u, kOpDclose, kOpDread};
+            // close(file), read/write(file, buf, size), lseek(file, offset, whence), ioctl(file, cmd, arg),
+            // dclose(file), dread(file, dirent).
+            if (guestFileOperation(static_cast<int32_t>(a0), kDescriptorOps[ordinal - 5u], a1, a2, executor,
+                                   guestResult))
+            {
+                setResult(guestResult);
+                return true;
+            }
+            break;
+        }
+        default:
+            break;
+        }
 
         switch (ordinal)
         {
@@ -367,9 +622,22 @@ namespace ps2x::iop::detail
 
             const uint32_t operations = m_memory.read32(device->address + 16u);
             const uint32_t deinit = operations != 0u ? m_memory.read32(operations + 4u) : 0u;
-            if (deinit != 0u)
-                (void)executor.executeGuestFunction(deinit, device->address, 0u, 0u, 0u, device->gp);
+            const uint32_t deviceAddress = device->address;
+            const uint32_t gp = device->gp;
             m_devices.erase(device);
+            // Descriptors left open on the removed driver must not call into it again.
+            for (auto file = m_guestFiles.begin(); file != m_guestFiles.end();)
+            {
+                if (file->second.device != deviceAddress)
+                {
+                    ++file;
+                    continue;
+                }
+                (void)m_memory.freeAllocation(file->second.file);
+                file = m_guestFiles.erase(file);
+            }
+            if (deinit != 0u)
+                (void)executor.executeGuestFunction(deinit, deviceAddress, 0u, 0u, 0u, gp);
             setV0(0u);
             return true;
         }
