@@ -23,6 +23,14 @@ namespace
     constexpr uint16_t PAD_L1 = 0x0400u;
     constexpr uint16_t PAD_R2 = 0x0200u;
     constexpr uint16_t PAD_L2 = 0x0100u;
+
+    // Keyboard digital axis -> PS2 stick byte (full deflection, opposite keys cancel to centre).
+    uint8_t keyAxis(bool negative, bool positive)
+    {
+        if (negative == positive)
+            return kPadStickCenter;
+        return negative ? 0x00u : 0xFFu;
+    }
 }
 
 bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
@@ -87,36 +95,63 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         data[4] = static_cast<uint8_t>(128 + rx * 127);
         data[5] = static_cast<uint8_t>(128 + ry * 127);
     }
-    else
+
+    // Keyboard is always read; its buttons are OR'd with the gamepad's.
+    //   D-pad    : Arrow keys or W/A/S/D
+    //   Cross    : X or Space          Circle   : C (Esc is intentionally not mapped)
+    //   Square   : Z or Numpad 0       Triangle : V or Numpad 1
+    //   L1 / R1  : Q / E               L2 / R2  : Left Shift / Right Shift
+    //   L3 / R3  : F / R               Start    : Enter      Select : Tab
+    // With no gamepad connected, W/A/S/D also drive the left stick and the arrow keys
+    // the right stick (0x00/0xFF extremes, centre 0x80). D-pad bits are unaffected.
+    const bool kUp = IsKeyDown(KEY_UP);
+    const bool kDown = IsKeyDown(KEY_DOWN);
+    const bool kLeft = IsKeyDown(KEY_LEFT);
+    const bool kRight = IsKeyDown(KEY_RIGHT);
+    const bool kW = IsKeyDown(KEY_W);
+    const bool kS = IsKeyDown(KEY_S);
+    const bool kA = IsKeyDown(KEY_A);
+    const bool kD = IsKeyDown(KEY_D);
+
+    if (kUp || kW)
+        clearBit(PAD_UP);
+    if (kDown || kS)
+        clearBit(PAD_DOWN);
+    if (kLeft || kA)
+        clearBit(PAD_LEFT);
+    if (kRight || kD)
+        clearBit(PAD_RIGHT);
+    if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
+        clearBit(PAD_CROSS);
+    if (IsKeyDown(KEY_C))
+        clearBit(PAD_CIRCLE);
+    if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
+        clearBit(PAD_SQUARE);
+    if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
+        clearBit(PAD_TRIANGLE);
+    if (IsKeyDown(KEY_Q))
+        clearBit(PAD_L1);
+    if (IsKeyDown(KEY_E))
+        clearBit(PAD_R1);
+    if (IsKeyDown(KEY_LEFT_SHIFT))
+        clearBit(PAD_L2);
+    if (IsKeyDown(KEY_RIGHT_SHIFT))
+        clearBit(PAD_R2);
+    if (IsKeyDown(KEY_F))
+        clearBit(PAD_L3);
+    if (IsKeyDown(KEY_R))
+        clearBit(PAD_R3);
+    if (IsKeyDown(KEY_ENTER))
+        clearBit(PAD_START);
+    if (IsKeyDown(KEY_TAB))
+        clearBit(PAD_SELECT);
+
+    if (!useGamepad)
     {
-        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
-            clearBit(PAD_UP);
-        if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
-            clearBit(PAD_DOWN);
-        if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
-            clearBit(PAD_LEFT);
-        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
-            clearBit(PAD_RIGHT);
-        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
-            clearBit(PAD_CROSS);
-        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
-            clearBit(PAD_CIRCLE);
-        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
-            clearBit(PAD_SQUARE);
-        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
-            clearBit(PAD_TRIANGLE);
-        if (IsKeyDown(KEY_Q))
-            clearBit(PAD_L1);
-        if (IsKeyDown(KEY_E))
-            clearBit(PAD_R1);
-        if (IsKeyDown(KEY_LEFT_SHIFT))
-            clearBit(PAD_L2);
-        if (IsKeyDown(KEY_RIGHT_SHIFT))
-            clearBit(PAD_R2);
-        if (IsKeyDown(KEY_ENTER))
-            clearBit(PAD_START);
-        if (IsKeyDown(KEY_TAB))
-            clearBit(PAD_SELECT);
+        data[6] = keyAxis(kA, kD);        // left stick X
+        data[7] = keyAxis(kW, kS);        // left stick Y (up = 0x00)
+        data[4] = keyAxis(kLeft, kRight); // right stick X
+        data[5] = keyAxis(kUp, kDown);    // right stick Y (up = 0x00)
     }
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);
