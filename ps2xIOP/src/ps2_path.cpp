@@ -60,6 +60,14 @@ namespace ps2x::iop
             result.deviceName = "cdrom0";
             prefixLength = 7u;
         }
+        else if (lower.rfind("cdrom1:", 0u) == 0u)
+        {
+            // Dual-layer DVD games address the second layer as cdrom1:. A host-side disc
+            // folder/image is one continuous space, so treat it as the same CD device.
+            result.device = Ps2PathDevice::Cdrom;
+            result.deviceName = "cdrom0";
+            prefixLength = 7u;
+        }
         else if (lower.rfind("cdrom:", 0u) == 0u)
         {
             result.device = Ps2PathDevice::Cdrom;

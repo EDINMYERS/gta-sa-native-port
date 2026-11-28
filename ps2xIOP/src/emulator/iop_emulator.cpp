@@ -110,7 +110,7 @@ namespace ps2x::iop::detail
               intrman(memory),
               dmacman(memory),
               timrman(),
-              ioman(memory),
+              ioman(host, memory),
               cpuCore(memory),
               imports(memory),
               loadcore(memory, imports)

@@ -339,6 +339,18 @@ public:
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
+
+    // Code overlays that share one guest address range (e.g. Metrowerks MWo3 .NM files).
+    // Calls into [start, end) are resolved against the table of the overlay whose id is
+    // currently stored in guest RAM at start + idOffset (only if the u32 at start == magic).
+    struct OverlayFunctionEntry
+    {
+        uint32_t pc;
+        RecompiledFunction fn;
+    };
+    void configureOverlayWindow(uint32_t start, uint32_t end, uint32_t magic, uint32_t idOffset);
+    void registerOverlayTable(uint32_t overlayId, const OverlayFunctionEntry *entries, size_t count);
+    RecompiledFunction lookupOverlayFunction(uint32_t address) const;
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,
                              uint32_t targetPc,

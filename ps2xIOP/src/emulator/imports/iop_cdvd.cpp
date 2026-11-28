@@ -281,6 +281,26 @@ namespace ps2x::iop::detail
                 cpu.gpr[2] = kCdvdReadyComplete;
                 return true;
 
+            case 14: // sceCdTrayReq(mode, u32 *traychk): the host disc never changes.
+                if (a1 != 0u)
+                    memory.write32(a1, 0u);
+                cpu.gpr[2] = 1u;
+                return true;
+
+            case 83: // sceCdReadDvdDualInfo(int *on_dual, u32 *layer1_start)
+                // The host image is one continuous LSN space: report a single-layer disc.
+                if (a0 != 0u)
+                    memory.write32(a0, 0u);
+                if (a1 != 0u)
+                    memory.write32(a1, 0u);
+                cpu.gpr[2] = 1u;
+                return true;
+
+            case 84: // sceCdLayerSearchFile(sceCdlFILE *fp, const char *name, int layer)
+                // Single continuous layer: same lookup as sceCdSearchFile.
+                cpu.gpr[2] = searchFile(a0, a1) ? 1u : 0u;
+                return true;
+
             case 24: // sceCdReadClock
                 cpu.gpr[2] = readClock(a0) ? 1u : 0u;
                 return true;
