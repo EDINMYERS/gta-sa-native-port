@@ -1631,6 +1631,57 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
     const uint32_t mode = (chcr >> 2u) & 0x3u;
     if (mode == 1u && channelBase == kSprToChannel)
         return processToScratchpadChain(chcr);
+    if (mode == 1u && channelBase == kSprFromChannel)
+    {
+    // fromSPR destination chain: each tag is read from scratchpad and names where its data goes.
+    // ids: 0 = cnts (cnt + stall-address update), 1 = cnt, 7 = end.
+    
+    uint32_t sadr = m_ioRegisters[kSprFromChannel + 0x80u] & 0x3FF0u;
+    uint32_t madr = m_ioRegisters[kSprFromChannel + 0x10u];
+    const bool tagInterrupts = (chcr & (1u << 7)) != 0u;
+
+    for (int tags = 0; tags < 65536; ++tags)
+    {
+        uint64_t tag = 0;
+        std::memcpy(&tag, m_scratchpad + sadr, sizeof(tag));
+        sadr = (sadr + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
+        const uint32_t qwc = static_cast<uint32_t>(tag & 0xFFFFu);
+        const uint32_t id = static_cast<uint32_t>((tag >> 28u) & 0x7u);
+        madr = static_cast<uint32_t>(tag >> 32u) & 0x7FFFFFF0u;
+
+        uint32_t mainOffset = 0u;
+        try
+        {
+            mainOffset = translateAddress(madr);
+        }
+        catch (const std::exception &)
+        {
+            break;
+        }
+        const uint32_t bytes = qwc * 16u;
+        if (mainOffset > PS2_RAM_SIZE || bytes > PS2_RAM_SIZE - mainOffset)
+            break;
+        for (uint32_t copied = 0u; copied < bytes; copied += 16u)
+        {
+            std::memcpy(m_rdram + mainOffset + copied, m_scratchpad + sadr, 16u);
+            sadr = (sadr + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
+        }
+        if (bytes != 0u)
+            markModified(mainOffset, bytes);
+        madr += bytes;
+        if (id == 0u)
+            advanceDmaStallAddress(kStallSourceFromSpr, mainOffset + bytes);
+
+        if (id == 7u || (id != 0u && id != 1u) || (tagInterrupts && ((tag >> 31u) & 1u) != 0u))
+            break;
+    }
+
+    m_ioRegisters[kSprFromChannel + 0x10u] = madr;
+    m_ioRegisters[kSprFromChannel + 0x20u] = 0u;
+    m_ioRegisters[kSprFromChannel + 0x80u] = sadr;
+    completeDmacChannel(kSprFromChannel, 8u);
+    return true;
+    }
     if (mode != 0u)
         return false;
 
@@ -1784,6 +1835,15 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
             madr = tadr + 16u;
             end = true;
             break;
+        }
+
+        // CHCR.TTE: the tag qword itself is transferred to scratchpad ahead of its data. GTA SA's
+        // RpAnimBlendClumpUpdateAnimations (0x102930) relies on this: it later sends the same block back
+        // with fromSPR destination chain, reusing those tags (with patched ids) as destination tags.
+        if ((chcr & (1u << 6)) != 0u)
+        {
+            std::memcpy(m_scratchpad + sadr, tagBytes.data(), 16u);
+            sadr = (sadr + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
         }
 
         std::vector<uint8_t> data;
