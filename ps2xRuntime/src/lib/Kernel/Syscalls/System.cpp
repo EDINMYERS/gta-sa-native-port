@@ -534,8 +534,15 @@ namespace ps2_syscalls
         if (stack != 0u && stackSize != 0u && stackSize < PS2_RAM_SIZE)
         {
             // crt0 often places the main stack in the top of RAM, where callback stacks are carved from.
-            const uint32_t stackBase = stack == 0xFFFFFFFFu ? PS2_RAM_SIZE - stackSize : stack;
-            runtime->excludeAsyncCallbackStackRange(stackBase, stackBase + stackSize);
+            // With stack == -1 the initial sp above is PS2_RAM_SIZE - stackSize and the stack grows DOWN
+            // from it, so the memory in use is [sp - stackSize, sp). Excluding only [sp, RAM end) let
+            // callback stacks be carved directly below sp, over the main thread's frames (GTA SA: a
+            // saved $ra became 0 once VSync/interrupt callbacks started running).
+            const uint32_t stackBase = stack == 0xFFFFFFFFu
+                                           ? (sp > stackSize ? sp - stackSize : 0u)
+                                           : stack;
+            const uint32_t stackEnd = stack == 0xFFFFFFFFu ? PS2_RAM_SIZE : stack + stackSize;
+            runtime->excludeAsyncCallbackStackRange(stackBase, stackEnd);
         }
         setReturnU32(ctx, sp);
     }
