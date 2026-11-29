@@ -184,13 +184,24 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
             return -1;
         }
 
-        FILE *stream = std::fopen(hostPath.string().c_str(), hostMode(flags));
+        // Wide-char open on Windows: mc0: may live under a non-ASCII / OneDrive Documents folder.
+        const auto openStream = [&hostPath](const char *mode) -> FILE *
+        {
+#if defined(_WIN32)
+            const std::string narrowMode(mode);
+            const std::wstring wideMode(narrowMode.begin(), narrowMode.end());
+            return ::_wfopen(hostPath.c_str(), wideMode.c_str());
+#else
+            return std::fopen(hostPath.string().c_str(), mode);
+#endif
+        };
+        FILE *stream = openStream(hostMode(flags));
         const uint32_t access = flags & PS2_FIO_O_RDWR;
         if (!stream && !exists && (flags & PS2_FIO_O_CREAT) != 0u &&
             access == PS2_FIO_O_RDWR &&
             (flags & (PS2_FIO_O_TRUNC | PS2_FIO_O_APPEND)) == 0u)
         {
-            stream = std::fopen(hostPath.string().c_str(), "w+b");
+            stream = openStream("w+b");
         }
         if (!stream)
             return -1;

@@ -275,19 +275,32 @@ void PS2IopHostAdapter::audioOutput(const int16_t *samples, size_t frames)
 std::string PS2IopHostAdapter::hostPath(ps2x::iop::HostPathKind kind) const
 {
     const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
+    // path::string() throws on Windows when the path (e.g. a non-ASCII Documents folder used as the
+    // memory card root) has no ANSI code page mapping. The IOP API is narrow-only, so report "no path".
+    const auto narrow = [](const std::filesystem::path &path) -> std::string
+    {
+        try
+        {
+            return path.string();
+        }
+        catch (...)
+        {
+            return {};
+        }
+    };
     switch (kind)
     {
     case ps2x::iop::HostPathKind::CdRoot:
-        return paths.cdRoot.string();
+        return narrow(paths.cdRoot);
     case ps2x::iop::HostPathKind::CdImage:
-        return paths.cdImage.string();
+        return narrow(paths.cdImage);
     case ps2x::iop::HostPathKind::HostRoot:
-        return paths.hostRoot.string();
+        return narrow(paths.hostRoot);
     case ps2x::iop::HostPathKind::MemoryCardRoot:
-        return paths.mcRoot.string();
+        return narrow(paths.mcRoot);
     case ps2x::iop::HostPathKind::ElfDirectory:
     default:
-        return paths.elfDirectory.string();
+        return narrow(paths.elfDirectory);
     }
 }
 
@@ -298,7 +311,14 @@ std::string PS2IopHostAdapter::translateGuestPath(std::string_view path) const
     std::filesystem::path hostPath;
     if (!m_runtime.vfs().resolveHostPath(path, mounts, hostPath))
         return {};
-    return hostPath.string();
+    try
+    {
+        return hostPath.string();
+    }
+    catch (...)
+    {
+        return {};
+    }
 }
 
 uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)

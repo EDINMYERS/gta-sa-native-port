@@ -7,6 +7,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_mc_root.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -341,7 +342,7 @@ namespace
             defaults.elfDirectory = ec ? std::filesystem::path(".") : cwd.lexically_normal();
             defaults.hostRoot = defaults.elfDirectory;
             defaults.cdRoot = defaults.elfDirectory;
-            defaults.mcRoot = defaults.elfDirectory / "mc0";
+            defaults.mcRoot = ps2_mc_root::resolve(defaults.elfDirectory / "mc0").path;
             return defaults;
         }();
 
@@ -1131,7 +1132,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
     }
     if (normalized.mcRoot.empty())
     {
-        normalized.mcRoot = normalized.elfDirectory / "mc0";
+        normalized.mcRoot = ps2_mc_root::resolve(normalized.elfDirectory / "mc0").path;
     }
 
     runtimeIoPaths() = normalized;
@@ -1150,7 +1151,11 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
     {
         paths.hostRoot = paths.elfDirectory;
         paths.cdRoot = paths.elfDirectory;
-        paths.mcRoot = paths.elfDirectory / "mc0";
+        // PS2X_MC0_DIR > <Documents>\GTA San Andreas User Files\PS2 > <ELF dir>\mc0 (see runtime/ps2_mc_root.h).
+        const ps2_mc_root::Resolution mc = ps2_mc_root::resolve(paths.elfDirectory / "mc0");
+        paths.mcRoot = mc.path;
+        std::cerr << "[mc] mc0 = " << ps2_mc_root::displayString(mc.path)
+                  << " (" << ps2_mc_root::sourceName(mc.source) << ")" << std::endl;
     }
 
     setIoPaths(paths);

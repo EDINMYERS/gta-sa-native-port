@@ -1,5 +1,6 @@
 #include "MiniTest.h"
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 
 void register_code_generator_tests();
@@ -24,6 +25,19 @@ void reset_ps2_test_function_table();
 
 int main()
 {
+    // Keep the emulated memory card out of the user's Documents folder: tests that start MCSERV or
+    // call sceMcInit before setting IoPaths would otherwise create <Documents>\GTA San Andreas User Files\PS2.
+    if (!std::getenv("PS2X_MC0_DIR"))
+    {
+        std::error_code ec;
+        const std::filesystem::path card = std::filesystem::temp_directory_path(ec) / "ps2x_tests_mc0";
+#if defined(_WIN32)
+        _wputenv_s(L"PS2X_MC0_DIR", card.wstring().c_str());
+#else
+        setenv("PS2X_MC0_DIR", card.c_str(), 1);
+#endif
+    }
+
     MiniTest::BeforeEach(reset_ps2_test_function_table);
 
     register_code_generator_tests();

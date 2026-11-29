@@ -2,9 +2,11 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "runtime/ps2_mc_root.h"
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -599,7 +601,7 @@ void register_ps2_runtime_io_tests()
                      "sceMcGetDir file entries should carry the closed-file attribute");
         });
 
-        tc.Run("sceMcGetInfo reports formatted and unformatted states", [](TestCase &t)
+        tc.Run("sceMcGetInfo: mc0 always present and formatted, mc1 never present", [](TestCase &t)
         {
             TestContext test;
 
@@ -607,20 +609,30 @@ void register_ps2_runtime_io_tests()
             constexpr uint32_t freeAddr = GUEST_BUFFER_AREA_START + 0x904;
             constexpr uint32_t formatAddr = GUEST_BUFFER_AREA_START + 0x908;
 
-            clearContext(test.ctx);
-            setRegU32(test.ctx, 4, 0u);
-            setRegU32(test.ctx, 5, 0u);
-            setRegU32(test.ctx, 6, typeAddr);
-            setRegU32(test.ctx, 7, freeAddr);
-            // EE n32 ABI: the fifth argument travels in $t0
-            setRegU32(test.ctx, 8, formatAddr);
-            ps2_stubs::sceMcGetInfo(test.rdram.data(), &test.ctx, nullptr);
+            const auto getInfo = [&](uint32_t port)
+            {
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, port);
+                setRegU32(test.ctx, 5, 0u);
+                setRegU32(test.ctx, 6, typeAddr);
+                setRegU32(test.ctx, 7, freeAddr);
+                // EE n32 ABI: the fifth argument travels in $t0
+                setRegU32(test.ctx, 8, formatAddr);
+                ps2_stubs::sceMcGetInfo(test.rdram.data(), &test.ctx, nullptr);
+            };
 
+            getInfo(0u);
             int32_t cmd = 0;
             t.Equals(syncMc(test.rdram, &cmd), 0, "formatted cards should report success through sceMcSync");
             t.Equals(cmd, 0x01, "sceMcSync should report GETINFO as the last command");
             t.Equals(readGuestS32(test.rdram.data(), typeAddr), 2, "sceMcGetInfo should report a PS2 memory card");
             t.Equals(readGuestS32(test.rdram.data(), formatAddr), 1, "sceMcGetInfo should report a formatted card");
+            t.IsTrue(readGuestS32(test.rdram.data(), freeAddr) >= 0x2000, "sceMcGetInfo should report plenty of free clusters");
+
+            {
+                std::ofstream keep(test.paths.mcRoot / "keep.bin", std::ios::binary);
+                keep << "save";
+            }
 
             clearContext(test.ctx);
             setRegU32(test.ctx, 4, 0u);
@@ -631,13 +643,128 @@ void register_ps2_runtime_io_tests()
             clearContext(test.ctx);
             setRegU32(test.ctx, 4, 0u);
             setRegU32(test.ctx, 5, 0u);
-            setRegU32(test.ctx, 6, typeAddr);
-            setRegU32(test.ctx, 7, freeAddr);
-            setRegU32(test.ctx, 8, formatAddr);
-            ps2_stubs::sceMcGetInfo(test.rdram.data(), &test.ctx, nullptr);
+            ps2_stubs::sceMcFormat(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), 0, "sceMcFormat should complete successfully");
+            t.IsTrue(std::filesystem::exists(test.paths.mcRoot / "keep.bin"),
+                     "sceMcFormat/sceMcUnformat must never delete the host card folder");
 
-            t.Equals(syncMc(test.rdram, &cmd), -2, "unformatted cards should report sceMcResNoFormat through sceMcSync");
-            t.Equals(readGuestS32(test.rdram.data(), formatAddr), 0, "sceMcGetInfo should report an unformatted card after sceMcUnformat");
+            getInfo(0u);
+            t.Equals(syncMc(test.rdram, &cmd), 0, "the card stays formatted after sceMcUnformat");
+            t.Equals(readGuestS32(test.rdram.data(), formatAddr), 1, "sceMcGetInfo should still report a formatted card");
+
+            getInfo(1u);
+            t.IsTrue(syncMc(test.rdram, &cmd) <= -10, "slot 2 (mc1) should report no card (result <= -10)");
+            t.Equals(readGuestS32(test.rdram.data(), typeAddr), 0, "slot 2 (mc1) should report card type 0 (none)");
+        });
+
+        tc.Run("mc0 root precedence: PS2X_MC0_DIR > Documents > legacy", [](TestCase &t)
+        {
+            const std::filesystem::path legacy = std::filesystem::temp_directory_path() / "legacy" / "mc0";
+            const std::filesystem::path docs = std::filesystem::temp_directory_path() / "Docs";
+            const std::filesystem::path env = std::filesystem::temp_directory_path() / "envcard";
+            const std::filesystem::path sub = ps2_mc_root::documentsSubdirectory();
+
+            ps2_mc_root::Resolution r = ps2_mc_root::choose(env, docs, legacy);
+            t.IsTrue(r.source == ps2_mc_root::Source::Environment, "an absolute PS2X_MC0_DIR wins");
+            t.IsTrue(r.path == env.lexically_normal(), "PS2X_MC0_DIR is used as-is");
+
+            r = ps2_mc_root::choose(std::filesystem::path("relative/card"), docs, legacy);
+            t.IsTrue(r.source != ps2_mc_root::Source::Environment, "a relative PS2X_MC0_DIR is ignored");
+
+            r = ps2_mc_root::choose(std::nullopt, docs, legacy);
+            if (sub.empty())
+            {
+                t.IsTrue(r.source == ps2_mc_root::Source::Legacy, "no Documents subfolder configured -> legacy");
+            }
+            else
+            {
+                t.IsTrue(r.source == ps2_mc_root::Source::Documents, "Documents is the default");
+                t.IsTrue(r.path == (docs / sub).lexically_normal(), "Documents default appends the subfolder");
+                t.IsTrue(sub == std::filesystem::path("GTA San Andreas User Files/PS2").lexically_normal(),
+                         "default subfolder");
+            }
+
+            r = ps2_mc_root::choose(std::nullopt, std::filesystem::path{}, legacy);
+            t.IsTrue(r.source == ps2_mc_root::Source::Legacy, "unknown Documents -> legacy <ELF dir>/mc0");
+            t.IsTrue(r.path == legacy, "legacy path is kept");
+        });
+
+        tc.Run("PS2X_MC0_DIR (non-ASCII temp dir) is used by configureIoPathsFromElf and created on first use", [](TestCase &t)
+        {
+            TempPaths temp = makeTempPaths();
+            // "Sauvegardes é ü 存档" in UTF-8: exercises wide-char paths on Windows.
+            const std::u8string leaf = u8"Sauvegardes é ü 存档";
+            const std::filesystem::path cardDir = temp.base / "Docs" / std::filesystem::path(leaf) / "PS2";
+
+            const PS2Runtime::IoPaths oldPaths = PS2Runtime::getIoPaths();
+            const std::optional<std::filesystem::path> oldEnv = ps2_mc_root::environmentOverride();
+#if defined(_WIN32)
+            _wputenv_s(L"PS2X_MC0_DIR", cardDir.wstring().c_str());
+#else
+            setenv("PS2X_MC0_DIR", cardDir.c_str(), 1);
+#endif
+            const ps2_mc_root::Resolution resolved = ps2_mc_root::resolve(temp.cdRoot / "mc0");
+            PS2Runtime::configureIoPathsFromElf((temp.cdRoot / "SLUS_209.46").string());
+            const std::filesystem::path configured = PS2Runtime::getIoPaths().mcRoot;
+#if defined(_WIN32)
+            _wputenv_s(L"PS2X_MC0_DIR", oldEnv ? oldEnv->wstring().c_str() : L"");
+#else
+            if (oldEnv)
+                setenv("PS2X_MC0_DIR", oldEnv->c_str(), 1);
+            else
+                unsetenv("PS2X_MC0_DIR");
+#endif
+
+            t.IsTrue(resolved.source == ps2_mc_root::Source::Environment, "PS2X_MC0_DIR should be honoured");
+            t.IsTrue(resolved.path == cardDir.lexically_normal(), "resolve() should return PS2X_MC0_DIR");
+            t.IsTrue(configured == cardDir.lexically_normal(), "configureIoPathsFromElf should use PS2X_MC0_DIR");
+            t.IsFalse(std::filesystem::exists(cardDir), "resolving must not create the folder");
+
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
+            R5900Context ctx{};
+            ps2_stubs::sceMcInit(rdram.data(), &ctx, nullptr);
+            t.IsTrue(std::filesystem::is_directory(cardDir), "sceMcInit should create the card folder");
+            t.IsFalse(std::filesystem::exists(cardDir.parent_path() / "mc1"), "no mc1 folder should be created");
+
+            constexpr uint32_t pathAddr = GUEST_STRING_AREA_START + 0xC00;
+            constexpr uint32_t dataAddr = GUEST_BUFFER_AREA_START + 0xA00;
+            writeGuestString(rdram.data(), pathAddr, "/BASLUS-20946GTA50000");
+            clearContext(ctx);
+            setRegU32(ctx, 4, 0u);
+            setRegU32(ctx, 5, 0u);
+            setRegU32(ctx, 6, pathAddr);
+            ps2_stubs::sceMcMkdir(rdram.data(), &ctx, nullptr);
+            t.Equals(syncMc(rdram), 0, "sceMcMkdir should work under a non-ASCII root");
+
+            writeGuestString(rdram.data(), pathAddr, "/BASLUS-20946GTA50000/GTASAsf1.b");
+            clearContext(ctx);
+            setRegU32(ctx, 4, 0u);
+            setRegU32(ctx, 5, 0u);
+            setRegU32(ctx, 6, pathAddr);
+            setRegU32(ctx, 7, PS2_FIO_WRITE_CREATE_TRUNC);
+            ps2_stubs::sceMcOpen(rdram.data(), &ctx, nullptr);
+            const int32_t fd = syncMc(rdram);
+            t.IsTrue(fd > 0, "sceMcOpen should create a file under a non-ASCII root");
+
+            std::memcpy(rdram.data() + dataAddr, "GTA", 4);
+            clearContext(ctx);
+            setRegU32(ctx, 4, static_cast<uint32_t>(fd));
+            setRegU32(ctx, 5, dataAddr);
+            setRegU32(ctx, 6, 4u);
+            ps2_stubs::sceMcWrite(rdram.data(), &ctx, nullptr);
+            t.Equals(syncMc(rdram), 4, "sceMcWrite should write 4 bytes");
+
+            clearContext(ctx);
+            setRegU32(ctx, 4, static_cast<uint32_t>(fd));
+            ps2_stubs::sceMcClose(rdram.data(), &ctx, nullptr);
+            t.Equals(syncMc(rdram), 0, "sceMcClose should succeed");
+
+            const std::filesystem::path saved = cardDir / "BASLUS-20946GTA50000" / "GTASAsf1.b";
+            std::error_code ec;
+            t.Equals(static_cast<int32_t>(std::filesystem::file_size(saved, ec)), 4,
+                     "the save file should be on disk under PS2X_MC0_DIR");
+
+            PS2Runtime::setIoPaths(oldPaths);
         });
 
         tc.Run("sceMcEnd resets libmc state so sync reports no active command", [](TestCase &t)

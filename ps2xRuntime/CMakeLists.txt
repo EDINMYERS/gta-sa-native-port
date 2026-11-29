@@ -390,6 +390,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_pad.cpp
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
+    src/lib/ps2_mc_root.cpp
     src/lib/ps2_runtime.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp
@@ -509,6 +510,16 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+
+# mc0 default folder below Documents (Windows; resolved with SHGetKnownFolderPath). Empty = keep <ELF dir>/mc0.
+# PS2X_MC0_DIR (absolute path) overrides it at run time.
+set(PS2X_MC0_DOCUMENTS_SUBDIR "GTA San Andreas User Files/PS2" CACHE STRING
+    "Memory card mc0 folder below the user's Documents folder (empty disables)")
+set_source_files_properties(src/lib/ps2_mc_root.cpp PROPERTIES
+    COMPILE_DEFINITIONS "PS2X_MC0_DOCUMENTS_SUBDIR=\"${PS2X_MC0_DOCUMENTS_SUBDIR}\"")
+if(WIN32)
+    target_link_libraries(ps2_runtime PUBLIC shell32 ole32)
+endif()
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime

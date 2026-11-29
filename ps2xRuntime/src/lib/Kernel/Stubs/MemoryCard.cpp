@@ -29,6 +29,8 @@ namespace ps2_stubs
         constexpr int32_t kMcResultDeniedPermit = -5;
         constexpr int32_t kMcResultNotEmpty = -6;
         constexpr int32_t kMcResultUpLimitHandle = -7;
+        // libmc sceMcGetInfo: results of -10 or lower mean "no card in this slot".
+        constexpr int32_t kMcResultNoCard = -10;
 
         constexpr int32_t kMcTypePs2 = 2;
         constexpr int32_t kMcFormatted = 1;
@@ -107,13 +109,36 @@ namespace ps2_stubs
             cvMcKilobytes(kCvMcIconInfoBytes) +
             cvMcKilobytes(kCvMcIconFileBytes) + 11;
 
+        // Only MEMORY CARD slot 1 (port 0, mc0) holds a card. Port 1 (mc1) always reports "no card",
+        // so the game never offers it and nothing is created for it on the host.
+        constexpr int32_t kMcCardPort = 0;
+
         bool isValidMcPortSlot(int32_t port, int32_t slot)
         {
-            return port >= 0 && port < static_cast<int32_t>(g_mcPorts.size()) && slot == 0;
+            return port == kMcCardPort && slot == 0;
+        }
+
+        // filename().string() throws on Windows when a name has no ANSI code page mapping; guest
+        // names are ASCII, so such host entries are simply skipped (empty result).
+        std::string mcHostNameToGuest(const std::filesystem::path &name)
+        {
+            try
+            {
+                return name.string();
+            }
+            catch (...)
+            {
+                return {};
+            }
         }
 
         std::filesystem::path getMcRootPath(int32_t port)
         {
+            if (port != kMcCardPort)
+            {
+                return {};
+            }
+
             const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
             std::filesystem::path root = paths.mcRoot;
             if (root.empty())
@@ -130,31 +155,28 @@ namespace ps2_stubs
                 }
             }
 
-            root = root.lexically_normal();
-            if (port <= 0)
-            {
-                return root;
-            }
-
-            const std::filesystem::path parent = root.parent_path();
-            const std::string leaf = root.filename().string();
-            const std::string lowerLeaf = toLowerAscii(leaf);
-            if (lowerLeaf == "mc0")
-            {
-                return (parent / "mc1").lexically_normal();
-            }
-            if (leaf.empty())
-            {
-                return (root / "mc1").lexically_normal();
-            }
-
-            return (parent / (leaf + "_slot" + std::to_string(port))).lexically_normal();
+            return root.lexically_normal();
         }
 
+        // Created on first use (PS2X_MC0_DIR / Documents default / <ELF dir>\mc0).
         void ensureMcRootExists(int32_t port)
         {
+            const std::filesystem::path root = getMcRootPath(port);
+            if (root.empty())
+            {
+                return;
+            }
             std::error_code ec;
-            std::filesystem::create_directories(getMcRootPath(port), ec);
+            std::filesystem::create_directories(root, ec);
+            if (ec)
+            {
+                static bool warned = false;
+                if (!warned)
+                {
+                    warned = true;
+                    std::cerr << "[MC] cannot create memory card folder: " << ec.message() << std::endl;
+                }
+            }
         }
 
         std::vector<std::string> splitMcPathComponents(const std::string &value)
@@ -380,25 +402,6 @@ namespace ps2_stubs
             g_mcFiles.clear();
         }
 
-        void closeMcFilesForPortLocked(int32_t port)
-        {
-            for (auto it = g_mcFiles.begin(); it != g_mcFiles.end();)
-            {
-                if (it->second.port == port)
-                {
-                    if (it->second.file)
-                    {
-                        std::fclose(it->second.file);
-                    }
-                    it = g_mcFiles.erase(it);
-                }
-                else
-                {
-                    ++it;
-                }
-            }
-        }
-
         int32_t allocateMcFdLocked(FILE *file, int32_t port, const std::filesystem::path &hostPath)
         {
             if (!file)
@@ -474,7 +477,14 @@ namespace ps2_stubs
                 }
             }
 
+#if defined(_WIN32)
+            // Wide-char open: the card folder may sit under a non-ASCII or OneDrive Documents path.
+            const std::string narrowMode(mode);
+            const std::wstring wideMode(narrowMode.begin(), narrowMode.end());
+            return ::_wfopen(hostPath.c_str(), wideMode.c_str());
+#else
             return std::fopen(hostPath.string().c_str(), mode);
+#endif
         }
     }
 
@@ -674,19 +684,12 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             if (isValidMcPortSlot(port, slot))
             {
-                closeMcFilesForPortLocked(port);
-                const std::filesystem::path root = getMcRootPath(port);
-                std::error_code ec;
-                std::filesystem::remove_all(root, ec);
-                ec.clear();
-                std::filesystem::create_directories(root, ec);
-                if (!ec)
-                {
-                    McPortState &state = g_mcPorts[static_cast<size_t>(port)];
-                    state.currentDir = "/";
-                    state.formatted = true;
-                    result = kMcResultSucceed;
-                }
+                // The card is always formatted. Formatting must not wipe the host folder: it may be
+                // the user's Documents save folder (or whatever PS2X_MC0_DIR points at).
+                ensureMcRootExists(port);
+                McPortState &state = g_mcPorts[static_cast<size_t>(port)];
+                state.formatted = true;
+                result = kMcResultSucceed;
             }
 
             setMcCommandResultLocked(kMcCmdFormat, result);
@@ -794,14 +797,14 @@ namespace ps2_stubs
                                   [](const std::filesystem::directory_entry &lhs,
                                      const std::filesystem::directory_entry &rhs)
                                   {
-                                      return toLowerAscii(lhs.path().filename().string()) <
-                                             toLowerAscii(rhs.path().filename().string());
+                                      return toLowerAscii(mcHostNameToGuest(lhs.path().filename())) <
+                                             toLowerAscii(mcHostNameToGuest(rhs.path().filename()));
                                   });
 
                         for (const auto &entry : dirEntries)
                         {
-                            const std::string name = entry.path().filename().string();
-                            if (!wildcardMatch(pattern, name))
+                            const std::string name = mcHostNameToGuest(entry.path().filename());
+                            if (name.empty() || !wildcardMatch(pattern, name))
                             {
                                 continue;
                             }
@@ -879,6 +882,11 @@ namespace ps2_stubs
                 format = state.formatted ? kMcFormatted : kMcUnformatted;
                 result = state.formatted ? kMcResultSucceed : kMcResultNoFormat;
             }
+            else
+            {
+                // Slot 2 / any other port: type 0 (no card), result <= -10 (libmc "no card").
+                result = kMcResultNoCard;
+            }
 
             setMcCommandResultLocked(kMcCmdGetInfo, result);
         }
@@ -931,8 +939,7 @@ namespace ps2_stubs
                 state.formatted = true;
             }
         }
-        ensureMcRootExists(0);
-        ensureMcRootExists(1);
+        ensureMcRootExists(kMcCardPort);
         setReturnS32(ctx, 0);
     }
 
@@ -1244,19 +1251,10 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             if (isValidMcPortSlot(port, slot))
             {
-                closeMcFilesForPortLocked(port);
-                const std::filesystem::path root = getMcRootPath(port);
-                std::error_code ec;
-                std::filesystem::remove_all(root, ec);
-                ec.clear();
-                std::filesystem::create_directories(root, ec);
-                if (!ec)
-                {
-                    McPortState &state = g_mcPorts[static_cast<size_t>(port)];
-                    state.currentDir = "/";
-                    state.formatted = false;
-                    result = kMcResultSucceed;
-                }
+                // Accepted but ignored: the emulated card stays present and formatted, and the host
+                // folder is never deleted.
+                g_mcPorts[static_cast<size_t>(port)].formatted = true;
+                result = kMcResultSucceed;
             }
 
             setMcCommandResultLocked(kMcCmdUnformat, result);
