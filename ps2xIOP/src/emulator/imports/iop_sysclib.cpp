@@ -168,12 +168,12 @@ namespace ps2x::iop::detail
             {
                 if (ordinal == 42u)
                 {
-                    const uint32_t value = m_memory.read32(argList);
+                    const uint32_t value = readIopWordSafe(m_memory, argList);
                     argList += 4u;
                     return value;
                 }
                 const uint32_t index = slot++;
-                return index < 4u ? cpu.gpr[4u + index] : m_memory.read32(cpu.gpr[29] + index * 4u);
+                return index < 4u ? cpu.gpr[4u + index] : readIopWordSafe(m_memory, cpu.gpr[29] + index * 4u);
             };
             const std::string text = formatIopString(m_memory, m_memory.readString(a1, 4096u), nextArg);
             for (size_t i = 0; i <= text.size(); ++i)

@@ -1,4 +1,5 @@
 #include "iop_sysmem.h"
+#include "iop_format.h"
 
 #include "../core/iop_cpu.h"
 #include "../core/iop_memory.h"
@@ -55,11 +56,11 @@ namespace ps2x::iop::detail
             else
                 setV0(0xFFFFFFFFu);
             return true;
-        case 14: // Kprintf
+        case 14: // Kprintf(format, ...): arguments follow in a1..a3, then sp+16.
         {
-            const std::string format = m_memory.readString(a0, 512u);
-            m_host.log(LogLevel::Info, std::string("[IOP Kprintf] ") + format);
-            setV0(static_cast<uint32_t>(format.size()));
+            const std::string text = formatIopVarargs(m_memory, cpu, a0, 1u);
+            m_host.log(LogLevel::Info, std::string("[IOP Kprintf] ") + text);
+            setV0(static_cast<uint32_t>(text.size()));
             return true;
         }
         case 15:

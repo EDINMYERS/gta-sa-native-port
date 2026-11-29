@@ -7,7 +7,9 @@
 #include "emulator/imports/iop_imports.h"
 #include "emulator/imports/iop_loadcore.h"
 #include "emulator/imports/iop_stdio.h"
+#include "emulator/imports/iop_format.h"
 #include "emulator/imports/iop_sysclib.h"
+#include "emulator/imports/iop_sysmem.h"
 #include "emulator/imports/iop_timrman.h"
 #include "emulator/services/iop_module_loader.h"
 #include "emulator/services/iop_rpc.h"
@@ -199,7 +201,11 @@ namespace
                 return false;
         }
         std::tm local{};
+#ifdef _WIN32
+        localtime_s(&local, &before);
+#else
         localtime_r(&before, &local);
+#endif
         return expect(clock[0] == 0u, "the clock status byte should report success") &&
                expect(fromBcd(clock[1]) < 60 && fromBcd(clock[2]) < 60 && fromBcd(clock[3]) < 24,
                       "time of day should be in range") &&
@@ -849,6 +855,63 @@ namespace
                expect(cpu.gpr[2] == 6u, "sprintf must return the formatted length");
     }
 
+    // Kprintf goes through sysmem, not stdio; IOPAudio logged "Found %s LSN = %x" verbatim before.
+    bool testKprintfAndFormatterEdgeCases()
+    {
+        class LogHost final : public NullHost
+        {
+        public:
+            void log(LogLevel, std::string_view message) override { last = std::string(message); }
+            std::string last;
+        };
+
+        LogHost host;
+        IopMemory memory;
+        IopSysmem sysmem(host, memory);
+        const char format[] = "IOPAudio: Found %s\tLSN = %x, Size = %ld bytes (%d)";
+        const char name[] = "AUDIO.DAT";
+        (void)memory.writeRam(0x30000u, format, sizeof(format));
+        (void)memory.writeRam(0x30100u, name, sizeof(name));
+
+        IopCpuState cpu{};
+        cpu.gpr[29] = 0x31000u;
+        cpu.gpr[4] = 0x30000u;
+        cpu.gpr[5] = 0x30100u;
+        cpu.gpr[6] = 0x1A2Bu;
+        cpu.gpr[7] = 123456u;
+        const uint32_t stackArgs[] = {static_cast<uint32_t>(-5)};
+        (void)memory.writeRam(0x31010u, stackArgs, sizeof(stackArgs));
+        if (!expect(sysmem.dispatchImport(14u, cpu), "Kprintf was not handled") ||
+            !expect(host.last == "[IOP Kprintf] IOPAudio: Found AUDIO.DAT\tLSN = 1a2b, Size = 123456 bytes (-5)",
+                    "Kprintf must expand register and stack arguments") ||
+            !expect(cpu.gpr[2] == host.last.size() - std::string_view("[IOP Kprintf] ").size(), "Kprintf must return the length"))
+            return false;
+
+        cpu.gpr[4] = 0x1F801070u; // hardware register: never read for logging
+        if (!expect(sysmem.dispatchImport(14u, cpu) && host.last == "[IOP Kprintf] (bad ptr)", "a bad format pointer must not be read"))
+            return false;
+
+        std::vector<uint32_t> args;
+        size_t next = 0u;
+        const auto fmt = [&](const std::string &f, std::vector<uint32_t> values)
+        {
+            args = std::move(values);
+            next = 0u;
+            return formatIopString(memory, f, [&]() -> uint32_t { return next < args.size() ? args[next++] : 0u; });
+        };
+        return expect(fmt("[%s|%s]", {0x1F801070u, 0u}) == "[(bad ptr)|(null)]", "%s must reject bad pointers") &&
+               expect(fmt("%+d % d %i %u", {7u, 7u, static_cast<uint32_t>(-1), static_cast<uint32_t>(-1)}) == "+7  7 -1 4294967295",
+                      "signed flags and %u must match C") &&
+               expect(fmt("%#x %#X %#o %o %X %lx %lu", {255u, 255u, 8u, 8u, 0xABu, 0x10u, 3u}) == "0xff 0XFF 010 10 AB 10 3",
+                      "hex/octal and alternate forms must match C") &&
+               expect(fmt("[%*d][%-*d][%*d]", {4u, 1u, 3u, 2u, static_cast<uint32_t>(-3), 9u}) == "[   1][2  ][9  ]",
+                      "'*' width, including negative, must be honoured") &&
+               expect(fmt("[%.3s][%-6.2s][%.*d][%08.3d]", {0x30100u, 0x30100u, 4u, 5u, 7u}) == "[AUD][AU    ][0005][     007]",
+                      "precision must apply to strings and integers") &&
+               expect(fmt("%c%c %p 100%%", {'o', 'k', 0x1234u}) == "ok 1234 100%", "%c, %p and %% must expand") &&
+               expect(fmt("%99999d", {1u}).size() == 512u, "huge widths must be clamped") &&
+               expect(fmt("tail %", {}) == "tail %", "a trailing '%' must be kept");
+    }
     // CRI ADX only accepts "spucore=1" when look_ctype_table reports argv[i][8] as a digit; a stub
     // returning 0 left it streaming on core 0 and starved every voice transfer on that DMA channel.
     bool testLookCtypeTableClassifiesCharacters()
@@ -878,7 +941,8 @@ int main()
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
-        !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
+        !testPrintfAndSprintfExpandArguments() || !testKprintfAndFormatterEdgeCases() ||
+        !testLookCtypeTableClassifiesCharacters())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
     return 0;

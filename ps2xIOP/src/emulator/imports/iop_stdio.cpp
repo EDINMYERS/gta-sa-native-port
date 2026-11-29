@@ -32,13 +32,7 @@ namespace ps2x::iop::detail
         // o32 varargs: argument words after the format continue in a1..a3, then at sp+16+4n.
         const auto logFormatted = [&](std::string_view prefix, uint32_t formatAddress, uint32_t firstArgSlot)
         {
-            uint32_t slot = firstArgSlot;
-            const auto nextArg = [&]() -> uint32_t
-            {
-                const uint32_t index = slot++;
-                return index < 4u ? cpu.gpr[4u + index] : m_memory.read32(cpu.gpr[29] + index * 4u);
-            };
-            const std::string text = formatIopString(m_memory, m_memory.readString(formatAddress, 2048u), nextArg);
+            const std::string text = formatIopVarargs(m_memory, cpu, formatAddress, firstArgSlot);
             m_host.log(LogLevel::Info, std::string(prefix) + text);
             setV0(static_cast<uint32_t>(text.size()));
         };
@@ -46,11 +40,12 @@ namespace ps2x::iop::detail
         {
             const auto nextArg = [&]() -> uint32_t
             {
-                const uint32_t value = m_memory.read32(argList);
+                const uint32_t value = readIopWordSafe(m_memory, argList);
                 argList += 4u;
                 return value;
             };
-            const std::string text = formatIopString(m_memory, m_memory.readString(formatAddress, 2048u), nextArg);
+            const auto format = readIopStringSafe(m_memory, formatAddress, 2048u);
+            const std::string text = format ? formatIopString(m_memory, *format, nextArg) : std::string("(bad ptr)");
             m_host.log(LogLevel::Info, std::string(prefix) + text);
             setV0(static_cast<uint32_t>(text.size()));
         };
