@@ -1332,6 +1332,34 @@ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
 PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
 {
     pushDispatchPc(address);
+    {
+        // PS2X_DISPATCH_PROFILE=1: every 5 s of host time, print the most-dispatched guest pcs.
+        static const bool s_profile = std::getenv("PS2X_DISPATCH_PROFILE") != nullptr;
+        if (s_profile)
+        {
+            static std::unordered_map<uint32_t, uint64_t> s_counts;
+            static auto s_last = std::chrono::steady_clock::now();
+            static uint64_t s_total = 0;
+            ++s_counts[address];
+            ++s_total;
+            if ((s_total & 0xFFFu) == 0u)
+            {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - s_last >= std::chrono::seconds(5))
+                {
+                    s_last = now;
+                    std::vector<std::pair<uint32_t, uint64_t>> top(s_counts.begin(), s_counts.end());
+                    std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+                    std::cerr << "[dispatch-profile] total=" << s_total << " distinct=" << top.size() << " top:";
+                    for (size_t i = 0; i < top.size() && i < 25u; ++i)
+                        std::cerr << " 0x" << std::hex << top[i].first << std::dec << "=" << top[i].second;
+                    std::cerr << std::endl;
+                    s_counts.clear();
+                    s_total = 0;
+                }
+            }
+        }
+    }
 
     uint32_t slot = 0u;
     if (generatedFunctionTableSlot(address, slot))
@@ -1625,6 +1653,13 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     // The callee unwound toward the scheduler: keep unwinding, whatever pc it left.
     if (ps2x_unwind::g_guestUnwinding)
     {
+        static uint64_t s_unwinds = 0, s_sameEntry = 0;
+        ++s_unwinds;
+        if (ctx->pc == entryPc)
+            ++s_sameEntry;
+        if (std::getenv("PS2X_UNWIND_STATS") != nullptr && (s_unwinds % 200000u) == 0u)
+            std::cerr << "[unwind] total=" << s_unwinds << " pc==entry=" << s_sameEntry << " last pc=0x" << std::hex << ctx->pc
+                      << " entry=0x" << entryPc << " from=0x" << sourcePc << std::dec << std::endl;
         return false;
     }
 

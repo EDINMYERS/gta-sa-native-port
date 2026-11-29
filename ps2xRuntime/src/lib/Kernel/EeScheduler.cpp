@@ -370,6 +370,16 @@ void EeScheduler::postEvent(EeEvent event)
 
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
+    // PS2X_CHECKPOINT_STATS=1: every 2^22 checks, print why checkpoints were due.
+    static const bool s_stats = std::getenv("PS2X_CHECKPOINT_STATS") != nullptr;
+    static uint64_t s_n = 0, s_pending = 0, s_deadline = 0, s_slice = 0, s_timer = 0;
+    if (s_stats && ((++s_n & 0x3FFFFFu) == 0u))
+    {
+        std::cerr << "[checkpoint-stats] checks=" << s_n << " pending=" << s_pending << " timerIrq=" << s_timer
+                  << " deadline=" << s_deadline << " sliceResched=" << s_slice << " pendingTimerMask=0x" << std::hex
+                  << m_pendingEeTimerInterrupts << " cycle=" << std::dec << m_eeCycle << " nextDeadline="
+                  << m_nextDeadlineCycle.load() << " thread=" << m_currentThreadId << " insideIrq=" << m_insideInterrupt << std::endl;
+    }
     advanceGuestCycles(cycles);
     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
     {
@@ -379,12 +389,19 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
     {
+        if (s_stats)
+        {
+            ++s_pending;
+            if (m_pendingEeTimerInterrupts != 0u)
+                ++s_timer;
+        }
         return true;
     }
 
     const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
     {
+        if (s_stats) ++s_deadline;
         m_checkpointPending.store(true, std::memory_order_release);
         return true;
     }
@@ -397,6 +414,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     const GuestThread *running = currentThread();
     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
     {
+        if (s_stats) ++s_slice;
         m_rescheduleRequested = true;
         m_timeSliceExpired = true;
         return true;
