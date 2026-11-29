@@ -10,12 +10,16 @@
 #include <cstdlib>
 #include <cstring>
 
-Spu2FrameRing::Spu2FrameRing(size_t capacityFrames, size_t prebufferFrames, size_t maxLatencyFrames, size_t targetLatencyFrames)
-    : m_samples((capacityFrames + 1u) * 2u),
+Spu2FrameRing::Spu2FrameRing(size_t capacityFrames, size_t prebufferFrames, size_t maxLatencyFrames, size_t targetLatencyFrames,
+                             const Spu2RingShaping &shaping)
+    : m_shaping(shaping),
+      m_samples((capacityFrames + 1u) * 2u),
       m_capacity(capacityFrames + 1u),
       m_prebuffer(std::min(prebufferFrames, capacityFrames)),
       m_maxLatency(std::min(maxLatencyFrames, capacityFrames)),
-      m_targetLatency(std::min(targetLatencyFrames, capacityFrames))
+      m_targetLatency(std::min(targetLatencyFrames, capacityFrames)),
+      m_restartPrebuffer(m_prebuffer),
+      m_maxRestartPrebuffer(std::max(m_prebuffer, std::min(shaping.maxRestartFrames, capacityFrames)))
 {
 }
 
@@ -39,8 +43,82 @@ size_t Spu2FrameRing::push(const int16_t *samples, size_t frames)
         std::memcpy(&m_samples[index * 2u], samples + i * 2u, run * 2u * sizeof(int16_t));
         i += run;
     }
+
+    if (count != 0u)
+    {
+        // Frames were dropped before this block: blend it in from the last stored frame so the gap
+        // is a short crossfade, not a step. The frames are not published yet, so this is race-free.
+        if (m_pushDropped && m_shaping.crossfadeFrames != 0u)
+        {
+            const size_t n = std::min<size_t>(count, m_shaping.crossfadeFrames);
+            for (size_t i = 0; i < n; ++i)
+            {
+                const float g = static_cast<float>(i + 1u) / static_cast<float>(n + 1u);
+                const size_t index = (write + i) % m_capacity;
+                for (size_t channel = 0; channel < 2u; ++channel)
+                {
+                    int16_t &s = m_samples[index * 2u + channel];
+                    s = static_cast<int16_t>(std::lrint(m_pushLast[channel] * (1.0f - g) + s * g));
+                }
+            }
+        }
+        m_pushDropped = false;
+        const size_t lastIndex = (write + count - 1u) % m_capacity;
+        m_pushLast[0] = m_samples[lastIndex * 2u];
+        m_pushLast[1] = m_samples[lastIndex * 2u + 1u];
+    }
+    if (count < frames)
+    {
+        m_pushDropped = true;
+        m_overflowFrames.fetch_add(frames - count, std::memory_order_relaxed);
+    }
+
     m_writeIndex.store((write + count) % m_capacity, std::memory_order_release);
     return count;
+}
+
+void Spu2FrameRing::startResidual(uint32_t frames)
+{
+    m_residualLeft = frames;
+    m_residualLength = frames;
+    m_residual[0] = m_last[0];
+    m_residual[1] = m_last[1];
+}
+
+void Spu2FrameRing::shapeFrames(int16_t *out, size_t begin, size_t end, bool silent)
+{
+    if (begin >= end)
+        return;
+    if (m_fadeInLeft == 0u && m_residualLeft == 0u)
+    {
+        if (silent)
+            std::memset(out + begin * 2u, 0, (end - begin) * 2u * sizeof(int16_t));
+        m_last[0] = out[(end - 1u) * 2u];
+        m_last[1] = out[(end - 1u) * 2u + 1u];
+        return;
+    }
+    for (size_t i = begin; i < end; ++i)
+    {
+        const float gain = m_fadeInLeft != 0u
+                               ? 1.0f - static_cast<float>(m_fadeInLeft) / static_cast<float>(m_fadeInLength)
+                               : 1.0f;
+        const float residualWeight = m_residualLeft != 0u
+                                         ? static_cast<float>(m_residualLeft) / static_cast<float>(m_residualLength)
+                                         : 0.0f;
+        for (size_t channel = 0; channel < 2u; ++channel)
+        {
+            const float input = silent ? 0.0f : static_cast<float>(out[i * 2u + channel]);
+            const float value = input * gain + m_residual[channel] * residualWeight;
+            const long rounded = std::clamp(std::lrint(value), -32768L, 32767L);
+            out[i * 2u + channel] = static_cast<int16_t>(rounded);
+        }
+        if (m_fadeInLeft != 0u)
+            --m_fadeInLeft;
+        if (m_residualLeft != 0u)
+            --m_residualLeft;
+    }
+    m_last[0] = out[(end - 1u) * 2u];
+    m_last[1] = out[(end - 1u) * 2u + 1u];
 }
 
 size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
@@ -49,18 +127,37 @@ size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
     const size_t write = m_writeIndex.load(std::memory_order_acquire);
     size_t queued = (write + m_capacity - read) % m_capacity;
 
-    if (m_starving && queued < m_prebuffer)
+    if (m_starving)
     {
-        std::memset(out, 0, frames * 2u * sizeof(int16_t));
-        return 0u;
+        // The first start pre-rolls up to the target; restarts use the adaptive threshold.
+        size_t threshold = m_restartPrebuffer;
+        if (!m_hasStarted && m_shaping.firstStartFrames != 0u)
+            threshold = std::min(std::max(m_shaping.firstStartFrames, m_prebuffer), m_maxLatency);
+        if (queued < threshold)
+        {
+            shapeFrames(out, 0u, frames, true); // finishes any fade-out still in progress
+            return 0u;
+        }
+        m_starving = false;
+        m_hasStarted = true;
+        m_fadeInLeft = m_shaping.fadeInFrames;
+        m_fadeInLength = m_shaping.fadeInFrames;
     }
-    m_starving = false;
 
     if (queued > m_maxLatency)
     {
-        m_latencyDroppedFrames.fetch_add(queued - m_maxLatency, std::memory_order_relaxed);
-        read = (read + queued - m_maxLatency) % m_capacity;
-        queued = m_maxLatency;
+        // Skip to the target (when set) so the rate servo does not then have to race a full queue down.
+        const size_t keep = (m_targetLatency != 0u) ? std::min(m_targetLatency, m_maxLatency) : m_maxLatency;
+        m_latencyDroppedFrames.fetch_add(queued - keep, std::memory_order_relaxed);
+        read = (read + queued - keep) % m_capacity;
+        queued = keep;
+        if (m_shaping.crossfadeFrames != 0u)
+        {
+            // Crossfade from the last frame played into the new read position.
+            startResidual(m_shaping.crossfadeFrames);
+            m_fadeInLeft = m_shaping.crossfadeFrames;
+            m_fadeInLength = m_shaping.crossfadeFrames;
+        }
     }
 
     // Playback rate: 1.0 within 10% of the target, otherwise up to 5% faster (queue long) or slower
@@ -101,12 +198,37 @@ size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
     m_phase = (ratio == 1.0) ? 0.0 : phase - static_cast<double>(consumed);
     m_readIndex.store((read + consumed) % m_capacity, std::memory_order_release);
 
+    shapeFrames(out, 0u, produced, false);
+
     if (produced < frames)
     {
-        std::memset(out + produced * 2u, 0, (frames - produced) * 2u * sizeof(int16_t));
+        // Ramp from the last sample played down to silence instead of stepping to 0.
+        m_fadeInLeft = 0u;
+        startResidual(m_shaping.fadeOutFrames);
+        shapeFrames(out, produced, frames, true);
         m_starving = true;
         m_phase = 0.0;
         m_underruns.fetch_add(1u, std::memory_order_relaxed);
+
+        // Repeated underruns (a guest running slower than real time) double the restart threshold up
+        // to its ceiling: fewer, longer clean segments instead of a buzz of short ones.
+        if (m_recentUnderrun)
+            m_restartPrebuffer = std::min(m_restartPrebuffer * 2u, m_maxRestartPrebuffer);
+        m_recentUnderrun = true;
+        m_cleanFrames = 0u;
+    }
+    else if (m_shaping.decayFrames != 0u)
+    {
+        // Stable playback slowly gives the extra latency back, one halving per decay period.
+        m_cleanFrames += frames;
+        if (m_cleanFrames >= m_shaping.decayFrames)
+        {
+            m_cleanFrames = 0u;
+            if (m_restartPrebuffer > m_prebuffer)
+                m_restartPrebuffer = std::max(m_prebuffer, m_restartPrebuffer / 2u);
+            else
+                m_recentUnderrun = false;
+        }
     }
     return produced;
 }
@@ -114,13 +236,29 @@ size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
 namespace
 {
     constexpr unsigned int kSpu2SampleRate = 48000u;
-    // 250 ms of headroom, 40 ms to (re)start, playback rate held around 100 ms of queue, and never more
+    // 250 ms of headroom, 40 ms to restart, playback rate held around 100 ms of queue, and never more
     // than 200 ms behind the game. A 5% rate swing covers the few percent the IOP's emulated 48 kHz
     // drifts from the device (fast at the title, slow when the EE misses vblanks) without cutting audio.
     constexpr size_t kRingFrames = kSpu2SampleRate / 4u;
     constexpr size_t kPrebufferFrames = kSpu2SampleRate / 25u;
     constexpr size_t kTargetLatencyFrames = kSpu2SampleRate / 10u;
     constexpr size_t kMaxLatencyFrames = kSpu2SampleRate / 5u;
+
+    // Declick: 5 ms fade-in on every (re)start, 2 ms ramp to silence on an underrun, 3 ms crossfade
+    // across skipped audio. The first start pre-rolls the 100 ms target. Repeated underruns (a guest
+    // slower than real time) grow the 40 ms restart threshold to 80 and 160 ms; each 5 s of clean
+    // playback halves it back.
+    Spu2RingShaping hostRingShaping()
+    {
+        Spu2RingShaping shaping;
+        shaping.fadeInFrames = kSpu2SampleRate / 200u;
+        shaping.fadeOutFrames = kSpu2SampleRate / 500u;
+        shaping.crossfadeFrames = kSpu2SampleRate / 1000u * 3u;
+        shaping.firstStartFrames = kTargetLatencyFrames;
+        shaping.maxRestartFrames = kPrebufferFrames * 4u;
+        shaping.decayFrames = kSpu2SampleRate * 5u;
+        return shaping;
+    }
 
     // raylib audio callbacks carry no user pointer.
     std::atomic<Spu2FrameRing *> g_activeRing{nullptr};
@@ -158,12 +296,12 @@ uint64_t spu2AudioUnderruns()
 uint64_t spu2AudioLatencyDroppedFrames()
 {
     const Spu2FrameRing *ring = g_activeRing.load(std::memory_order_acquire);
-    return ring ? ring->latencyDroppedFrames() : 0u;
+    return ring ? ring->latencyDroppedFrames() + ring->overflowFrames() : 0u;
 }
 
 struct Spu2AudioOutput::Impl
 {
-    Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames};
+    Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames, hostRingShaping()};
     bool started = false;
     bool unavailable = false;
 #if !defined(PLATFORM_VITA)

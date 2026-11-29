@@ -17,6 +17,11 @@ namespace
         }
         return samples;
     }
+
+    std::vector<int16_t> constantFrames(size_t frames, int16_t value)
+    {
+        return std::vector<int16_t>(frames * 2u, value);
+    }
 }
 
 void register_ps2_audio_stream_tests()
@@ -87,6 +92,149 @@ void register_ps2_audio_stream_tests()
             std::vector<int16_t> out(8u);
             t.Equals(ring.pop(out.data(), 4u), size_t{4}, "playback starts");
             t.Equals(out[0], int16_t{8}, "audio more than the latency cap behind is skipped");
+            t.Equals(ring.overflowFrames(), uint64_t{4}, "frames dropped on a full ring are counted");
+        });
+    });
+
+    MiniTest::Case("Spu2FrameRingShaping", [](TestCase &tc)
+    {
+        tc.Run("the first start pre-rolls to its own threshold and fades in", [](TestCase &t)
+        {
+            Spu2RingShaping shaping;
+            shaping.fadeInFrames = 4u;
+            shaping.firstStartFrames = 32u;
+            Spu2FrameRing ring(128u, 8u, 64u, 32u, shaping);
+            std::vector<int16_t> out(16u, 7);
+            const std::vector<int16_t> frames = constantFrames(16u, 1000);
+            ring.push(frames.data(), 16u);
+            t.Equals(ring.pop(out.data(), 8u), size_t{0}, "the restart prebuffer is not enough for the first start");
+            t.Equals(out[0], int16_t{0}, "pre-roll plays silence");
+            ring.push(frames.data(), 16u);
+            t.Equals(ring.pop(out.data(), 8u), size_t{8}, "a full pre-roll starts playback");
+            t.Equals(out[0], int16_t{0}, "the fade-in starts at silence");
+            t.Equals(out[2], int16_t{250}, "the fade-in ramps up");
+            t.Equals(out[7], int16_t{750}, "the fade-in ramps up on both channels");
+            t.Equals(out[8], int16_t{1000}, "after the fade-in the signal is untouched");
+        });
+
+        tc.Run("an underrun ramps down to silence and the restart fades in", [](TestCase &t)
+        {
+            Spu2RingShaping shaping;
+            shaping.fadeInFrames = 4u;
+            shaping.fadeOutFrames = 4u;
+            Spu2FrameRing ring(128u, 8u, 128u, 0u, shaping);
+            const std::vector<int16_t> frames = constantFrames(8u, 1000);
+            ring.push(frames.data(), 8u);
+            std::vector<int16_t> out(32u, 7);
+            t.Equals(ring.pop(out.data(), 14u), size_t{8}, "every queued frame plays");
+            t.Equals(out[14], int16_t{1000}, "the last queued frame is intact");
+            t.Equals(out[16], int16_t{1000}, "the tail starts at the last sample");
+            t.Equals(out[18], int16_t{750}, "the tail ramps down");
+            t.Equals(out[22], int16_t{250}, "the tail keeps ramping");
+            t.Equals(out[24], int16_t{0}, "the tail ends in silence");
+            t.Equals(ring.underruns(), uint64_t{1}, "running dry is counted");
+
+            ring.push(frames.data(), 8u);
+            t.Equals(ring.pop(out.data(), 8u), size_t{8}, "a full restart prebuffer resumes playback");
+            t.Equals(out[0], int16_t{0}, "the restart fades in from silence");
+            t.Equals(out[4], int16_t{500}, "the restart ramps up");
+            t.Equals(out[14], int16_t{1000}, "after the fade-in the signal is untouched");
+        });
+
+        tc.Run("a tail cut short by the callback continues into the next callback", [](TestCase &t)
+        {
+            Spu2RingShaping shaping;
+            shaping.fadeOutFrames = 4u;
+            Spu2FrameRing ring(128u, 2u, 128u, 0u, shaping);
+            const std::vector<int16_t> frames = constantFrames(2u, 800);
+            ring.push(frames.data(), 2u);
+            std::vector<int16_t> out(16u, 7);
+            t.Equals(ring.pop(out.data(), 4u), size_t{2}, "both frames play");
+            t.Equals(out[4], int16_t{800}, "the tail starts at the last sample");
+            t.Equals(out[6], int16_t{600}, "the tail ramps down");
+            t.Equals(ring.pop(out.data(), 4u), size_t{0}, "the ring is still starving");
+            t.Equals(out[0], int16_t{400}, "the ramp continues where it stopped");
+            t.Equals(out[2], int16_t{200}, "the ramp keeps going");
+            t.Equals(out[4], int16_t{0}, "then silence");
+        });
+
+        tc.Run("repeated underruns grow the restart threshold to its ceiling and stable playback shrinks it", [](TestCase &t)
+        {
+            Spu2RingShaping shaping;
+            shaping.maxRestartFrames = 32u;
+            shaping.decayFrames = 16u;
+            Spu2FrameRing ring(4096u, 8u, 4096u, 0u, shaping);
+            std::vector<int16_t> out(256u);
+            const std::vector<int16_t> frames = constantFrames(100u, 100);
+
+            ring.push(frames.data(), 8u);
+            ring.pop(out.data(), 16u);
+            t.Equals(ring.restartThreshold(), size_t{8}, "a single underrun keeps the base threshold");
+            ring.push(frames.data(), 7u);
+            t.Equals(ring.pop(out.data(), 16u), size_t{0}, "below the threshold playback waits");
+            ring.push(frames.data(), 1u);
+            ring.pop(out.data(), 16u);
+            t.Equals(ring.restartThreshold(), size_t{16}, "a repeated underrun doubles the threshold");
+            ring.push(frames.data(), 16u);
+            ring.pop(out.data(), 32u);
+            t.Equals(ring.restartThreshold(), size_t{32}, "and doubles again");
+            ring.push(frames.data(), 31u);
+            t.Equals(ring.pop(out.data(), 8u), size_t{0}, "the grown threshold is enforced");
+            ring.push(frames.data(), 1u);
+            ring.pop(out.data(), 64u);
+            t.Equals(ring.restartThreshold(), size_t{32}, "the threshold stops at its ceiling");
+            t.Equals(ring.underruns(), uint64_t{4}, "every underrun is counted");
+
+            ring.push(frames.data(), 100u);
+            ring.pop(out.data(), 8u);
+            ring.pop(out.data(), 8u);
+            t.Equals(ring.restartThreshold(), size_t{16}, "a decay period of clean playback halves the threshold");
+            ring.pop(out.data(), 8u);
+            ring.pop(out.data(), 8u);
+            t.Equals(ring.restartThreshold(), size_t{8}, "and it never drops below the base prebuffer");
+            ring.pop(out.data(), 8u);
+            ring.pop(out.data(), 8u);
+            t.Equals(ring.restartThreshold(), size_t{8}, "the base prebuffer is the floor");
+        });
+
+        tc.Run("frames dropped on a full ring are counted and the next block crossfades in", [](TestCase &t)
+        {
+            Spu2RingShaping shaping;
+            shaping.crossfadeFrames = 4u;
+            Spu2FrameRing ring(8u, 1u, 8u, 0u, shaping);
+            const std::vector<int16_t> high = constantFrames(10u, 1000);
+            t.Equals(ring.push(high.data(), 10u), size_t{8}, "only the free space is stored");
+            t.Equals(ring.overflowFrames(), uint64_t{2}, "the dropped frames are counted");
+            std::vector<int16_t> out(16u);
+            t.Equals(ring.pop(out.data(), 8u), size_t{8}, "the stored frames play");
+
+            const std::vector<int16_t> low = constantFrames(6u, -1000);
+            ring.push(low.data(), 6u);
+            t.Equals(ring.pop(out.data(), 6u), size_t{6}, "the next block plays");
+            t.Equals(out[0], int16_t{600}, "it starts close to the last stored frame");
+            t.Equals(out[2], int16_t{200}, "and crossfades");
+            t.Equals(out[6], int16_t{-600}, "towards the new signal");
+            t.Equals(out[8], int16_t{-1000}, "after the crossfade the signal is untouched");
+        });
+
+        tc.Run("a latency trim skips to the target and crossfades from the last frame played", [](TestCase &t)
+        {
+            Spu2RingShaping shaping;
+            shaping.crossfadeFrames = 4u;
+            Spu2FrameRing ring(64u, 1u, 16u, 8u, shaping);
+            std::vector<int16_t> out(16u);
+            const std::vector<int16_t> high = constantFrames(8u, 1000);
+            ring.push(high.data(), 8u);
+            t.Equals(ring.pop(out.data(), 4u), size_t{4}, "playback starts");
+
+            const std::vector<int16_t> low = constantFrames(20u, -1000);
+            ring.push(low.data(), 20u);
+            t.Equals(ring.pop(out.data(), 6u), size_t{6}, "playback continues after the trim");
+            t.Equals(ring.latencyDroppedFrames(), uint64_t{16}, "the queue is trimmed to the target, not the cap");
+            t.Equals(out[0], int16_t{1000}, "the crossfade starts at the last frame played");
+            t.Equals(out[2], int16_t{500}, "and blends");
+            t.Equals(out[6], int16_t{-500}, "into the new read position");
+            t.Equals(out[8], int16_t{-1000}, "after the crossfade the signal is untouched");
         });
     });
 
