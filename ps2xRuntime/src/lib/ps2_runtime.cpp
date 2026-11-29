@@ -1547,6 +1547,18 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
     }
 }
 
+// Set whenever generated code stops and unwinds its host call chain back to the EE scheduler (safe
+// point, cross-function jump, return to an unexpected pc); cleared by the scheduler right before it
+// enters guest code again. dispatchGuestBranch() uses it so that an unwind whose resume pc happens to
+// equal the callee's entry pc (a recursive call interrupted at its own nested call) is not mistaken for
+// a normal return. Without this, the caller resumed on the callee's stack frame (GTA SA CLOTHES octree:
+// root 0x88F520 continued at 0x88F538 with the child's $sp and returned through a garbage $ra).
+namespace ps2x_unwind
+{
+    thread_local bool g_guestUnwinding = false;
+    void clear() noexcept { g_guestUnwinding = false; }
+}
+
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      R5900Context *ctx,
                                      uint32_t targetPc,
@@ -1563,6 +1575,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     // this charge bounds straight-line call chains that have no local loop.
     if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
     {
+        ps2x_unwind::g_guestUnwinding = true;
         return false;
     }
 
@@ -1574,6 +1587,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         }
 
         ctx->pc = targetPc;
+        ps2x_unwind::g_guestUnwinding = true;
         return false;
     }
 
@@ -1608,12 +1622,24 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
+    // The callee unwound toward the scheduler: keep unwinding, whatever pc it left.
+    if (ps2x_unwind::g_guestUnwinding)
+    {
+        return false;
+    }
+
+    // Host stubs that never set pc return with it unchanged.
     if (ctx->pc == entryPc)
     {
         ctx->pc = fallthroughPc;
     }
 
-    return ctx->pc == fallthroughPc;
+    if (ctx->pc != fallthroughPc)
+    {
+        ps2x_unwind::g_guestUnwinding = true;
+        return false;
+    }
+    return true;
 }
 
 void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
@@ -2433,7 +2459,13 @@ void PS2Runtime::postEeEvent(EeEvent event)
 
 bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 {
-    return m_eeScheduler->checkpointDue(cycles);
+    // Generated code returns to the scheduler when this is true (loop back-edges).
+    const bool due = m_eeScheduler->checkpointDue(cycles);
+    if (due)
+    {
+        ps2x_unwind::g_guestUnwinding = true;
+    }
+    return due;
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)

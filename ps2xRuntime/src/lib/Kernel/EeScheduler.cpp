@@ -10,6 +10,12 @@
 #include <limits>
 #include <stdexcept>
 
+// Defined in ps2_runtime.cpp: guest-unwind flag used by PS2Runtime::dispatchGuestBranch().
+namespace ps2x_unwind
+{
+    void clear() noexcept;
+}
+
 namespace
 {
     constexpr int KE_OK = 0;
@@ -303,6 +309,7 @@ void EeScheduler::run()
         {
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
+            ps2x_unwind::clear(); // fresh entry from the scheduler: no unwind in progress
             function(m_rdram, &context, &m_runtime);
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;

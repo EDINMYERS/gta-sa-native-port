@@ -652,7 +652,10 @@ namespace ps2x::iop::detail
         void waitOutsideThread(std::string_view library, uint16_t ordinal, const CpuState &cpu)
         {
             constexpr uint64_t kSliceCycles = 2048u;
-            constexpr uint64_t kGiveUpCycles = kIopClockHz; // a second of IOP time; then fall back to not blocking
+            // Module start routines also wait here (e.g. GTA SA's IOPAUDIO waits for its Load Manager thread
+            // to scan ~60 files on disc, which takes several seconds of IOP time). Giving up after one second
+            // made that init fail; allow 30 seconds of IOP time before falling back to not blocking.
+            constexpr uint64_t kGiveUpCycles = kIopClockHz * 30u;
             std::function<bool()> ready;
             uint64_t wakeCycle = 0u;
             if (iequals(library, "thevent") && ordinal == 10u) // WaitEventFlag
