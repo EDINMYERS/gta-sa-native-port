@@ -1,5 +1,7 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include "ps2_log.h"
+#include <atomic>
 #include <cstring>
 
 enum VIFCmd : uint8_t
@@ -29,6 +31,25 @@ enum VIFCmd : uint8_t
 namespace
 {
     constexpr uint8_t kGifFmtImage = 2u;
+
+    // One log line per (VIF unit, opcode) for VIFcodes the interpreter cannot honour; the stream
+    // desyncs or VU work is lost after these, so the first occurrence is what matters.
+    std::atomic<uint64_t> s_vifReportedOpcodes[2][2] = {};
+
+    bool firstVifReport(int unit, uint8_t opcode)
+    {
+        const uint64_t bit = 1ull << (opcode & 63u);
+        std::atomic<uint64_t> &word = s_vifReportedOpcodes[unit & 1][(opcode >> 6) & 1u];
+        return (word.fetch_or(bit, std::memory_order_relaxed) & bit) == 0u;
+    }
+
+    void reportVifCode(int unit, uint8_t opcode, uint32_t cmd, const char *what)
+    {
+        if (!firstVifReport(unit, opcode))
+            return;
+        RUNTIME_ERROR("[VIF" << unit << "] " << what << " vifcode=0x" << std::hex << cmd << " opcode=0x"
+                             << static_cast<uint32_t>(opcode) << std::dec << " (logged once per opcode)\n");
+    }
 
     uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
     {
@@ -235,6 +256,11 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
             uint32_t totalBytes = sourceVectorCount * bytesPerVector;
             totalBytes = (totalBytes + 3u) & ~3u;
 
+            if (vl != 0u)
+                reportVifCode(0, static_cast<uint8_t>(opcode & 0x6Fu), cmd, "UNPACK format not supported on VIF0, data skipped:");
+            else if ((opcode & 0x10u) != 0u || (vif0_regs.mode & 3u) != 0u)
+                reportVifCode(0, static_cast<uint8_t>(opcode | 0x10u), cmd, "UNPACK mask/STMOD ignored on VIF0:");
+
             if (m_vu0Data && pos + totalBytes <= sizeBytes && vl == 0u)
             {
                 uint32_t vuAddr = static_cast<uint32_t>(imm & 0x3FFu);
@@ -276,8 +302,19 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
                 break;
             continue;
         }
+        else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF || opcode == VIF_MSCNT)
+        {
+            // VU0 micro mode started from VIF0 has no hook into the VU0 interpreter (that needs a
+            // PS2Memory callback, i.e. a header change). Keep parsing so later MPG/UNPACK data still lands.
+            reportVifCode(0, opcode, cmd, "VU0 microprogram start via VIF0 is not executed:");
+            vif0_regs.itop = vif0_regs.itops;
+            continue;
+        }
         else
         {
+            // OFFSET/BASE/MSKPATH3/DIRECT/DIRECTHL are VIF1-only; anything else is undefined. Either way the
+            // payload length is unknown, so parsing stops here.
+            reportVifCode(0, opcode, cmd, "unsupported VIFcode, rest of the VIF0 packet dropped:");
             break;
         }
     }
@@ -697,13 +734,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     }
                     else if (vl == 3u && vn == 3u)
                     {
-                        // V4-5: packed color-like format in a single 16-bit value.
+                        // V4-5: RGBA 5:5:5:1 expanded to 8-bit lanes (R/G/B << 3, A << 7), as the VIF does.
                         uint16_t packed = 0;
                         std::memcpy(&packed, srcVec, sizeof(packed));
-                        decompressed[0] = packed & 0x1Fu;
-                        decompressed[1] = (packed >> 5) & 0x1Fu;
-                        decompressed[2] = (packed >> 10) & 0x1Fu;
-                        decompressed[3] = (packed >> 15) & 0x01u;
+                        decompressed[0] = (packed & 0x1Fu) << 3;
+                        decompressed[1] = ((packed >> 5) & 0x1Fu) << 3;
+                        decompressed[2] = ((packed >> 10) & 0x1Fu) << 3;
+                        decompressed[3] = ((packed >> 15) & 0x01u) << 7;
                     }
                     else
                     {
@@ -769,6 +806,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     std::memcpy(m_vu1Data + destOff, lanes, sizeof(lanes));
                 }
             }
+            else if (totalBytes > 0 && pos + totalBytes > sizeBytes)
+            {
+                reportVifCode(1, static_cast<uint8_t>(opcode & 0x6Fu), cmd, "UNPACK runs past the end of the DMA data, dropped:");
+            }
             pos += totalBytes;
 
             if (pos > sizeBytes)
@@ -777,6 +818,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else
         {
+            // Undefined VIFcode: hardware raises ER1 and stalls (unless ERR.ME1); we skip one word.
+            reportVifCode(1, opcode, cmd, "undefined VIFcode skipped:");
             continue;
         }
     }

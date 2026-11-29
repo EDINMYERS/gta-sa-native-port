@@ -5,6 +5,7 @@
 #include "ps2_vu1_detail.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfenv>
 #include <cmath>
 #include <cstdio>
@@ -1730,6 +1731,8 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     m_state.itop = itop;
     m_state.stoppedByD = false;
     m_state.stoppedByT = false;
+    // A reserved instruction stops one run; without this every later MSCNT would exit at once.
+    m_stopRequested = false;
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
 }
 
@@ -1960,6 +1963,19 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         m_state.haltAfterDelaySlot = false;
         m_pendingHaltD = false;
         m_pendingHaltT = false;
+    }
+    else if (!m_stopRequested && m_cycle >= budgetEnd)
+    {
+        // The caller runs microprograms synchronously and does not resume them, so whatever the program had
+        // left (vertices, XGKICKs, results for the EE) is lost. Say so, rate limited.
+        static std::atomic<uint32_t> s_budgetLogs[2] = {};
+        const uint32_t n = s_budgetLogs[m_unit == Unit::VU1 ? 1 : 0].fetch_add(1u, std::memory_order_relaxed);
+        if (n < 8u || (n & 0x3FFu) == 0u)
+        {
+            RUNTIME_ERROR("[VU" << (m_unit == Unit::VU1 ? "1" : "0") << " budget] microprogram cut off after "
+                                << maxCycles << " cycles at pc=0x" << std::hex << m_state.pc << std::dec
+                                << " (occurrence " << (n + 1u) << ")\n");
+        }
     }
     m_state.cycles = m_cycle;
     if (useVuRounding && previousRoundingMode != -1)

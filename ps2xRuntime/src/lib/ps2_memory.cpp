@@ -229,6 +229,15 @@ namespace
         return nreg == 0u ? 16u : nreg;
     }
 
+    // Rate limit for rare DMAC warnings: the first few, then one in 4096.
+    inline bool shouldLogDmaWarning(std::atomic<uint32_t> &counter)
+    {
+        const uint32_t n = counter.fetch_add(1u, std::memory_order_relaxed);
+        return n < 8u || (n & 0xFFFu) == 0u;
+    }
+
+    // DMAC register map (EE User's Manual, ch. 5): D_PCR is 0x1000E020, D_STADR is 0x1000E060.
+    constexpr uint32_t kDmacStallAddressRegister = 0x1000E060u;
 }
 
 // Helpers for GS VRAM addressing (PSMCT32 path).
@@ -1358,6 +1367,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 {
                     enqueueTransfer(madr, qwc);
                 }
+                else if (mode == 0)
+                {
+                    // Normal mode with QWC=0 moves nothing but still ends the transfer (CIS + handler).
+                    PendingTransfer marker;
+                    marker.fromScratchpad = false;
+                    marker.srcAddr = 0;
+                    marker.qwc = 0;
+                    if (channelBase == 0x1000A000u)
+                        m_pendingGifTransfers.push_back(std::move(marker));
+                    else if (channelBase == 0x10009000u)
+                        m_pendingVif1Transfers.push_back(std::move(marker));
+                    else
+                        m_pendingVif0Transfers.push_back(std::move(marker));
+                }
                 else if (mode == 1)
                 {
                     uint32_t tagAddr = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x30]);
@@ -1365,7 +1388,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asr1 = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x50]);
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
-                    const int kMaxChainTags = 4096;
+                    // Loop guard only: real chains have no tag limit. RenderWare's per-frame VIF1 chains
+                    // (one ref/call per instanced atomic) can pass a few thousand tags in a busy scene.
+                    const int kMaxChainTags = 1 << 18;
+                    const size_t kMaxChainBytes = static_cast<size_t>(64u) << 20u;
+                    static std::atomic<uint32_t> s_chainCapLogs{0u};
+                    static std::atomic<uint32_t> s_chainFaultLogs{0u};
+                    bool chainFault = false;
                     std::vector<uint8_t> chainBuf;
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
@@ -1374,7 +1403,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
                         const bool scratch = isScratchpad(srcAddr);
                         uint32_t src = 0;
-                        src = translateAddress(srcAddr);
+                        try
+                        {
+                            src = translateAddress(srcAddr);
+                        }
+                        catch (const std::exception &)
+                        {
+                            // A bad ref address is a DMAC bus error, not an EE store exception.
+                            chainFault = true;
+                            if (shouldLogDmaWarning(s_chainFaultLogs))
+                                RUNTIME_ERROR("[dma:chain] ch=0x" << std::hex << channelBase << " bad data address 0x" << srcAddr
+                                                                  << " qwc=0x" << qwCount << " tadr=0x" << tagAddr
+                                                                  << std::dec << "; chain stopped\n");
+                            return;
+                        }
                         const uint8_t *base2;
                         uint32_t maxSz2;
                         if (scratch)
@@ -1407,7 +1449,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     {
                         uint32_t tagPhys = 0u;
                         const bool tagScratch = isScratchpad(localTagAddr);
-                        tagPhys = translateAddress(localTagAddr);
+                        try
+                        {
+                            tagPhys = translateAddress(localTagAddr);
+                        }
+                        catch (const std::exception &)
+                        {
+                            return;
+                        }
 
                         const uint8_t *localBase = tagScratch ? m_scratchpad : m_rdram;
                         const uint32_t localMax = tagScratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
@@ -1425,11 +1474,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                     int tagsProcessed = 0;
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
+                    uint32_t madrAfter = m_ioRegisters[channelBase + 0x10];
                     bool stalled = false;
+                    bool chainEnded = false;
                     if (m_stalledDrainChannel == channelBase)
                         m_stalledDrainChannel = 0u;
 
-                    while (tagsProcessed < kMaxChainTags)
+                    while (tagsProcessed < kMaxChainTags && chainBuf.size() < kMaxChainBytes)
                     {
                         const uint32_t currentTagAddr = tagAddr;
                         const bool tagInSPR = isScratchpad(tagAddr);
@@ -1440,6 +1491,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         }
                         catch (...)
                         {
+                            chainFault = true;
+                            if (shouldLogDmaWarning(s_chainFaultLogs))
+                                RUNTIME_ERROR("[dma:chain] ch=0x" << std::hex << channelBase << " bad tag address 0x" << tagAddr
+                                                                  << std::dec << " after " << tagsProcessed << " tags; chain stopped\n");
                             break;
                         }
                         const uint8_t *tagBase;
@@ -1455,7 +1510,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             tagMax = PS2_RAM_SIZE;
                         }
                         if (physTag + 16 > tagMax)
+                        {
+                            chainFault = true;
+                            if (shouldLogDmaWarning(s_chainFaultLogs))
+                                RUNTIME_ERROR("[dma:chain] ch=0x" << std::hex << channelBase << " tag address 0x" << tagAddr
+                                                                  << std::dec << " out of range; chain stopped\n");
                             break;
+                        }
 
                         const uint8_t *tp = tagBase + physTag;
                         uint64_t tag = loadScalar<uint64_t>(tp, 0, 16, "dma chain tag", tagAddr);
@@ -1549,15 +1610,31 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             appendVifTagData(currentTagAddr);
 
                         if (hasPayload)
+                        {
                             appendData(dataAddr, tagQwc);
+                            if (chainFault)
+                                break;
+                        }
+                        madrAfter = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
                         if (irq && tieEnabled)
                             endChain = true;
                         if (endChain)
+                        {
+                            chainEnded = true;
                             break;
+                        }
+                    }
+
+                    if (!chainEnded && !stalled && !chainFault && shouldLogDmaWarning(s_chainCapLogs))
+                    {
+                        RUNTIME_ERROR("[dma:chain] ch=0x" << std::hex << channelBase << " stopped at tadr=0x" << tagAddr
+                                                          << std::dec << " after " << tagsProcessed << " tags / "
+                                                          << chainBuf.size() << " bytes (loop guard); rest of chain dropped\n");
                     }
 
                     if (stalled)
                         m_stalledDrainChannel = channelBase;
+                    m_ioRegisters[channelBase + 0x10] = madrAfter;
                     m_ioRegisters[channelBase + 0x30] = tagAddr;
                     m_ioRegisters[channelBase + 0x40] = asr0;
                     m_ioRegisters[channelBase + 0x50] = asr1;
@@ -1565,7 +1642,23 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                     m_ioRegisters[channelBase + 0x00] = chcr;
 
-                    if (!chainBuf.empty())
+                    if (chainBuf.empty() && !stalled)
+                    {
+                        // Nothing to send (zero-length tags, no TTE): the channel still finishes, so queue an
+                        // empty transfer to raise D_STAT.CIS and the DMAC handler. RenderWare counts one
+                        // completion interrupt per kick and stalls its packet queue if one never arrives.
+                        PendingTransfer marker;
+                        marker.fromScratchpad = false;
+                        marker.srcAddr = 0;
+                        marker.qwc = 0;
+                        if (channelBase == 0x1000A000u)
+                            m_pendingGifTransfers.push_back(std::move(marker));
+                        else if (channelBase == 0x10009000u)
+                            m_pendingVif1Transfers.push_back(std::move(marker));
+                        else if (channelBase == 0x10008000u)
+                            m_pendingVif0Transfers.push_back(std::move(marker));
+                    }
+                    else if (!chainBuf.empty())
                     {
                         PendingTransfer pt;
                         pt.fromScratchpad = false;
@@ -1739,7 +1832,7 @@ bool PS2Memory::dmaStallBlocks(uint32_t channelBase, uint32_t dataAddr, uint32_t
 {
     // D_CTRL.STD names the drain channel that honours D_STADR; REFS tags on it wait for the source.
     static constexpr uint32_t kDCtrl = 0x1000E000u;
-    static constexpr uint32_t kDStadr = 0x1000E020u;
+    static constexpr uint32_t kDStadr = kDmacStallAddressRegister;
     const uint32_t dctrl = m_ioRegisters.count(kDCtrl) ? m_ioRegisters[kDCtrl] : 0u;
     const uint32_t drain = (dctrl >> 6u) & 0x3u;
     const bool isDrain = (drain == 1u && channelBase == 0x10009000u) || (drain == 2u && channelBase == 0x1000A000u) ||
@@ -1762,7 +1855,7 @@ bool PS2Memory::dmaStallBlocks(uint32_t channelBase, uint32_t dataAddr, uint32_t
 void PS2Memory::advanceDmaStallAddress(uint32_t sourceChannel, uint32_t physicalEnd)
 {
     static constexpr uint32_t kDCtrl = 0x1000E000u;
-    static constexpr uint32_t kDStadr = 0x1000E020u;
+    static constexpr uint32_t kDStadr = kDmacStallAddressRegister;
     const uint32_t dctrl = m_ioRegisters.count(kDCtrl) ? m_ioRegisters[kDCtrl] : 0u;
     if (((dctrl >> 4u) & 0x3u) != sourceChannel)
         return;
