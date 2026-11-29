@@ -19,6 +19,10 @@
 #include "iop_emulator_const.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <cctype>
 #include <map>
@@ -40,6 +44,29 @@ namespace ps2x::iop::detail
         constexpr uint32_t kCallStackCapacity = (kCallStackLimit - kCallStackBase) / kCallStackSize;
         constexpr uint64_t kCdvdCompletionCycles = 128u;
         constexpr uint64_t kSifDmaCompletionCycles = 128u;
+        // IOP time run ahead of the EE (synchronous waits, RPC priority waits, slice overshoot) is paid
+        // back by later EE time, but never more than this much: one long boot wait must not freeze the
+        // IOP for seconds afterwards. Override with PS2X_IOP_DEBT_CAP_MS.
+        constexpr uint64_t kDefaultIopDebtCapMs = 250u;
+
+        bool envFlag(const char *name)
+        {
+            const char *value = std::getenv(name);
+            return value && *value && std::strcmp(value, "0") != 0;
+        }
+
+        uint64_t iopDebtCapCycles()
+        {
+            uint64_t ms = kDefaultIopDebtCapMs;
+            if (const char *value = std::getenv("PS2X_IOP_DEBT_CAP_MS"); value && *value)
+            {
+                char *end = nullptr;
+                const unsigned long long parsed = std::strtoull(value, &end, 10);
+                if (end != value)
+                    ms = std::min<unsigned long long>(parsed, 3'600'000ull);
+            }
+            return ms * kIopClockHz / 1000u;
+        }
 
         uint32_t physicalAddress(uint32_t address)
         {
@@ -139,6 +166,8 @@ namespace ps2x::iop::detail
             spu2Output.clear();
             totalInstructions = 0;
             eeCycleCarry = 0;
+            eeIopTarget = 0;
+            timing = {};
             activeCpu = nullptr;
             lastError.clear();
             servicingDmaInterrupts = false;
@@ -698,6 +727,105 @@ namespace ps2x::iop::detail
             return rpc.handleRpc(request, *this);
         }
 
+        // Free-running IOP advance paid for by EE time. The IOP keeps an absolute target clock: the IOP
+        // cycle the EE has paid for so far. It runs only while it is behind that target, so IOP time
+        // spent while the EE was blocked (waitOutsideThread, the handleRpc priority wait, handler code,
+        // module start, slice overshoot) is absorbed by later EE time instead of leaking as extra IOP
+        // speed (+3% audio_rate, the boot audio burst). Only this path is throttled: synchronous waits
+        // call runCycles directly and always make progress, so the debt can never stall a wait the EE
+        // is blocked on. Timers, vblank waits, CDVD/SIF completions and SPU2 AutoDMA are all clocked
+        // from totalCycles, so they pause and resume together with it.
+        void advanceFromEe(uint64_t iopCycles) noexcept
+        {
+            timing.windowGranted += iopCycles;
+            if (legacyTiming)
+            {
+                eeIopTarget += iopCycles;
+                if (iopCycles)
+                    runCycles(iopCycles);
+                noteTiming();
+                return;
+            }
+
+            // Forgive debt beyond the cap before this grant applies, so the grant itself is never lost
+            // to forgiveness (a cap of 0 then means "never carry debt between EE slices").
+            if (totalCycles > eeIopTarget + debtCapCycles)
+            {
+                const uint64_t floor = totalCycles - debtCapCycles;
+                timing.windowForgiven += floor - eeIopTarget;
+                eeIopTarget = floor;
+            }
+            eeIopTarget += iopCycles;
+            if (eeIopTarget > totalCycles)
+            {
+                const uint64_t run = eeIopTarget - totalCycles;
+                if (run < iopCycles)
+                    timing.windowAbsorbed += iopCycles - run;
+                runCycles(run);
+            }
+            else if (iopCycles)
+            {
+                timing.windowAbsorbed += iopCycles;
+                ++timing.windowThrottled;
+            }
+            noteTiming();
+        }
+
+        uint64_t currentDebt() const noexcept
+        {
+            return totalCycles > eeIopTarget ? totalCycles - eeIopTarget : 0u;
+        }
+
+        // [iop:timing] once per 5 s of host time, with PS2X_PERF_LOG (next to the [perf] line) or
+        // PS2X_IOP_TIMING_LOG. iop_vs_ee is IOP cycles run per IOP cycle the EE paid for (1.000 when
+        // locked; legacy mode shows the run-ahead leak).
+        void noteTiming() noexcept
+        {
+            timing.windowMaxDebt = std::max(timing.windowMaxDebt, currentDebt());
+            if (!timingLog)
+                return;
+            const auto now = std::chrono::steady_clock::now();
+            if (!timing.started)
+            {
+                timing.started = true;
+                timing.lastReport = now;
+                timing.lastCycles = totalCycles;
+                timing.windowGranted = 0u;
+                return;
+            }
+            const double elapsed = std::chrono::duration<double>(now - timing.lastReport).count();
+            if (elapsed < 5.0)
+                return;
+            const auto ms = [](uint64_t cycles)
+            { return static_cast<double>(cycles) * 1000.0 / static_cast<double>(kIopClockHz); };
+            const uint64_t ran = totalCycles - timing.lastCycles;
+            char line[320];
+            std::snprintf(line, sizeof(line),
+                          "[iop:timing] mode=%s debt_ms=%.1f max_debt_ms=%.1f absorbed_ms=+%.1f forgiven_ms=+%.1f "
+                          "throttled_slices=+%llu iop_vs_ee=%.4f iop_rate_mhz=%.3f cap_ms=%.0f",
+                          legacyTiming ? "legacy" : "ee-paced",
+                          ms(currentDebt()),
+                          ms(timing.windowMaxDebt),
+                          ms(timing.windowAbsorbed),
+                          ms(timing.windowForgiven),
+                          static_cast<unsigned long long>(timing.windowThrottled),
+                          timing.windowGranted ? static_cast<double>(ran) / static_cast<double>(timing.windowGranted) : 0.0,
+                          static_cast<double>(ran) / elapsed / 1e6,
+                          ms(debtCapCycles));
+            try
+            {
+                log(LogLevel::Info, line);
+            }
+            catch (...)
+            {
+            }
+            const bool started = timing.started;
+            timing = {};
+            timing.started = started;
+            timing.lastReport = now;
+            timing.lastCycles = totalCycles;
+        }
+
         void advanceSpu2()
         {
             constexpr size_t kFlushFrames = 512u;
@@ -883,6 +1011,23 @@ namespace ps2x::iop::detail
         std::vector<int16_t> spu2Output;
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;
+        // EE-paced IOP clock, see advanceFromEe. PS2X_IOP_TIMING_LEGACY=1 restores the relative
+        // "run n cycles from wherever the IOP is" stepping.
+        const bool legacyTiming = envFlag("PS2X_IOP_TIMING_LEGACY");
+        const uint64_t debtCapCycles = iopDebtCapCycles();
+        const bool timingLog = std::getenv("PS2X_PERF_LOG") != nullptr || envFlag("PS2X_IOP_TIMING_LOG");
+        uint64_t eeIopTarget = 0;
+        struct TimingWindow
+        {
+            bool started = false;
+            std::chrono::steady_clock::time_point lastReport{};
+            uint64_t lastCycles = 0u;
+            uint64_t windowGranted = 0u;
+            uint64_t windowAbsorbed = 0u;
+            uint64_t windowForgiven = 0u;
+            uint64_t windowThrottled = 0u;
+            uint64_t windowMaxDebt = 0u;
+        } timing;
         CpuState *activeCpu = nullptr;
         std::string lastError;
         bool servicingDmaInterrupts = false;
@@ -936,8 +1081,7 @@ namespace ps2x::iop::detail
         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
         const uint64_t iopCycles = total / 8u;
         m_impl->eeCycleCarry = total % 8u;
-        if (iopCycles)
-            m_impl->runCycles(iopCycles);
+        m_impl->advanceFromEe(iopCycles);
     }
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)

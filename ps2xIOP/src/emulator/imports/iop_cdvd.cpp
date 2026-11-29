@@ -10,6 +10,7 @@
 #include <ctime>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -203,6 +204,8 @@ namespace ps2x::iop::detail
             nodes.clear();
             metadataSectors.clear();
             imageHandle = 0u;
+            lastFileNode = std::numeric_limits<size_t>::max();
+            readFailureLogs = 0u;
         }
 
         bool dispatchImport(uint16_t ordinal, IopCpuState &cpu)
@@ -667,12 +670,38 @@ namespace ps2x::iop::detail
 
         IsoNode *fileForSector(uint32_t lsn)
         {
-            for (IsoNode &node : nodes)
+            // Streaming reads walk one file sector by sector; check the file the last sector came from first.
+            if (lastFileNode < nodes.size())
             {
+                IsoNode &cached = nodes[lastFileNode];
+                if (!cached.directory && lsn >= cached.lsn && lsn < cached.lsn + cached.sectors)
+                    return &cached;
+            }
+            for (size_t index = 0u; index < nodes.size(); ++index)
+            {
+                IsoNode &node = nodes[index];
                 if (!node.directory && lsn >= node.lsn && lsn < node.lsn + node.sectors)
+                {
+                    lastFileNode = index;
                     return &node;
+                }
             }
             return nullptr;
+        }
+
+        // A failed read only sets sceCdGetError; say which request failed, a bounded number of times.
+        void reportReadFailure(uint32_t lsn, uint32_t sectors, uint32_t destination, const char *reason)
+        {
+            constexpr uint32_t kMaxReadFailureLogs = 16u;
+            if (readFailureLogs >= kMaxReadFailureLogs)
+                return;
+            ++readFailureLogs;
+            char line[200];
+            std::snprintf(line, sizeof(line),
+                          "[IOP:cdvd] sceCdRead failed (%s) lsn=%u sectors=%u dst=0x%x volume_sectors=%u%s",
+                          reason, lsn, sectors, destination, volumeSectors,
+                          readFailureLogs == kMaxReadFailureLogs ? " (further failures not logged)" : "");
+            host.log(LogLevel::Warning, line);
         }
 
         bool readVirtualSector(uint32_t lsn, uint8_t *destination)
@@ -712,6 +741,7 @@ namespace ps2x::iop::detail
             const uint64_t byteCount64 = static_cast<uint64_t>(sectors) * kSectorSize;
             if (byteCount64 > IopMemory::RamSize || !memory.ownsRamRange(destination, static_cast<size_t>(byteCount64)))
             {
+                reportReadFailure(lsn, sectors, destination, "destination outside IOP RAM");
                 lastError = kCdvdErrorRead;
                 return false;
             }
@@ -751,6 +781,7 @@ namespace ps2x::iop::detail
 
             if (!read || !memory.writeRam(destination, bytes.data(), bytes.size()))
             {
+                reportReadFailure(lsn, sectors, destination, read ? "IOP RAM write" : "host read / LSN out of range");
                 lastError = kCdvdErrorRead;
                 return false;
             }
@@ -774,6 +805,8 @@ namespace ps2x::iop::detail
         bool virtualIsoBuilt = false;
         bool virtualIsoValid = false;
         uint32_t volumeSectors = 0u;
+        size_t lastFileNode = std::numeric_limits<size_t>::max();
+        uint32_t readFailureLogs = 0u;
         std::vector<IsoNode> nodes;
         std::unordered_map<uint32_t, std::array<uint8_t, kSectorSize>> metadataSectors;
     };
