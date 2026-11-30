@@ -206,7 +206,8 @@ namespace ps2_stubs
 
     void sceDmaSendI(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, submitDmaSend(rdram, ctx, runtime, false));
+        // libdma sceDmaSendI(d, addr, size) is a normal-mode (MADR/QWC) transfer with the IRQ bit, not a chain.
+        setReturnS32(ctx, submitDmaSend(rdram, ctx, runtime, true));
     }
 
     void sceDmaSendM(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

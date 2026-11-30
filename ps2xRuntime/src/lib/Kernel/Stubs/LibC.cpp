@@ -76,6 +76,260 @@ namespace ps2_stubs
             return writeGuestBytes(rdram, runtime, file + kOffsetP, reinterpret_cast<const uint8_t *>(&nextCursor), 4u) &&
                    writeGuestBytes(rdram, runtime, file + kOffsetW, reinterpret_cast<const uint8_t *>(&nextRoom), 4u);
         }
+
+        // Guest newlib FILE (EE newlib, 32-bit pointers). fopen/sscanf/sprintf stay guest code and build
+        // these structs in guest memory, while fread/fflush are bound to host stubs. Without this, every
+        // sscanf "%c" (newlib __svfscanf calls fread(dst, 1, width, fp) on its stack string FILE) failed
+        // and left its outputs unwritten (GTA SA CGridRef::Init then strcpy'd stale stack text to a
+        // negative GridRefList index).
+        constexpr uint32_t kGuestFileP = 0x00u;
+        constexpr uint32_t kGuestFileR = 0x04u;
+        constexpr uint32_t kGuestFileW = 0x08u;
+        constexpr uint32_t kGuestFileFlags = 0x0Cu; // u16, _file (u16) follows at 0x0E
+        constexpr uint32_t kGuestFileFd = 0x0Eu;
+        constexpr uint32_t kGuestFileBfBase = 0x10u;
+        constexpr uint32_t kGuestFileBfSize = 0x14u;
+        constexpr uint32_t kGuestFileUbBase = 0x30u;
+        constexpr uint32_t kGuestFileUp = 0x38u;
+        constexpr uint32_t kGuestFileUr = 0x3Cu;
+        constexpr uint32_t kGuestFileUbuf = 0x40u;
+        constexpr uint16_t kSfLbf = 0x0001u;
+        constexpr uint16_t kSfNbf = 0x0002u;
+        constexpr uint16_t kSfRd = 0x0004u;
+        constexpr uint16_t kSfWr = 0x0008u;
+        constexpr uint16_t kSfEof = 0x0020u;
+        constexpr uint16_t kSfErr = 0x0040u;
+        constexpr uint16_t kSfStr = 0x0200u;
+        constexpr uint16_t kSfMod = 0x2000u;
+        // Host fopen handles are small counters; a guest FILE* is a real guest address.
+        constexpr uint32_t kGuestFileMinAddr = 0x1000u;
+
+        bool readGuestFileWord(uint8_t *rdram, PS2Runtime *runtime, uint32_t file, uint32_t offset, uint32_t &out)
+        {
+            return tryReadWordFromGuest(rdram, runtime, file + offset, out);
+        }
+
+        bool writeGuestFileWord(uint8_t *rdram, PS2Runtime *runtime, uint32_t file, uint32_t offset, uint32_t value)
+        {
+            return writeGuestBytes(rdram, runtime, file + offset, reinterpret_cast<const uint8_t *>(&value), 4u);
+        }
+
+        bool writeGuestFileFlags(uint8_t *rdram, PS2Runtime *runtime, uint32_t file, uint16_t flags)
+        {
+            const uint8_t bytes[2] = {static_cast<uint8_t>(flags & 0xFFu), static_cast<uint8_t>(flags >> 8)};
+            return writeGuestBytes(rdram, runtime, file + kGuestFileFlags, bytes, 2u);
+        }
+
+        bool readGuestFileFlags(uint8_t *rdram, PS2Runtime *runtime, uint32_t file, uint16_t &flags)
+        {
+            uint32_t word = 0u;
+            if (file < kGuestFileMinAddr || (file & 3u) != 0u ||
+                !readGuestFileWord(rdram, runtime, file, kGuestFileFlags, word))
+            {
+                return false;
+            }
+            flags = static_cast<uint16_t>(word & 0xFFFFu);
+            return true;
+        }
+
+        bool copyGuestToGuest(uint8_t *rdram, PS2Runtime *runtime, uint32_t dst, uint32_t src, uint32_t len)
+        {
+            if (len == 0u)
+            {
+                return true;
+            }
+            std::vector<uint8_t> tmp(len);
+            for (uint32_t i = 0; i < len; ++i)
+            {
+                if (!tryReadByteFromGuest(rdram, runtime, src + i, tmp[i]))
+                {
+                    return false;
+                }
+            }
+            return writeGuestBytes(rdram, runtime, dst, tmp.data(), len);
+        }
+
+        void warnGuestFile(const char *op, uint32_t file, const char *why)
+        {
+            static std::mutex s_mutex;
+            static std::unordered_map<std::string, uint32_t> s_counts;
+            uint32_t count = 0u;
+            {
+                std::lock_guard<std::mutex> lock(s_mutex);
+                count = ++s_counts[std::string(op) + why];
+            }
+            if (count <= 4u)
+            {
+                std::cerr << "[" << op << "] guest FILE 0x" << std::hex << file << std::dec << ": " << why << std::endl;
+            }
+        }
+
+        // newlib __srefill, limited to what a host stub can do without running guest code: drop an
+        // ungetc buffer and resume the saved one, or latch EOF on a string stream (sscanf's _read is
+        // eofread). Streams backed by a guest _read callback cannot be refilled from here.
+        bool refillGuestFile(uint8_t *rdram, PS2Runtime *runtime, uint32_t file)
+        {
+            uint16_t flags = 0u;
+            if (!readGuestFileFlags(rdram, runtime, file, flags) || (flags & kSfEof) != 0u)
+            {
+                return false;
+            }
+            if ((flags & kSfRd) == 0u)
+            {
+                warnGuestFile("fread", file, "stream is not in read mode");
+                return false;
+            }
+
+            uint32_t ubBase = 0u;
+            if (readGuestFileWord(rdram, runtime, file, kGuestFileUbBase, ubBase) && ubBase != 0u)
+            {
+                if (ubBase != file + kGuestFileUbuf)
+                {
+                    warnGuestFile("fread", file, "heap ungetc buffer dropped without free");
+                }
+                uint32_t up = 0u;
+                uint32_t ur = 0u;
+                readGuestFileWord(rdram, runtime, file, kGuestFileUp, up);
+                readGuestFileWord(rdram, runtime, file, kGuestFileUr, ur);
+                writeGuestFileWord(rdram, runtime, file, kGuestFileUbBase, 0u);
+                writeGuestFileWord(rdram, runtime, file, kGuestFileR, ur);
+                if (ur != 0u)
+                {
+                    writeGuestFileWord(rdram, runtime, file, kGuestFileP, up);
+                    return true;
+                }
+            }
+
+            if ((flags & kSfStr) != 0u)
+            {
+                uint32_t base = 0u;
+                readGuestFileWord(rdram, runtime, file, kGuestFileBfBase, base);
+                writeGuestFileWord(rdram, runtime, file, kGuestFileP, base);
+                writeGuestFileWord(rdram, runtime, file, kGuestFileR, 0u);
+                writeGuestFileFlags(rdram, runtime, file, static_cast<uint16_t>((flags & ~kSfMod) | kSfEof));
+                return false;
+            }
+
+            warnGuestFile("fread", file, "refill needs the guest _read callback; short read");
+            return false;
+        }
+
+        // newlib fread on a guest FILE: drain _p/_r, refilling as above. Returns items read.
+        uint32_t readGuestFile(uint8_t *rdram, PS2Runtime *runtime, uint32_t file, uint32_t dst, uint32_t size, uint32_t count)
+        {
+            const uint64_t total64 = static_cast<uint64_t>(size) * count;
+            if (total64 == 0u || total64 > PS2_RAM_SIZE)
+            {
+                return 0u;
+            }
+            const uint32_t total = static_cast<uint32_t>(total64);
+            uint32_t resid = total;
+            uint32_t r = 0u;
+            uint32_t p = 0u;
+            if (!readGuestFileWord(rdram, runtime, file, kGuestFileR, r))
+            {
+                return 0u;
+            }
+            if (static_cast<int32_t>(r) < 0)
+            {
+                r = 0u;
+                writeGuestFileWord(rdram, runtime, file, kGuestFileR, 0u);
+            }
+            while (resid > r)
+            {
+                if (!readGuestFileWord(rdram, runtime, file, kGuestFileP, p) ||
+                    !copyGuestToGuest(rdram, runtime, dst, p, r))
+                {
+                    return (total - resid) / size;
+                }
+                writeGuestFileWord(rdram, runtime, file, kGuestFileP, p + r);
+                dst += r;
+                resid -= r;
+                if (!refillGuestFile(rdram, runtime, file) ||
+                    !readGuestFileWord(rdram, runtime, file, kGuestFileR, r))
+                {
+                    return (total - resid) / size;
+                }
+            }
+            if (!readGuestFileWord(rdram, runtime, file, kGuestFileP, p) ||
+                !copyGuestToGuest(rdram, runtime, dst, p, resid))
+            {
+                return (total - resid) / size;
+            }
+            writeGuestFileWord(rdram, runtime, file, kGuestFileR, r - resid);
+            writeGuestFileWord(rdram, runtime, file, kGuestFileP, p + resid);
+            return count;
+        }
+
+        // newlib fflush/__sflush on a guest FILE. Pending bytes of guest stdout/stderr go to the host
+        // streams; anything else would need the guest _write callback and is dropped with a warning.
+        int32_t flushGuestFile(uint8_t *rdram, PS2Runtime *runtime, uint32_t file)
+        {
+            uint16_t flags = 0u;
+            uint32_t base = 0u;
+            if (!readGuestFileFlags(rdram, runtime, file, flags))
+            {
+                return -1;
+            }
+            if ((flags & kSfWr) == 0u || (flags & kSfStr) != 0u ||
+                !readGuestFileWord(rdram, runtime, file, kGuestFileBfBase, base) || base == 0u)
+            {
+                return 0;
+            }
+            uint32_t p = 0u;
+            uint32_t bfSize = 0u;
+            uint32_t fdWord = 0u;
+            readGuestFileWord(rdram, runtime, file, kGuestFileP, p);
+            readGuestFileWord(rdram, runtime, file, kGuestFileBfSize, bfSize);
+            readGuestFileWord(rdram, runtime, file, kGuestFileFlags, fdWord);
+            const int16_t fd = static_cast<int16_t>(fdWord >> 16);
+            (void)kGuestFileFd;
+            const int32_t pending = static_cast<int32_t>(p - base);
+            writeGuestFileWord(rdram, runtime, file, kGuestFileP, base);
+            writeGuestFileWord(rdram, runtime, file, kGuestFileW, (flags & (kSfLbf | kSfNbf)) != 0u ? 0u : bfSize);
+            if (pending <= 0)
+            {
+                return 0;
+            }
+            if (fd == 1 || fd == 2)
+            {
+                const std::string text = readPs2CStringBounded(rdram, runtime, base, static_cast<size_t>(pending));
+                std::ostream &os = (fd == 1) ? static_cast<std::ostream &>(std::cout) : std::cerr;
+                os.write(text.data(), static_cast<std::streamsize>(std::min<size_t>(text.size(), static_cast<size_t>(pending))));
+                os.flush();
+                return 0;
+            }
+            warnGuestFile("fflush", file, "pending bytes dropped (guest _write callback not callable)");
+            return 0;
+        }
+
+        // EE newlib's double routines (sin, cos, atan, floor, fabs) are soft-float: the double arrives in
+        // $a0 and returns in $v0 (64-bit GPRs). GTA SA calls them as fptodp -> cos/sin -> dptofp, so a
+        // float-only stub returned the input angle. Float-ABI callers ($f12 -> $f0) are still served.
+        bool gprHoldsDouble(R5900Context *ctx, int reg)
+        {
+            const uint64_t raw = GPR_U64(ctx, reg);
+            const uint32_t lo = static_cast<uint32_t>(raw);
+            const uint32_t hi = static_cast<uint32_t>(raw >> 32);
+            const uint32_t signExt = (lo & 0x80000000u) != 0u ? 0xFFFFFFFFu : 0u;
+            // A 32-bit value sign-extended into the register cannot be a normal double (high word 0 or ~0).
+            return raw == 0u || hi != signExt;
+        }
+
+        double gprAsDouble(R5900Context *ctx, int reg)
+        {
+            const uint64_t raw = GPR_U64(ctx, reg);
+            double value = 0.0;
+            std::memcpy(&value, &raw, sizeof(value));
+            return value;
+        }
+
+        void setDoubleReturn(R5900Context *ctx, double value)
+        {
+            uint64_t raw = 0u;
+            std::memcpy(&raw, &value, sizeof(raw));
+            setReturnU64(ctx, raw);
+        }
     }
 
     void malloc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -797,10 +1051,19 @@ namespace ps2_stubs
 
         uint8_t *hostPtr = getMemPtr(rdram, ptrAddr);
         FILE *fp = get_file_ptr(file_handle);
+        uint16_t guestFlags = 0u;
 
         if (hostPtr && fp && size > 0 && count > 0)
         {
             items_read = ::fread(hostPtr, size, count, fp);
+        }
+        else if (!fp && size > 0 && count > 0 && readGuestFileFlags(rdram, runtime, file_handle, guestFlags))
+        {
+            items_read = readGuestFile(rdram, runtime, file_handle, ptrAddr, size, count);
+        }
+        else if (size == 0 || count == 0)
+        {
+            items_read = 0;
         }
         else
         {
@@ -940,7 +1203,13 @@ namespace ps2_stubs
             }
             else
             {
-                std::cerr << "fflush error: Invalid file handle 0x" << std::hex << file_handle << std::dec << std::endl;
+                // Guest newlib FILEs (fclose, fseek and __srefill's lflush walk call fflush on them).
+                ret = flushGuestFile(rdram, runtime, file_handle);
+                if (ret != 0)
+                {
+                    ret = EOF;
+                    std::cerr << "fflush error: Invalid file handle 0x" << std::hex << file_handle << std::dec << std::endl;
+                }
             }
         }
         // returns 0 on success, EOF on error.
@@ -957,6 +1226,8 @@ namespace ps2_stubs
     {
         float arg = ctx->f[12];
         ctx->f[0] = ::sinf(arg);
+        if (gprHoldsDouble(ctx, 4))
+            setDoubleReturn(ctx, std::sin(gprAsDouble(ctx, 4)));
     }
 
     void __kernel_sinf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -971,6 +1242,8 @@ namespace ps2_stubs
     {
         float arg = ctx->f[12];
         ctx->f[0] = ::cosf(arg);
+        if (gprHoldsDouble(ctx, 4))
+            setDoubleReturn(ctx, std::cos(gprAsDouble(ctx, 4)));
     }
 
     void __kernel_cosf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -986,9 +1259,15 @@ namespace ps2_stubs
         constexpr float kPi = 3.14159265358979323846f;
         constexpr float kHalfPi = kPi * 0.5f;
         constexpr float kInvHalfPi = 2.0f / kPi;
-        const int32_t n = static_cast<int32_t>(std::nearbyintf(x * kInvHalfPi));
-        const float y0 = x - (static_cast<float>(n) * kHalfPi);
-        const float y1 = 0.0f;
+        (void)kHalfPi;
+        (void)kInvHalfPi;
+        // Reduce in double so large angles keep newlib's accuracy; y1 carries the float rounding tail
+        // that __kernel_sinf/__kernel_cosf add back.
+        constexpr double kHalfPiD = 1.57079632679489661923;
+        const double n = std::nearbyint(static_cast<double>(x) / kHalfPiD);
+        const double reduced = static_cast<double>(x) - (n * kHalfPiD);
+        const float y0 = static_cast<float>(reduced);
+        const float y1 = static_cast<float>(reduced - static_cast<double>(y0));
 
         const uint32_t yOutAddr = getRegU32(ctx, 4);
         if (float *yOut0 = reinterpret_cast<float *>(getMemPtr(rdram, yOutAddr)); yOut0)
@@ -1000,7 +1279,7 @@ namespace ps2_stubs
             *yOut1 = y1;
         }
 
-        setReturnS32(ctx, n);
+        setReturnS32(ctx, static_cast<int32_t>(n));
     }
 
     void tan(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1051,12 +1330,16 @@ namespace ps2_stubs
     {
         float arg = ctx->f[12];
         ctx->f[0] = ::floorf(arg);
+        if (gprHoldsDouble(ctx, 4))
+            setDoubleReturn(ctx, std::floor(gprAsDouble(ctx, 4)));
     }
 
     void fabs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         float arg = ctx->f[12];
         ctx->f[0] = ::fabsf(arg);
+        if (gprHoldsDouble(ctx, 4))
+            setDoubleReturn(ctx, std::fabs(gprAsDouble(ctx, 4)));
     }
     void abs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -1081,6 +1364,14 @@ namespace ps2_stubs
         if (ctx)
         {
             ctx->f[0] = out;
+        }
+
+        // Soft-float double atan (EE newlib, reached from __ieee754_atan2): double in $a0, result in $v0.
+        // A zero $a0 stays on the legacy float-bits path above (atan(0.0) is 0 either way for $f0).
+        if (ctx && GPR_U64(ctx, 4) != 0u && gprHoldsDouble(ctx, 4))
+        {
+            setDoubleReturn(ctx, std::atan(gprAsDouble(ctx, 4)));
+            return;
         }
 
         uint32_t outRaw = 0u;
