@@ -1723,12 +1723,13 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
                             GS &gs, PS2Memory *memory,
                             uint32_t top, uint32_t itop, uint32_t maxCycles)
 {
+    if (m_unit == Unit::VU1 && vu1StatsEnabled())
+        vu1Stats().resumes.fetch_add(1u, std::memory_order_relaxed);
+
     m_state.top = top;
     m_state.itop = itop;
     m_state.stoppedByD = false;
     m_state.stoppedByT = false;
-    if (m_unit == Unit::VU1 && vu1StatsEnabled())
-        vu1Stats().resumes.fetch_add(1u, std::memory_order_relaxed);
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
 }
 
