@@ -2206,6 +2206,16 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         return;
     }
 
+    {
+        // Start hidden so the debugger never covers the game; F1 toggles it, PS2X_DEBUG_UI=1 shows it at start.
+        static bool s_initialVisibilityApplied = false;
+        if (!s_initialVisibilityApplied)
+        {
+            s_initialVisibilityApplied = true;
+            if (m_visible && std::getenv("PS2X_DEBUG_UI") == nullptr)
+                toggleVisible();
+        }
+    }
     if (IsKeyPressed(KEY_F1))
     {
         toggleVisible();

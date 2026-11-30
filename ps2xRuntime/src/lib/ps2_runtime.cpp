@@ -2752,6 +2752,25 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         EndDrawing();
+        {
+            // PS2X_SCREENSHOT_EVERY=<seconds>: save the presented window to <cwd>\screens\shot_NNNNN.png.
+            static const char *s_every = std::getenv("PS2X_SCREENSHOT_EVERY");
+            if (s_every != nullptr)
+            {
+                static const double s_period = std::max(0.5, std::atof(s_every));
+                static double s_next = GetTime() + s_period;
+                static int s_index = 0;
+                if (GetTime() >= s_next)
+                {
+                    s_next = GetTime() + s_period;
+                    std::error_code ec;
+                    std::filesystem::create_directories("screens", ec);
+                    char name[64];
+                    std::snprintf(name, sizeof(name), "screens/shot_%05d.png", s_index++);
+                    TakeScreenshot(name);
+                }
+            }
+        }
 
         if (WindowShouldClose())
         {
