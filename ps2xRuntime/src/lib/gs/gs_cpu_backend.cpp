@@ -44,6 +44,19 @@ namespace
         return enabled;
     }
 
+    // PS2X_GS_EARLYZ=1 runs the depth test of batched textured triangles before their texels are sampled.
+    // Drawn pixels are unchanged; the texture page cache can end a batch on a different page, which only
+    // matters for later feedback (frame-as-texture) draws, so it stays opt-in.
+    bool gsEarlyDepthEnabled()
+    {
+        static const bool enabled = []()
+        {
+            const char *value = std::getenv("PS2X_GS_EARLYZ");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        return enabled;
+    }
+
     enum GSTimeCategory : uint32_t
     {
         kTimeTracked,
@@ -84,6 +97,21 @@ namespace
         std::atomic<uint64_t> texSamples{};
         std::atomic<uint64_t> bigBoxPixels{};
         std::atomic<uint64_t> bigInsidePixels{};
+        std::atomic<uint64_t> scissorRejects{};
+        std::atomic<uint64_t> alphaRejects{};
+        std::atomic<uint64_t> dateRejects{};
+        std::atomic<uint64_t> depthRejects{};
+        std::atomic<uint64_t> earlyDepthRejects{};
+        // Raster bands of parallel batches: wall time summed over every participant, and bands drawn.
+        std::atomic<uint64_t> bandNs{};
+        std::atomic<uint64_t> bands{};
+        std::atomic<uint32_t> participants{};
+        // Producer side (EE/VU1 thread): waits on a full command queue, and waits for the queue to drain.
+        std::atomic<uint64_t> producerFullWaits{};
+        std::atomic<uint64_t> producerFullNs{};
+        std::atomic<uint64_t> drainWaits{};
+        std::atomic<uint64_t> drainNs{};
+        std::atomic<uint64_t> finishSyncs{};
         std::atomic<uint64_t> timeNs[kTimeCount]{};
         std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
     };
@@ -136,14 +164,38 @@ namespace
                      take(s.boxPixels) * perSec * 1e-6, take(s.insidePixels) * perSec * 1e-6, take(s.writtenPixels) * perSec * 1e-6,
                      take(s.texSamples) * perSec * 1e-6, take(s.bigBoxPixels) * perSec * 1e-6, take(s.bigInsidePixels) * perSec * 1e-6,
                      take(s.undoEntries) * perSec * 1e-6);
+        // Why covered pixels stored nothing (first failing test), and what PS2X_GS_EARLYZ skipped sampling.
+        std::fprintf(stderr, "[gsstats] reject Mpx/s scissor=%.2f atest=%.2f date=%.2f ztest=%.2f earlyz=%.2f\n",
+                     take(s.scissorRejects) * perSec * 1e-6, take(s.alphaRejects) * perSec * 1e-6, take(s.dateRejects) * perSec * 1e-6,
+                     take(s.depthRejects) * perSec * 1e-6, take(s.earlyDepthRejects) * perSec * 1e-6);
+        uint64_t timeNs[kTimeCount];
         std::string times;
         for (uint32_t i = 0; i < kTimeCount; ++i)
         {
+            timeNs[i] = take(s.timeNs[i]);
             char item[64];
-            std::snprintf(item, sizeof(item), " %s=%.1f%%", kTimeNames[i], take(s.timeNs[i]) * 1e-9 * perSec * 100.0);
+            std::snprintf(item, sizeof(item), " %s=%.1f%%", kTimeNames[i], timeNs[i] * 1e-9 * perSec * 100.0);
             times += item;
         }
         std::fprintf(stderr, "[gsstats] gs-thread time%s\n", times.c_str());
+        // Parallel batches: thread-seconds spent drawing bands per second, against what the participants could
+        // give while the GS thread waited on parallel batches (efficiency well below 100% means stalls).
+        const uint64_t bandNs = take(s.bandNs);
+        const uint64_t bands = take(s.bands);
+        const uint32_t participants = s.participants.load(std::memory_order_relaxed);
+        const double parallelWall = static_cast<double>(timeNs[kTimeTracked] + timeNs[kTimeUntracked]) * 1e-9;
+        const double busy = static_cast<double>(bandNs) * 1e-9;
+        // Workers also draw while the GS thread queues the next batch, so this can pass 100%.
+        std::fprintf(stderr, "[gsstats] raster participants=%u bands/s=%.0f band-busy=%.2f thread-s/s efficiency=%.0f%% us/band=%.1f\n",
+                     participants, bands * perSec, busy * perSec,
+                     (participants && parallelWall > 0.0) ? 100.0 * busy / (participants * parallelWall) : 0.0,
+                     bands ? static_cast<double>(bandNs) * 1e-3 / bands : 0.0);
+        // Time the EE/VU1 thread lost to the GS: a full command queue, or a FINISH/readback draining it.
+        const uint64_t fullWaits = take(s.producerFullWaits);
+        const uint64_t drainWaits = take(s.drainWaits);
+        std::fprintf(stderr, "[gsstats] producer-wait queueFull=%.1f%% (%.0f/s) drain=%.1f%% (%.0f/s) finish/s=%.0f\n",
+                     take(s.producerFullNs) * 1e-9 * perSec * 100.0, fullWaits * perSec, take(s.drainNs) * 1e-9 * perSec * 100.0,
+                     drainWaits * perSec, take(s.finishSyncs) * perSec);
     }
 
     // Adds wall time to one category while in scope, excluding nested timers so categories sum to the total.
@@ -1239,6 +1291,11 @@ void GSCpuBackend::AddRasterStats(const RasterStats &stats)
     s.texSamples.fetch_add(stats.texSamples, std::memory_order_relaxed);
     s.bigBoxPixels.fetch_add(stats.bigBoxPixels, std::memory_order_relaxed);
     s.bigInsidePixels.fetch_add(stats.bigInsidePixels, std::memory_order_relaxed);
+    s.scissorRejects.fetch_add(stats.scissorRejects, std::memory_order_relaxed);
+    s.alphaRejects.fetch_add(stats.alphaRejects, std::memory_order_relaxed);
+    s.dateRejects.fetch_add(stats.dateRejects, std::memory_order_relaxed);
+    s.depthRejects.fetch_add(stats.depthRejects, std::memory_order_relaxed);
+    s.earlyDepthRejects.fetch_add(stats.earlyDepthRejects, std::memory_order_relaxed);
 }
 
 void GSCpuBackend::FlushPendingUnlocked(FlushReason reason)
@@ -1343,6 +1400,8 @@ void GSCpuBackend::LaunchInFlight(bool tracked, bool inlineBand)
     if (!inlineBand && (!m_workers || m_workers->participants() != RasterParticipants()))
         m_workers = std::make_unique<RasterWorkers>(RasterParticipants());
     const uint32_t bands = inlineBand ? 1u : m_workers->participants() * kBandsPerWorker;
+    if (!inlineBand && gsStatsEnabled())
+        gsStats().participants.store(m_workers->participants(), std::memory_order_relaxed);
     BalanceRows(m_pendingRowWeights, bands, f.bands);
     OrderBands(m_pendingRowWeights, f.bands, f.order);
     f.tracked = tracked;
@@ -1388,6 +1447,18 @@ void GSCpuBackend::LaunchInFlight(bool tracked, bool inlineBand)
 void GSCpuBackend::RasterizeInFlightBand(uint32_t index)
 {
     const InFlight &f = m_inflight;
+    const bool statsEnabled = !f.bandStats.empty();
+    std::chrono::steady_clock::time_point start{};
+    if (statsEnabled)
+        start = std::chrono::steady_clock::now();
+    // The trace is written for every sampled pixel, and the stats and undo log for every primitive or
+    // pixel. Bands sit next to each other in f.traces, f.bandStats and m_undoLogs (several per cache line)
+    // and adjacent bands run on different cores at the same time, so writing them in place made every
+    // core fight over the same lines (false sharing). Each band now works on its own copies on this
+    // thread's stack and publishes them once when it ends; the values are the same.
+    RasterTrace trace{};
+    RasterStats stats{};
+    std::vector<UndoEntry> undo;
     RasterContext raster{};
     raster.rowBegin = f.bands[index].begin;
     raster.rowEnd = f.bands[index].end;
@@ -1396,14 +1467,15 @@ void GSCpuBackend::RasterizeInFlightBand(uint32_t index)
     if (f.tracked)
     {
         raster.trackReads = true;
-        raster.undo = &m_undoLogs[index];
+        undo.swap(m_undoLogs[index]);
+        raster.undo = &undo;
         raster.undoPages = &f.kept;
     }
     else
     {
-        raster.trace = const_cast<RasterTrace *>(&f.traces[index]);
+        raster.trace = &trace;
     }
-    raster.stats = f.bandStats.empty() ? nullptr : const_cast<RasterStats *>(&f.bandStats[index]);
+    raster.stats = statsEnabled ? &stats : nullptr;
     for (size_t i = 0; i < f.prims.size(); ++i)
     {
         // Most primitives miss a given band; skipping them here avoids each one's setup per band.
@@ -1413,6 +1485,20 @@ void GSCpuBackend::RasterizeInFlightBand(uint32_t index)
         const int32_t clutIndex = f.clutIndex[i];
         raster.clut = clutIndex >= 0 ? f.cluts[static_cast<size_t>(clutIndex)].data() : nullptr;
         DrawPrimitiveRows(f.prims[i], raster);
+    }
+    if (f.tracked)
+        undo.swap(m_undoLogs[index]);
+    else
+        const_cast<RasterTrace &>(f.traces[index]) = trace;
+    if (statsEnabled)
+    {
+        const_cast<RasterStats &>(f.bandStats[index]) = stats;
+        GSStatCounters &counters = gsStats();
+        counters.bandNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                            std::chrono::steady_clock::now() - start)
+                                                            .count()),
+                                  std::memory_order_relaxed);
+        counters.bands.fetch_add(1u, std::memory_order_relaxed);
     }
 }
 
@@ -1572,7 +1658,21 @@ void GSCpuBackend::Enqueue(Command &&command)
 {
     {
         std::unique_lock<std::mutex> lock(m_queueMutex);
-        m_queueProgress.wait(lock, [this]() { return m_queue.size() < kMaxQueuedCommands; });
+        if (m_queue.size() >= kMaxQueuedCommands)
+        {
+            // The producer (EE/VU1 thread) is ahead of the GS thread by a full queue and must wait.
+            const bool stats = gsStatsEnabled();
+            const auto start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            m_queueProgress.wait(lock, [this]() { return m_queue.size() < kMaxQueuedCommands; });
+            if (stats)
+            {
+                gsStats().producerFullWaits.fetch_add(1u, std::memory_order_relaxed);
+                gsStats().producerFullNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                              std::chrono::steady_clock::now() - start)
+                                                                              .count()),
+                                                   std::memory_order_relaxed);
+            }
+        }
         // Nothing was queued since the vblank, so this stream position is the vblank itself.
         if (m_displayRegs)
         {
@@ -1606,7 +1706,21 @@ void GSCpuBackend::WaitForQueue() const
         return;
     std::unique_lock<std::mutex> lock(m_queueMutex);
     const uint64_t target = m_queueSubmitted;
+    if (m_queueCompleted >= target)
+        return;
+    // A reader (FINISH, VRAM readback, transfer state, ...) waits for the GS thread to drain everything
+    // queued: EE and GS work run one after the other for that long.
+    const bool stats = gsStatsEnabled();
+    const auto start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     m_queueProgress.wait(lock, [this, target]() { return m_queueCompleted >= target; });
+    if (stats)
+    {
+        gsStats().drainWaits.fetch_add(1u, std::memory_order_relaxed);
+        gsStats().drainNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                              std::chrono::steady_clock::now() - start)
+                                                              .count()),
+                                    std::memory_order_relaxed);
+    }
 }
 
 void GSCpuBackend::RunQueue()
@@ -1804,6 +1918,8 @@ void GSCpuBackend::Sync(GSSyncReason reason)
     // drains would only stall the window.
     if (m_async && reason == GSSyncReason::Presentation)
         return;
+    if (reason == GSSyncReason::Finish && gsStatsEnabled())
+        gsStats().finishSyncs.fetch_add(1u, std::memory_order_relaxed);
     WaitForQueue();
     SyncNow(reason);
 }
@@ -2383,6 +2499,8 @@ struct GSCpuBackend::PixelPipeline
     std::vector<UndoEntry> *undo = nullptr;
     const std::bitset<512> *undoPages = nullptr;
     uint32_t primitive = 0;
+    // PS2X_GS_STATS: where rejected pixels are counted; null when statistics are off.
+    RasterStats *stats = nullptr;
 };
 
 void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
@@ -2480,7 +2598,11 @@ PS2_GS_ALWAYS_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe,
     const GSDrawState &state = *pipe.state;
     const auto &ctx = state.context;
     if (x < ctx.scissor.x0 || x > ctx.scissor.x1 || y < ctx.scissor.y0 || y > ctx.scissor.y1)
+    {
+        if (pipe.stats)
+            ++pipe.stats->scissorRejects;
         return false;
+    }
 
     if (pipe.fge)
     {
@@ -2521,6 +2643,8 @@ PS2_GS_ALWAYS_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe,
     const PixelWriteMask writeMask = classifyAlphaTest(ctx.test, a, static_cast<uint8_t>(fpsm));
     if (!writeMask.writesAnything())
     {
+        if (pipe.stats)
+            ++pipe.stats->alphaRejects;
         return false;
     }
 
@@ -2562,6 +2686,8 @@ PS2_GS_ALWAYS_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe,
 
     if (!passesDestinationAlphaTest(ctx.test, static_cast<uint8_t>(fpsm), rawFramebufferPixel))
     {
+        if (pipe.stats)
+            ++pipe.stats->dateRejects;
         return false;
     }
 
@@ -2595,6 +2721,8 @@ PS2_GS_ALWAYS_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe,
 
     if (!zpass)
     {
+        if (pipe.stats)
+            ++pipe.stats->depthRejects;
         return false;
     }
 
@@ -2739,6 +2867,8 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
         const PixelWriteMask writeMask = classifyAlphaTest(ctx.test, span.a[i], static_cast<uint8_t>(fpsm));
         const bool inside = rowInScissor && x >= ctx.scissor.x0 && x <= ctx.scissor.x1;
         mask[i] = inside ? static_cast<uint8_t>((writeMask.writeRgb ? 1u : 0u) | (writeMask.writeAlpha ? 2u : 0u) | (writeMask.writeDepth ? 4u : 0u)) : 0u;
+        if (pipe.stats && mask[i] == 0u)
+            ++(inside ? pipe.stats->alphaRejects : pipe.stats->scissorRejects);
         frameOff[i] = GSMem::TargetOffset<static_cast<GSMem::PixelStorageMode>(FramePsm)>(fbp, fbw, static_cast<u32>(x), static_cast<u32>(y));
         depthOff[i] = GSMem::TargetOffset<static_cast<GSMem::PixelStorageMode>(DepthPsm)>(zbp, fbw, static_cast<u32>(x), static_cast<u32>(y));
     }
@@ -2867,7 +2997,11 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
                 fbrgba |= 0x80000000u;
         }
         if (!passesDestinationAlphaTest(ctx.test, static_cast<uint8_t>(fpsm), rawFramebufferPixel))
+        {
+            if (pipe.stats)
+                ++pipe.stats->dateRejects;
             continue;
+        }
         bool zpass = false;
         switch (ztestMethod)
         {
@@ -2885,7 +3019,11 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
             break;
         }
         if (!zpass)
+        {
+            if (pipe.stats)
+                ++pipe.stats->depthRejects;
             continue;
+        }
 
         if (writesFramebuffer)
         {
@@ -2926,6 +3064,7 @@ GSCpuBackend::PixelPipeline GSCpuBackend::MakePixelPipeline(const GSDrawState &s
     pipe.undo = raster.undo;
     pipe.undoPages = raster.undoPages;
     pipe.primitive = raster.primitive;
+    pipe.stats = raster.stats;
     return pipe;
 }
 
@@ -3468,6 +3607,12 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
     uint64_t insidePixels = 0u;
     uint64_t writtenPixels = 0u;
     uint64_t testedPixels = 0u;
+    uint64_t earlyRejected = 0u;
+    // Depth test before texturing (PS2X_GS_EARLYZ=1), for batched textured triangles with a direct-addressed
+    // depth buffer and a GEQUAL/GREATER/NEVER depth test.
+    // Not in tracked batches, whose texel reads are replayed to rebuild the texture page cache.
+    const bool earlyDepth = raster.batched && !raster.trackReads && state.prim.tme && gsEarlyDepthEnabled() &&
+                            pipe.depthOffset != nullptr && pipe.ztestMethod != 1u;
     for (int y = raster.firstRow(minY); y <= raster.lastRow(maxY); ++y)
     {
         float py = static_cast<float>(y) + 0.5f;
@@ -3519,6 +3664,31 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                     count += (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon) ? 0 : 1;
                 }
                 insidePixels += static_cast<uint64_t>(count);
+                if (earlyDepth)
+                {
+                    // PS2X_GS_EARLYZ: a pixel failing the depth test stores nothing whatever its texel, so
+                    // it is dropped before sampling. Depth reads match WriteSpanFor's: colour and depth never
+                    // share pages in a batch and earlier chunks of the row are already written. Only the
+                    // texture page cache's final page can differ (fewer texels are read).
+                    int kept = 0;
+                    for (int i = 0; i < count; ++i)
+                    {
+                        const float w0 = w0s[i], w1 = w1s[i], w2 = w2s[i];
+                        const double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
+                        const uint32_t zi = static_cast<u32>(z + 0.5);
+                        const uint32_t stored = readTarget(pipe.zpsm, m_vram + pipe.depthOffset(pipe.zbp, pipe.fbw, static_cast<u32>(xs[i]), static_cast<u32>(y)));
+                        const bool pass = pipe.ztestMethod == 2u ? zi >= stored : pipe.ztestMethod == 3u ? zi > stored : false;
+                        xs[kept] = xs[i];
+                        w0s[kept] = w0;
+                        w1s[kept] = w1;
+                        w2s[kept] = w2;
+                        kept += pass ? 1 : 0;
+                    }
+                    earlyRejected += static_cast<uint64_t>(count - kept);
+                    count = kept;
+                    if (count == 0)
+                        continue;
+                }
                 // Texel coordinates exactly as SampleTexture derives them.
                 const float texWf = static_cast<float>(sampler.texW);
                 const float texHf = static_cast<float>(sampler.texH);
@@ -3694,7 +3864,9 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
         raster.stats->insidePixels += insidePixels;
         raster.stats->writtenPixels += writtenPixels;
         if (state.prim.tme)
-            raster.stats->texSamples += insidePixels;
+            raster.stats->texSamples += insidePixels - earlyRejected;
+        raster.stats->depthRejects += earlyRejected;
+        raster.stats->earlyDepthRejects += earlyRejected;
         if (static_cast<uint64_t>(maxY - minY + 1) * static_cast<uint64_t>(maxX - minX + 1) >= 65536u)
         {
             raster.stats->bigBoxPixels += box;

@@ -138,6 +138,13 @@ private:
         // Triangles whose clipped bounding box is at least 64K pixels.
         uint64_t bigBoxPixels = 0;
         uint64_t bigInsidePixels = 0;
+        // Covered pixels that stored nothing, by the first test that rejected them.
+        uint64_t scissorRejects = 0;
+        uint64_t alphaRejects = 0;
+        uint64_t dateRejects = 0;
+        uint64_t depthRejects = 0;
+        // Covered pixels PS2X_GS_EARLYZ rejected before sampling their texels.
+        uint64_t earlyDepthRejects = 0;
     };
     static void AddRasterStats(const RasterStats &stats);
     // Why queued primitives were rasterized; indexes the PS2X_GS_STATS flush counters.

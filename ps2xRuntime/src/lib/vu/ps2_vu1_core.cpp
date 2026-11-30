@@ -13,12 +13,89 @@
 #include <filesystem>
 #include <limits>
 #include <ps2_log.h>
+// [vu1stats] counters (kept apart from the includes above so gta-sa-dma's <atomic> merges cleanly).
+#include <atomic>
+#include <chrono>
 
 namespace
 {
     constexpr uint8_t laneForComponent(uint32_t component)
     {
         return static_cast<uint8_t>(1u << (3u - component));
+    }
+
+    // PS2X_VU1_STATS (or PS2X_GS_STATS), by presence: prints where VU1 time goes every 5 s as [vu1stats].
+    // VU1 microprograms run on the thread that processes VIF1 (the EE game thread), so this time adds
+    // directly to the guest frame.
+    bool vu1StatsEnabled()
+    {
+        static const bool enabled = std::getenv("PS2X_VU1_STATS") != nullptr || std::getenv("PS2X_GS_STATS") != nullptr;
+        return enabled;
+    }
+
+    struct Vu1StatCounters
+    {
+        std::atomic<uint64_t> executes{};
+        std::atomic<uint64_t> resumes{};
+        std::atomic<uint64_t> cycles{};
+        std::atomic<uint64_t> stallCycles{};
+        std::atomic<uint64_t> flushCycles{};
+        std::atomic<uint64_t> pairs{};
+        std::atomic<uint64_t> budgetHits{};
+        std::atomic<uint64_t> runNs{};
+        std::atomic<uint64_t> xgkicks{};
+        std::atomic<uint64_t> xgkickBytes{};
+        // Time inside the GS frontend for PATH1 packets (parsing, vertex kicks, queueing to the GS thread).
+        std::atomic<uint64_t> xgkickNs{};
+        std::atomic<int64_t> lastPrintNs{0};
+    };
+
+    Vu1StatCounters &vu1Stats()
+    {
+        static Vu1StatCounters counters;
+        return counters;
+    }
+
+    int64_t vu1StatsNowNs()
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void printVu1StatsIfDue(int64_t nowNs)
+    {
+        Vu1StatCounters &s = vu1Stats();
+        int64_t last = s.lastPrintNs.load(std::memory_order_relaxed);
+        if (last == 0)
+        {
+            s.lastPrintNs.compare_exchange_strong(last, nowNs, std::memory_order_relaxed);
+            return;
+        }
+        if (nowNs - last < 5000000000ll || !s.lastPrintNs.compare_exchange_strong(last, nowNs, std::memory_order_relaxed))
+            return;
+        const double seconds = static_cast<double>(nowNs - last) * 1e-9;
+        const double perSec = 1.0 / seconds;
+        auto take = [](std::atomic<uint64_t> &counter) { return counter.exchange(0u, std::memory_order_relaxed); };
+        const uint64_t executes = take(s.executes);
+        const uint64_t resumes = take(s.resumes);
+        const uint64_t cycles = take(s.cycles);
+        const uint64_t stall = take(s.stallCycles);
+        const uint64_t flush = take(s.flushCycles);
+        const uint64_t pairs = take(s.pairs);
+        const uint64_t budgetHits = take(s.budgetHits);
+        const uint64_t runNs = take(s.runNs);
+        const uint64_t xgkicks = take(s.xgkicks);
+        const uint64_t xgkickBytes = take(s.xgkickBytes);
+        const uint64_t xgkickNs = take(s.xgkickNs);
+        const uint64_t calls = executes + resumes;
+        const uint64_t interpNs = runNs > xgkickNs ? runNs - xgkickNs : 0u;
+        std::fprintf(stderr,
+                     "[vu1stats] calls/s=%.0f (mscal=%.0f mscnt=%.0f) Mcycles/s=%.2f Mpairs/s=%.2f stall=%.0f%% flush=%.0f%% budgetHits/s=%.1f "
+                     "wall=%.1f%% (interp=%.1f%% path1-gs=%.1f%%) us/call=%.1f ns/pair=%.0f xgkick/s=%.0f KB/s=%.0f\n",
+                     calls * perSec, executes * perSec, resumes * perSec, cycles * perSec * 1e-6, pairs * perSec * 1e-6,
+                     cycles ? 100.0 * stall / cycles : 0.0, cycles ? 100.0 * flush / cycles : 0.0, budgetHits * perSec,
+                     runNs * 1e-9 * perSec * 100.0, interpNs * 1e-9 * perSec * 100.0, xgkickNs * 1e-9 * perSec * 100.0,
+                     calls ? runNs * 1e-3 / calls : 0.0, pairs ? static_cast<double>(interpNs) / pairs : 0.0, xgkicks * perSec,
+                     xgkickBytes * perSec / 1024.0);
     }
 }
 
@@ -73,7 +150,16 @@ void VU1Interpreter::resetScheduler()
     m_vfWritePipeline = {};
     m_viWritePipeline = {};
     m_accWritePipeline = {};
-    m_xgkick = {};
+    // Every field but the 64 KiB packet buffer: assigning {} zeroed (and copied) all of it on every
+    // MSCAL. Packet bytes are only read below copiedBytes, and each kick copies them afresh.
+    m_xgkick.sourceAddress = 0u;
+    m_xgkick.totalBytes = 0u;
+    m_xgkick.copiedBytes = 0u;
+    m_xgkick.currentTagEnd = 0u;
+    m_xgkick.cycleCredit = 0u;
+    m_xgkick.issueCycle = 0u;
+    m_xgkick.active = false;
+    m_xgkick.currentTagEop = false;
     m_vfReady = {};
     m_viReady = {};
     m_accReady = {};
@@ -857,10 +943,19 @@ void VU1Interpreter::progressXgkick()
         }
 
         const uint32_t qwordOffset = m_xgkick.copiedBytes;
-        for (uint32_t i = 0; i < 16u; ++i)
+        // One modulo per qword instead of per byte; only a qword straddling the end of VU memory wraps.
+        const uint32_t qwordSource = (m_xgkick.sourceAddress + qwordOffset) % m_activeVuDataSize;
+        if (qwordSource + 16u <= m_activeVuDataSize)
         {
-            const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
-            m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
+            std::memcpy(m_xgkick.packet.data() + qwordOffset, m_activeVuData + qwordSource, 16u);
+        }
+        else
+        {
+            for (uint32_t i = 0; i < 16u; ++i)
+            {
+                const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
+                m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
+            }
         }
         m_xgkick.copiedBytes += 16u;
 
@@ -919,11 +1014,20 @@ void VU1Interpreter::finishXgkick()
     if (!m_xgkick.active)
         return;
 
+    const bool stats = vu1StatsEnabled();
+    const int64_t start = stats ? vu1StatsNowNs() : 0;
     if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
         m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
     m_xgkick.active = false;
+    if (stats)
+    {
+        Vu1StatCounters &s = vu1Stats();
+        s.xgkicks.fetch_add(1u, std::memory_order_relaxed);
+        s.xgkickBytes.fetch_add(m_xgkick.totalBytes, std::memory_order_relaxed);
+        s.xgkickNs.fetch_add(static_cast<uint64_t>(vu1StatsNowNs() - start), std::memory_order_relaxed);
+    }
 }
 
 void VU1Interpreter::startXgkick(uint32_t qwordAddress)
@@ -932,7 +1036,11 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
         return;
 
     const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
-    m_xgkick = {};
+    // As in resetScheduler: the packet buffer is overwritten as the kick copies it.
+    m_xgkick.totalBytes = 0u;
+    m_xgkick.copiedBytes = 0u;
+    m_xgkick.currentTagEnd = 0u;
+    m_xgkick.currentTagEop = false;
     m_xgkick.active = true;
     m_xgkick.sourceAddress = sourceAddress;
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
@@ -1605,6 +1713,8 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_state.vf[0][1] = 0.0f;
     m_state.vf[0][2] = 0.0f;
     m_state.vf[0][3] = 1.0f;
+    if (m_unit == Unit::VU1 && vu1StatsEnabled())
+        vu1Stats().executes.fetch_add(1u, std::memory_order_relaxed);
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
 }
 
@@ -1617,6 +1727,8 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     m_state.itop = itop;
     m_state.stoppedByD = false;
     m_state.stoppedByT = false;
+    if (m_unit == Unit::VU1 && vu1StatsEnabled())
+        vu1Stats().resumes.fetch_add(1u, std::memory_order_relaxed);
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
 }
 
@@ -1629,13 +1741,24 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_activeGs = &gs;
     m_activeMemory = memory;
 
+    const bool stats = m_unit == Unit::VU1 && vu1StatsEnabled();
+    const int64_t startNs = stats ? vu1StatsNowNs() : 0;
+    const uint64_t startCycle = m_cycle;
+    uint64_t pairs = 0u;
+    uint64_t stallCycles = 0u;
     const int previousRoundingMode = std::fegetround();
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
+    // advanceOneCycle at the end of an iteration already committed everything ready at the new cycle,
+    // and nothing queues pipeline work before the next iteration starts, so the commit at the top only
+    // has work on the first iteration. It scans every pipeline slot, so skipping it halves that cost.
+    bool committedThisCycle = false;
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
-        commitReadyPipelines();
+        if (!committedThisCycle)
+            commitReadyPipelines();
+        committedThisCycle = false;
         if (m_state.pc + 8u > codeSize)
             break;
 
@@ -1647,6 +1770,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
 
         uint64_t readyCycle = calculatePairReadyCycle(decoded);
+        if (stats && readyCycle > m_cycle)
+            stallCycles += std::min(readyCycle, budgetEnd) - m_cycle;
         while (readyCycle > m_cycle)
         {
             if (readyCycle >= budgetEnd)
@@ -1820,10 +1945,13 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
 
         advanceOneCycle();
+        committedThisCycle = true;
+        ++pairs;
         if (programEnded)
             break;
     }
 
+    const uint64_t flushStart = m_cycle;
     if (programEnded)
     {
         flushPipelines();
@@ -1835,4 +1963,18 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_state.cycles = m_cycle;
     if (useVuRounding && previousRoundingMode != -1)
         std::fesetround(previousRoundingMode);
+    if (stats)
+    {
+        Vu1StatCounters &s = vu1Stats();
+        const int64_t nowNs = vu1StatsNowNs();
+        s.cycles.fetch_add(m_cycle - startCycle, std::memory_order_relaxed);
+        s.stallCycles.fetch_add(stallCycles, std::memory_order_relaxed);
+        s.flushCycles.fetch_add(m_cycle - flushStart, std::memory_order_relaxed);
+        s.pairs.fetch_add(pairs, std::memory_order_relaxed);
+        s.runNs.fetch_add(static_cast<uint64_t>(nowNs - startNs), std::memory_order_relaxed);
+        // The budget ran out mid-program: the caller resumes it only if the guest issues MSCNT.
+        if (!programEnded && !m_stopRequested && m_cycle >= budgetEnd)
+            s.budgetHits.fetch_add(1u, std::memory_order_relaxed);
+        printVu1StatsIfDue(nowNs);
+    }
 }
