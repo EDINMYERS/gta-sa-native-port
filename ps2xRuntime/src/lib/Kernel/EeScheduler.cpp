@@ -4,16 +4,378 @@
 #include "ps2_runtime_macros.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
+#ifdef _WIN32
+// Declared here instead of including <windows.h> (its macros collide with kernel names).
+extern "C" __declspec(dllimport) int __stdcall QueryThreadCycleTime(void *threadHandle, unsigned long long *cycleTime);
+extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread(void);
+#endif
 
 // Defined in ps2_runtime.cpp: guest-unwind flag used by PS2Runtime::dispatchGuestBranch().
 namespace ps2x_unwind
 {
     void clear() noexcept;
+}
+
+// EE-thread profiler (PS2X_EE_PROFILE=1). Every 5 s of host time the EE executor prints where its
+// wall time went ([perf:ee]), how often each interrupt cause was raised ([perf:intc] raised), and
+// the calls/s and host time of each guest handler entry ([perf:intc] h=...). ps2_runtime.cpp adds
+// the memory-mapped I/O, scratchpad, VU and GIF buckets through the same functions; the block below
+// is repeated there verbatim (no header may change). Disabled, every hook is one predictable branch.
+namespace ps2x_eeprof
+{
+    constexpr uint32_t kGuest = 0u;    // scheduler-level guest calls (includes everything nested below)
+    constexpr uint32_t kIoWrite = 1u;  // stores to I/O, GS privileged and VU memory (DMA kicks run here)
+    constexpr uint32_t kIoRead = 2u;   // loads from the same ranges (register polling)
+    constexpr uint32_t kSpr = 3u;      // scratchpad loads and stores (sampled 1 in 16, scaled)
+    constexpr uint32_t kVu1 = 4u;      // VU1 MSCAL/MSCNT, inside kIoWrite (includes XGKICK into GS)
+    constexpr uint32_t kVu0 = 5u;      // VU0 micro mode (VCALLMS)
+    constexpr uint32_t kGif = 6u;      // GIF arbiter packets into the GS frontend, inside kIoWrite
+    constexpr uint32_t kIop = 7u;      // IOP catch-up run on the EE thread
+    constexpr uint32_t kIdle = 8u;     // no runnable thread, waiting for the next deadline or event
+    constexpr uint32_t kPace = 9u;     // cycle deadline reached, waiting for its host deadline
+    constexpr uint32_t kDmaKick = 10u; // stores to a DMAC channel CHCR (the synchronous transfer), inside kIoWrite
+    constexpr uint32_t kBucketCount = 11u;
+    bool enabled() noexcept;
+    uint64_t nowNs() noexcept;
+    void addNs(uint32_t bucket, uint64_t ns, uint64_t count) noexcept;
+    uint64_t threadCycles() noexcept;
+    uint64_t tsc() noexcept;
+    void addIoCpu(uint64_t tscTicks, uint64_t threadCycleTicks) noexcept;
+    void countLookup() noexcept;
+}
+
+namespace ps2x_eeprof
+{
+    namespace
+    {
+        bool readFlag(const char *name)
+        {
+            const char *value = std::getenv(name);
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }
+
+        const bool g_enabled = readFlag("PS2X_EE_PROFILE");
+        // PS2X_VSYNC_CATCHUP=1: a VBlank whose host deadline is more than one period overdue fires
+        // even though the guest has not executed the matching EE cycles; the EE clock (timers,
+        // IOP, CTimer) jumps forward to it. Off by default: it trades cycle determinism for a
+        // guest clock that never runs slower than real time.
+        const bool g_vsyncCatchup = readFlag("PS2X_VSYNC_CATCHUP");
+        const bool g_noTimeSlice = readFlag("PS2X_EE_NO_TIMESLICE");
+        std::atomic<int64_t> g_catchupHostDeadlineNs{std::numeric_limits<int64_t>::max()};
+
+        std::atomic<uint64_t> g_ns[kBucketCount];
+        std::atomic<uint64_t> g_count[kBucketCount];
+        std::atomic<uint64_t> g_ioTsc{0u};
+        std::atomic<uint64_t> g_ioThreadCycles{0u};
+        std::atomic<uint64_t> g_lookups{0u};
+
+        // Executor-only state (no atomics needed).
+        uint64_t g_schedDispatches = 0u;
+        uint64_t g_checkpointsTaken = 0u;
+        uint64_t g_contextSwitches = 0u;
+        uint64_t g_preemptions = 0u;
+        uint64_t g_sliceExpiries = 0u;
+        uint64_t g_vblanks = 0u;
+        uint64_t g_vblankLagNs = 0u;
+        uint64_t g_vblankMaxLagNs = 0u;
+        uint64_t g_vblankLate = 0u;
+        uint64_t g_catchups = 0u;
+        uint64_t g_catchupCycles = 0u;
+        std::array<uint64_t, 32> g_intcRaised{};
+        std::array<uint64_t, 32> g_dmacRaised{};
+        uint64_t g_irqMasked = 0u;
+
+        struct HandlerStats
+        {
+            uint64_t calls = 0u;
+            uint64_t ns = 0u;
+            uint64_t maxNs = 0u;
+        };
+        struct OpenInvocation
+        {
+            uint64_t key = 0u;
+            uint64_t startNs = 0u;
+        };
+        std::unordered_map<uint64_t, HandlerStats> g_handlers;
+        std::unordered_map<uint64_t, OpenInvocation> g_open;
+
+        uint64_t g_windowStartNs = 0u;
+        uint64_t g_windowStartTsc = 0u;
+        uint64_t g_windowStartThreadCycles = 0u;
+        uint64_t g_windowStartVsync = 0u;
+        uint64_t g_windowStartCycle = 0u;
+        uint32_t g_windowStartFrameCounter = 0u;
+        uint32_t g_reportCountdown = 0u;
+        const uint32_t g_frameCounterAddress = []() -> uint32_t
+        {
+            const char *value = std::getenv("PS2X_EE_PROFILE_FRAMECOUNTER");
+            return value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
+        }();
+
+        uint32_t readGuestWord(const uint8_t *rdram, uint32_t address)
+        {
+            const uint32_t physical = address & 0x1FFFFFFFu;
+            if (!rdram || address == 0u || physical > PS2_RAM_SIZE - sizeof(uint32_t))
+                return 0u;
+            uint32_t value = 0u;
+            std::memcpy(&value, rdram + physical, sizeof(value));
+            return value;
+        }
+
+        const char *kindName(uint32_t kind)
+        {
+            switch (static_cast<GuestInvocationKind>(kind))
+            {
+            case GuestInvocationKind::Interrupt: return "irq";
+            case GuestInvocationKind::Alarm: return "alarm";
+            case GuestInvocationKind::GsCallback: return "gscb";
+            case GuestInvocationKind::RpcCallback: return "rpccb";
+            case GuestInvocationKind::SyscallOverride: return "syscall";
+            case GuestInvocationKind::ExitHandler: return "exit";
+            case GuestInvocationKind::HleCall: return "hle";
+            case GuestInvocationKind::SifCommand: return "sifcmd";
+            }
+            return "?";
+        }
+    }
+
+    bool enabled() noexcept { return g_enabled; }
+
+    bool vsyncCatchup() noexcept { return g_vsyncCatchup; }
+
+    uint64_t nowNs() noexcept
+    {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    }
+
+    void addNs(uint32_t bucket, uint64_t ns, uint64_t count) noexcept
+    {
+        if (bucket >= kBucketCount)
+            return;
+        g_ns[bucket].fetch_add(ns, std::memory_order_relaxed);
+        g_count[bucket].fetch_add(count, std::memory_order_relaxed);
+    }
+
+    uint64_t tsc() noexcept
+    {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        return __rdtsc();
+#else
+        return nowNs();
+#endif
+    }
+
+    uint64_t threadCycles() noexcept
+    {
+#ifdef _WIN32
+        unsigned long long cycles = 0u;
+        QueryThreadCycleTime(GetCurrentThread(), &cycles);
+        return cycles;
+#else
+        return 0u;
+#endif
+    }
+
+    void addIoCpu(uint64_t tscTicks, uint64_t threadCycleTicks) noexcept
+    {
+        g_ioTsc.fetch_add(tscTicks, std::memory_order_relaxed);
+        g_ioThreadCycles.fetch_add(threadCycleTicks, std::memory_order_relaxed);
+    }
+
+    void countLookup() noexcept { g_lookups.fetch_add(1u, std::memory_order_relaxed); }
+
+    void invocationStarted(const GuestInvocation &invocation)
+    {
+        const uint64_t key = (static_cast<uint64_t>(invocation.kind) << 56u) |
+                             (static_cast<uint64_t>(getRegU32(&invocation.context, 4) & 0xFFFFFFu) << 32u) |
+                             invocation.context.pc;
+        g_open[invocation.sequence] = OpenInvocation{key, nowNs()};
+    }
+
+    void invocationFinished(const GuestInvocation &invocation)
+    {
+        const auto it = g_open.find(invocation.sequence);
+        if (it == g_open.end())
+            return;
+        const uint64_t elapsed = nowNs() - it->second.startNs;
+        HandlerStats &stats = g_handlers[it->second.key];
+        ++stats.calls;
+        stats.ns += elapsed;
+        stats.maxNs = std::max(stats.maxNs, elapsed);
+        g_open.erase(it);
+    }
+
+    void report(uint64_t vsyncTick, uint64_t eeCycle, const uint8_t *rdram, bool force = false)
+    {
+        if (!force && (++g_reportCountdown & 0xFFu) != 0u)
+            return;
+        const uint64_t now = nowNs();
+        if (g_windowStartNs == 0u)
+        {
+            g_windowStartNs = now;
+            g_windowStartTsc = tsc();
+            g_windowStartThreadCycles = threadCycles();
+            g_windowStartVsync = vsyncTick;
+            g_windowStartCycle = eeCycle;
+            g_windowStartFrameCounter = readGuestWord(rdram, g_frameCounterAddress);
+            std::fprintf(stderr, "[perf:ee] profiler on: vsync_catchup=%d no_timeslice=%d framecounter=0x%x\n",
+                         g_vsyncCatchup ? 1 : 0, g_noTimeSlice ? 1 : 0, g_frameCounterAddress);
+            return;
+        }
+        if (now - g_windowStartNs < 5000000000ull)
+            return;
+
+        const double wallNs = static_cast<double>(now - g_windowStartNs);
+        const double seconds = wallNs / 1e9;
+        const uint64_t tscNow = tsc();
+        const uint64_t cyclesNow = threadCycles();
+        uint64_t ns[kBucketCount];
+        uint64_t counts[kBucketCount];
+        for (uint32_t i = 0; i < kBucketCount; ++i)
+        {
+            ns[i] = g_ns[i].exchange(0u, std::memory_order_relaxed);
+            counts[i] = g_count[i].exchange(0u, std::memory_order_relaxed);
+        }
+        const uint64_t ioTsc = g_ioTsc.exchange(0u, std::memory_order_relaxed);
+        const uint64_t ioThreadCycles = g_ioThreadCycles.exchange(0u, std::memory_order_relaxed);
+        const uint64_t lookups = g_lookups.exchange(0u, std::memory_order_relaxed);
+        auto pct = [wallNs](uint64_t value) { return 100.0 * static_cast<double>(value) / wallNs; };
+        auto perSec = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };
+        const uint64_t accounted = ns[kGuest] + ns[kIdle] + ns[kPace];
+        const double eeCpu = (tscNow > g_windowStartTsc)
+                                 ? 100.0 * static_cast<double>(cyclesNow - g_windowStartThreadCycles) /
+                                       static_cast<double>(tscNow - g_windowStartTsc)
+                                 : 0.0;
+        const double ioCpu = ioTsc ? 100.0 * static_cast<double>(ioThreadCycles) / static_cast<double>(ioTsc) : 0.0;
+        const uint32_t frameCounter = readGuestWord(rdram, g_frameCounterAddress);
+
+        std::fprintf(stderr,
+                     "[perf:ee] win=%.1fs ee_cpu=%.0f%% guest=%.1f%% io_w=%.1f%%(n/s=%.0f avg_us=%.2f) "
+                     "kick=%.1f%%(n/s=%.0f avg_us=%.1f cpu=%.0f%%) "
+                     "vu1=%.1f%%(n/s=%.0f avg_us=%.1f) gif=%.1f%%(n/s=%.0f avg_us=%.1f) vu0=%.1f%%(n/s=%.0f) "
+                     "io_r=%.1f%%(n/s=%.0f) spr=%.1f%%(n/s=%.0f) iop=%.1f%% idle=%.1f%% pace=%.1f%% sched=%.1f%%\n",
+                     seconds, eeCpu, pct(ns[kGuest]),
+                     pct(ns[kIoWrite]), perSec(counts[kIoWrite]),
+                     counts[kIoWrite] ? static_cast<double>(ns[kIoWrite]) / 1000.0 / static_cast<double>(counts[kIoWrite]) : 0.0,
+                     pct(ns[kDmaKick]), perSec(counts[kDmaKick]),
+                     counts[kDmaKick] ? static_cast<double>(ns[kDmaKick]) / 1000.0 / static_cast<double>(counts[kDmaKick]) : 0.0,
+                     ioCpu,
+                     pct(ns[kVu1]), perSec(counts[kVu1]),
+                     counts[kVu1] ? static_cast<double>(ns[kVu1]) / 1000.0 / static_cast<double>(counts[kVu1]) : 0.0,
+                     pct(ns[kGif]), perSec(counts[kGif]),
+                     counts[kGif] ? static_cast<double>(ns[kGif]) / 1000.0 / static_cast<double>(counts[kGif]) : 0.0,
+                     pct(ns[kVu0]), perSec(counts[kVu0]),
+                     pct(ns[kIoRead]), perSec(counts[kIoRead]),
+                     pct(ns[kSpr]), perSec(counts[kSpr]),
+                     pct(ns[kIop]), pct(ns[kIdle]), pct(ns[kPace]),
+                     wallNs > static_cast<double>(accounted) ? 100.0 - pct(accounted) : 0.0);
+        std::fprintf(stderr,
+                     "[perf:ee] vsync=+%llu (%.1f/s) ee_mhz=%.1f vblank_lag_ms(avg=%.1f max=%.1f late=%llu) catchup=%llu(+%.1fM cyc) "
+                     "game_frames/s=%s%.1f sched_disp/s=%.0f lookups/s=%.0f ckpt/s=%.0f ctxsw/s=%.0f preempt/s=%.0f slice/s=%.0f\n",
+                     static_cast<unsigned long long>(vsyncTick - g_windowStartVsync),
+                     perSec(vsyncTick - g_windowStartVsync),
+                     perSec(eeCycle - g_windowStartCycle) / 1e6,
+                     g_vblanks ? static_cast<double>(g_vblankLagNs) / 1e6 / static_cast<double>(g_vblanks) : 0.0,
+                     static_cast<double>(g_vblankMaxLagNs) / 1e6,
+                     static_cast<unsigned long long>(g_vblankLate),
+                     static_cast<unsigned long long>(g_catchups),
+                     static_cast<double>(g_catchupCycles) / 1e6,
+                     g_frameCounterAddress ? "" : "n/a ",
+                     g_frameCounterAddress ? perSec(static_cast<uint32_t>(frameCounter - g_windowStartFrameCounter)) : 0.0,
+                     perSec(g_schedDispatches), perSec(lookups), perSec(g_checkpointsTaken),
+                     perSec(g_contextSwitches), perSec(g_preemptions), perSec(g_sliceExpiries));
+
+        std::string raised = "[perf:intc] raised/s intc:";
+        char buffer[160];
+        for (uint32_t cause = 0; cause < 32u; ++cause)
+        {
+            if (g_intcRaised[cause] != 0u)
+            {
+                std::snprintf(buffer, sizeof(buffer), " c%u=%.1f", cause, perSec(g_intcRaised[cause]));
+                raised += buffer;
+            }
+        }
+        raised += " dmac:";
+        for (uint32_t cause = 0; cause < 32u; ++cause)
+        {
+            if (g_dmacRaised[cause] != 0u)
+            {
+                std::snprintf(buffer, sizeof(buffer), " c%u=%.1f", cause, perSec(g_dmacRaised[cause]));
+                raised += buffer;
+            }
+        }
+        std::snprintf(buffer, sizeof(buffer), " masked=%.1f open_invocations=%zu\n", perSec(g_irqMasked), g_open.size());
+        raised += buffer;
+        std::fputs(raised.c_str(), stderr);
+
+        std::vector<std::pair<uint64_t, HandlerStats>> handlers(g_handlers.begin(), g_handlers.end());
+        std::sort(handlers.begin(), handlers.end(), [](const auto &a, const auto &b) { return a.second.ns > b.second.ns; });
+        for (size_t i = 0; i < handlers.size() && i < 8u; ++i)
+        {
+            const uint64_t key = handlers[i].first;
+            const HandlerStats &stats = handlers[i].second;
+            std::fprintf(stderr,
+                         "[perf:intc] h=0x%x kind=%s a0=%u calls/s=%.1f avg_us=%.1f max_ms=%.2f wall=%.1f%%\n",
+                         static_cast<uint32_t>(key & 0xFFFFFFFFu),
+                         kindName(static_cast<uint32_t>(key >> 56u)),
+                         static_cast<uint32_t>((key >> 32u) & 0xFFFFFFu),
+                         perSec(stats.calls),
+                         stats.calls ? static_cast<double>(stats.ns) / 1000.0 / static_cast<double>(stats.calls) : 0.0,
+                         static_cast<double>(stats.maxNs) / 1e6,
+                         pct(stats.ns));
+        }
+
+        g_handlers.clear();
+        g_intcRaised.fill(0u);
+        g_dmacRaised.fill(0u);
+        g_irqMasked = 0u;
+        g_schedDispatches = g_checkpointsTaken = g_contextSwitches = g_preemptions = g_sliceExpiries = 0u;
+        g_vblanks = g_vblankLagNs = g_vblankMaxLagNs = g_vblankLate = g_catchups = g_catchupCycles = 0u;
+        g_windowStartNs = now;
+        g_windowStartTsc = tscNow;
+        g_windowStartThreadCycles = cyclesNow;
+        g_windowStartVsync = vsyncTick;
+        g_windowStartCycle = eeCycle;
+        g_windowStartFrameCounter = frameCounter;
+    }
+
+    // RAII timer for one bucket; a no-op unless the profiler is enabled.
+    struct Scope
+    {
+        explicit Scope(uint32_t bucket) noexcept
+            : m_bucket(bucket), m_start(g_enabled ? nowNs() : 0u)
+        {
+        }
+        ~Scope()
+        {
+            if (g_enabled)
+                addNs(m_bucket, nowNs() - m_start, 1u);
+        }
+        Scope(const Scope &) = delete;
+        Scope &operator=(const Scope &) = delete;
+
+    private:
+        uint32_t m_bucket;
+        uint64_t m_start;
+    };
 }
 
 namespace
@@ -200,6 +562,8 @@ void EeScheduler::run()
                 {
                     SET_GPR_U32(&invocation.context, 29, invocationStackTop());
                 }
+                if (ps2x_eeprof::g_enabled)
+                    ps2x_eeprof::invocationStarted(invocation);
                 owner->invocations.push_back(std::move(invocation));
             }
         }
@@ -242,6 +606,8 @@ void EeScheduler::run()
             {
                 GuestInvocation completed = std::move(running->invocations.back());
                 running->invocations.pop_back();
+                if (ps2x_eeprof::g_enabled)
+                    ps2x_eeprof::invocationFinished(completed);
                 if (completed.onComplete)
                 {
                     try
@@ -275,6 +641,8 @@ void EeScheduler::run()
             {
                 SET_GPR_U32(&invocation.context, 29, invocationStackTop());
             }
+            if (ps2x_eeprof::g_enabled)
+                ps2x_eeprof::invocationStarted(invocation);
             running->invocations.push_back(std::move(invocation));
             continue;
         }
@@ -305,8 +673,11 @@ void EeScheduler::run()
             continue;
         }
 
+        if (ps2x_eeprof::g_enabled)
+            ++ps2x_eeprof::g_schedDispatches;
         try
         {
+            ps2x_eeprof::Scope guestScope(ps2x_eeprof::kGuest);
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
             ps2x_unwind::clear(); // fresh entry from the scheduler: no unwind in progress
@@ -332,6 +703,8 @@ void EeScheduler::run()
         {
             GuestThread *preempted = currentThread();
             assert(preempted != nullptr);
+            if (ps2x_eeprof::g_enabled)
+                ++ps2x_eeprof::g_preemptions;
             enqueueReady(*preempted, !m_timeSliceExpired);
             m_currentThreadId = 0;
             m_rescheduleRequested = false;
@@ -395,6 +768,8 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
             if (m_pendingEeTimerInterrupts != 0u)
                 ++s_timer;
         }
+        if (ps2x_eeprof::g_enabled)
+            ++ps2x_eeprof::g_checkpointsTaken;
         return true;
     }
 
@@ -402,8 +777,27 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
     {
         if (s_stats) ++s_deadline;
+        if (ps2x_eeprof::g_enabled)
+            ++ps2x_eeprof::g_checkpointsTaken;
         m_checkpointPending.store(true, std::memory_order_release);
         return true;
+    }
+
+    // PS2X_VSYNC_CATCHUP: look at the host clock every 1024 checks (a few µs of guest work) and
+    // take a checkpoint once a VBlank is more than a period overdue; processDueDeadlines then
+    // advances the EE clock to it.
+    if (ps2x_eeprof::g_vsyncCatchup)
+    {
+        static uint32_t s_catchupPoll = 0u;
+        if ((++s_catchupPoll & 0x3FFu) == 0u &&
+            static_cast<int64_t>(ps2x_eeprof::nowNs()) >=
+                ps2x_eeprof::g_catchupHostDeadlineNs.load(std::memory_order_relaxed))
+        {
+            if (ps2x_eeprof::g_enabled)
+                ++ps2x_eeprof::g_checkpointsTaken;
+            m_checkpointPending.store(true, std::memory_order_release);
+            return true;
+        }
     }
 
     if (m_eeCycle < m_sliceEndCycle)
@@ -411,10 +805,23 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         return false;
     }
 
+    // PS2X_EE_NO_TIMESLICE=1: the EE kernel never rotates equal-priority threads on its own;
+    // only blocking calls, RotateThreadReadyQueue or a higher-priority wakeup switch threads.
+    if (ps2x_eeprof::g_noTimeSlice)
+    {
+        renewTimeSlice();
+        return false;
+    }
+
     const GuestThread *running = currentThread();
     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
     {
         if (s_stats) ++s_slice;
+        if (ps2x_eeprof::g_enabled)
+        {
+            ++ps2x_eeprof::g_sliceExpiries;
+            ++ps2x_eeprof::g_checkpointsTaken;
+        }
         m_rescheduleRequested = true;
         m_timeSliceExpired = true;
         return true;
@@ -450,6 +857,7 @@ void EeScheduler::flushIopCycles() noexcept
     }
     const uint64_t pending = m_iopPendingEeCycles;
     m_iopPendingEeCycles = 0u;
+    ps2x_eeprof::Scope iopScope(ps2x_eeprof::kIop);
     m_runtime.advanceIopEeCycles(pending);
 }
 
@@ -1311,8 +1719,12 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
     const uint32_t mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
     if (cause < 32u && (mask & (1u << cause)) == 0u)
     {
+        if (ps2x_eeprof::g_enabled)
+            ++ps2x_eeprof::g_irqMasked;
         return;
     }
+    if (ps2x_eeprof::g_enabled && cause < 32u)
+        ++(dmac ? ps2x_eeprof::g_dmacRaised : ps2x_eeprof::g_intcRaised)[cause];
     const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
     std::vector<EeIrqHandler> matching;
     for (const auto &[id, handler] : handlers)
@@ -1688,6 +2100,8 @@ void EeScheduler::makeRunning(GuestThread &item)
     assert(item.status == EeThreadStatus::Ready);
     item.status = EeThreadStatus::Running;
     m_currentThreadId = item.id;
+    if (ps2x_eeprof::g_enabled)
+        ++ps2x_eeprof::g_contextSwitches;
     renewTimeSlice();
 }
 
@@ -1787,6 +2201,8 @@ void EeScheduler::applyPendingPreemption()
     }
     GuestThread *self = currentThread();
     assert(self != nullptr);
+    if (ps2x_eeprof::g_enabled)
+        ++ps2x_eeprof::g_preemptions;
     enqueueReady(*self, !m_timeSliceExpired);
     m_currentThreadId = 0;
     m_rescheduleRequested = false;
@@ -1796,6 +2212,8 @@ void EeScheduler::applyPendingPreemption()
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
+    if (ps2x_eeprof::g_enabled)
+        ps2x_eeprof::report(m_vsyncTick, m_eeCycle, m_rdram);
     processDueDeadlines();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
@@ -1828,6 +2246,40 @@ void EeScheduler::processPendingEvents()
 
 void EeScheduler::processDueDeadlines()
 {
+    if (ps2x_eeprof::g_vsyncCatchup)
+    {
+        // A VBlank more than one period overdue in host time while the guest has not yet run
+        // its cycles: move the EE clock (timers, IOP) to it, as waitForEvent does when idle.
+        uint64_t catchupTo = 0u;
+        {
+            std::lock_guard lock(m_eventMutex);
+            const auto now = std::chrono::steady_clock::now();
+            for (const ScheduledEvent &item : m_deadlines)
+            {
+                if (item.event.type == EeEventType::VBlankStart && item.deadlineCycle > m_eeCycle &&
+                    now - item.hostDeadline >= kVBlankPeriod)
+                {
+                    catchupTo = std::max(catchupTo, item.deadlineCycle);
+                }
+            }
+        }
+        if (catchupTo > m_eeCycle)
+        {
+            uint64_t remaining = catchupTo - m_eeCycle;
+            if (ps2x_eeprof::g_enabled)
+            {
+                ++ps2x_eeprof::g_catchups;
+                ps2x_eeprof::g_catchupCycles += remaining;
+            }
+            while (remaining > 0u)
+            {
+                const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(remaining, std::numeric_limits<uint32_t>::max()));
+                accountCycles(step);
+                remaining -= step;
+            }
+        }
+    }
+
     for (;;)
     {
         std::vector<ScheduledEvent> due;
@@ -1853,6 +2305,7 @@ void EeScheduler::processDueDeadlines()
 
             if (now < pacingDeadline)
             {
+                ps2x_eeprof::Scope paceScope(ps2x_eeprof::kPace);
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
                                      { return !m_events.empty() ||
                                               m_stopRequested.load(std::memory_order_acquire); });
@@ -1906,6 +2359,18 @@ void EeScheduler::processDueDeadlines()
                 // the game faster than real time until the debt is repaid.
                 const auto now = std::chrono::steady_clock::now();
                 const auto hostBase = (now - scheduled.hostDeadline > kVBlankPeriod) ? now : scheduled.hostDeadline;
+                if (ps2x_eeprof::g_enabled)
+                {
+                    // Lag = how long after its host deadline this VBlank fired. A large lag with
+                    // the EE busy means the VBlank waited for guest cycles, not for real time.
+                    const auto lag = std::chrono::duration_cast<std::chrono::nanoseconds>(now - scheduled.hostDeadline).count();
+                    const uint64_t lagNs = lag > 0 ? static_cast<uint64_t>(lag) : 0u;
+                    ++ps2x_eeprof::g_vblanks;
+                    ps2x_eeprof::g_vblankLagNs += lagNs;
+                    ps2x_eeprof::g_vblankMaxLagNs = std::max(ps2x_eeprof::g_vblankMaxLagNs, lagNs);
+                    if (now - scheduled.hostDeadline > kVBlankPeriod)
+                        ++ps2x_eeprof::g_vblankLate;
+                }
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
@@ -2055,6 +2520,9 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
 
 void EeScheduler::waitForEvent()
 {
+    if (ps2x_eeprof::g_enabled)
+        ps2x_eeprof::report(m_vsyncTick, m_eeCycle, m_rdram, true);
+    ps2x_eeprof::Scope idleScope(ps2x_eeprof::kIdle);
     std::unique_lock lock(m_eventMutex);
     if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
     {
@@ -2121,6 +2589,13 @@ void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
         std::lock_guard lock(m_eventMutex);
         m_deadlines.push_back(ScheduledEvent{deadlineCycle, hostDeadline, event, ++m_eventSequence});
         updateNextDeadline();
+        if (event.type == EeEventType::VBlankStart && ps2x_eeprof::g_vsyncCatchup)
+        {
+            const auto overdue = hostDeadline + kVBlankPeriod;
+            ps2x_eeprof::g_catchupHostDeadlineNs.store(
+                static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(overdue.time_since_epoch()).count()),
+                std::memory_order_relaxed);
+        }
     }
     m_eventCv.notify_one();
 }

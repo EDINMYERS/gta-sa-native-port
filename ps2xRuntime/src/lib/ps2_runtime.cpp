@@ -37,6 +37,126 @@ namespace ps2_stubs
     void resetSifState();
 }
 
+// EE-thread profiler, defined in Kernel/EeScheduler.cpp (same declaration block there).
+namespace ps2x_eeprof
+{
+    constexpr uint32_t kGuest = 0u;    // scheduler-level guest calls (includes everything nested below)
+    constexpr uint32_t kIoWrite = 1u;  // stores to I/O, GS privileged and VU memory (DMA kicks run here)
+    constexpr uint32_t kIoRead = 2u;   // loads from the same ranges (register polling)
+    constexpr uint32_t kSpr = 3u;      // scratchpad loads and stores (sampled 1 in 16, scaled)
+    constexpr uint32_t kVu1 = 4u;      // VU1 MSCAL/MSCNT, inside kIoWrite (includes XGKICK into GS)
+    constexpr uint32_t kVu0 = 5u;      // VU0 micro mode (VCALLMS)
+    constexpr uint32_t kGif = 6u;      // GIF arbiter packets into the GS frontend, inside kIoWrite
+    constexpr uint32_t kIop = 7u;      // IOP catch-up run on the EE thread
+    constexpr uint32_t kIdle = 8u;     // no runnable thread, waiting for the next deadline or event
+    constexpr uint32_t kPace = 9u;     // cycle deadline reached, waiting for its host deadline
+    constexpr uint32_t kDmaKick = 10u; // stores to a DMAC channel CHCR (the synchronous transfer), inside kIoWrite
+    constexpr uint32_t kBucketCount = 11u;
+    bool enabled() noexcept;
+    uint64_t nowNs() noexcept;
+    void addNs(uint32_t bucket, uint64_t ns, uint64_t count) noexcept;
+    uint64_t threadCycles() noexcept;
+    uint64_t tsc() noexcept;
+    void addIoCpu(uint64_t tscTicks, uint64_t threadCycleTicks) noexcept;
+    void countLookup() noexcept;
+}
+
+namespace
+{
+    // Read here rather than through ps2x_eeprof::enabled(): static initialisation order across
+    // translation units is unspecified.
+    const bool g_eeProfile = []()
+    {
+        const char *value = std::getenv("PS2X_EE_PROFILE");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+
+    // Times one memory-mapped access for [perf:ee]: io_w/io_r for registers and VU memory, kick
+    // (with EE-thread CPU share, so blocking on the GS thread shows as cpu < 100%) for DMAC CHCR
+    // stores, spr (1 in 16 timed) for the scratchpad.
+    class EeMemProfileScope
+    {
+    public:
+        EeMemProfileScope(uint32_t vaddr, bool write) noexcept
+        {
+            if (!g_eeProfile)
+                return;
+            const uint32_t physical = Ps2PhysicalAddress(vaddr);
+            if (physical - PS2_SCRATCHPAD_BASE < PS2_SCRATCHPAD_SIZE)
+            {
+                static uint32_t s_sample = 0u;
+                m_bucket = ps2x_eeprof::kSpr;
+                m_weight = 16u;
+                m_timed = ((++s_sample & 15u) == 0u);
+                if (!m_timed)
+                {
+                    ps2x_eeprof::addNs(ps2x_eeprof::kSpr, 0u, 1u);
+                    return;
+                }
+            }
+            else
+            {
+                m_bucket = write ? ps2x_eeprof::kIoWrite : ps2x_eeprof::kIoRead;
+                m_timed = true;
+                // Channel CHCRs: 0x10008000, 9000, A000, B000, B400, C000, C400, D000, D400.
+                m_kick = write && physical >= 0x10008000u && physical < 0x1000E000u && (physical & 0x3FFu) == 0u;
+            }
+            m_start = ps2x_eeprof::nowNs();
+            if (m_kick)
+            {
+                m_tsc = ps2x_eeprof::tsc();
+                m_cycles = ps2x_eeprof::threadCycles();
+            }
+        }
+
+        ~EeMemProfileScope()
+        {
+            if (!m_timed)
+                return;
+            const uint64_t elapsed = ps2x_eeprof::nowNs() - m_start;
+            ps2x_eeprof::addNs(m_bucket, elapsed * m_weight, 1u);
+            if (m_kick)
+            {
+                ps2x_eeprof::addNs(ps2x_eeprof::kDmaKick, elapsed, 1u);
+                ps2x_eeprof::addIoCpu(ps2x_eeprof::tsc() - m_tsc, ps2x_eeprof::threadCycles() - m_cycles);
+            }
+        }
+
+        EeMemProfileScope(const EeMemProfileScope &) = delete;
+        EeMemProfileScope &operator=(const EeMemProfileScope &) = delete;
+
+    private:
+        uint32_t m_bucket = 0u;
+        uint32_t m_weight = 1u;
+        bool m_timed = false;
+        bool m_kick = false;
+        uint64_t m_start = 0u;
+        uint64_t m_tsc = 0u;
+        uint64_t m_cycles = 0u;
+    };
+
+    // Plain bucket timer for the VU and GIF hooks.
+    class EeProfileScope
+    {
+    public:
+        explicit EeProfileScope(uint32_t bucket) noexcept
+            : m_bucket(bucket), m_start(g_eeProfile ? ps2x_eeprof::nowNs() : 0u)
+        {
+        }
+        ~EeProfileScope()
+        {
+            if (g_eeProfile)
+                ps2x_eeprof::addNs(m_bucket, ps2x_eeprof::nowNs() - m_start, 1u);
+        }
+        EeProfileScope(const EeProfileScope &) = delete;
+        EeProfileScope &operator=(const EeProfileScope &) = delete;
+
+    private:
+        uint32_t m_bucket;
+        uint64_t m_start;
+    };
+}
+
 #define ELF_MAGIC 0x464C457F // "\x7FELF" in little endian
 #define ET_EXEC 2            // Executable file
 #define EM_MIPS 8            // MIPS architecture
@@ -751,7 +871,10 @@ bool PS2Runtime::syncCoreSubsystems()
 
     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
-                                    { m_gs.processGIFPacket(data, size); });
+                                    {
+                                        EeProfileScope eeProfile(ps2x_eeprof::kGif);
+                                        m_gs.processGIFPacket(data, size);
+                                    });
     m_memory.setGifArbiter(&m_gifArbiter);
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
@@ -764,6 +887,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                          (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled =
                                          (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                     EeProfileScope eeProfile(ps2x_eeprof::kVu1);
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
@@ -782,6 +906,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                          (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled =
                                          (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                     EeProfileScope eeProfile(ps2x_eeprof::kVu1);
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
@@ -1337,6 +1462,8 @@ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
 PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
 {
     pushDispatchPc(address);
+    if (g_eeProfile)
+        ps2x_eeprof::countLookup();
     {
         // PS2X_DISPATCH_PROFILE=1: every 5 s of host time, print the most-dispatched guest pcs.
         static const bool s_profile = std::getenv("PS2X_DISPATCH_PROFILE") != nullptr;
@@ -1708,6 +1835,7 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         return;
     }
 
+    EeProfileScope eeProfile(ps2x_eeprof::kVu0);
     m_vu0.reset();
     copyVu0ContextToState(ctx, m_vu0.state());
     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
@@ -2303,6 +2431,7 @@ void PS2Runtime::excludeAsyncCallbackStackRange(uint32_t base, uint32_t end)
 
 uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    EeMemProfileScope eeProfile(vaddr, false);
     try
     {
         return m_memory.read8(vaddr);
@@ -2316,6 +2445,7 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    EeMemProfileScope eeProfile(vaddr, false);
     try
     {
         return m_memory.read16(vaddr);
@@ -2329,6 +2459,7 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    EeMemProfileScope eeProfile(vaddr, false);
     try
     {
         return m_memory.read32(vaddr);
@@ -2342,6 +2473,7 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    EeMemProfileScope eeProfile(vaddr, false);
     try
     {
         return m_memory.read64(vaddr);
@@ -2355,6 +2487,7 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    EeMemProfileScope eeProfile(vaddr, false);
     try
     {
         return m_memory.read128(vaddr);
@@ -2368,7 +2501,8 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
 {
-    ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
+    EeMemProfileScope eeProfile(vaddr, true);
+    ps2TraceGuestWrite(rdram, vaddr,1u, value, 0u, "WRITE8", ctx);
     try
     {
         m_memory.write8(vaddr, value);
@@ -2381,7 +2515,8 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
 
 void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value)
 {
-    ps2TraceGuestWrite(rdram, vaddr, 2u, value, 0u, "WRITE16", ctx);
+    EeMemProfileScope eeProfile(vaddr, true);
+    ps2TraceGuestWrite(rdram, vaddr,2u, value, 0u, "WRITE16", ctx);
     try
     {
         m_memory.write16(vaddr, value);
@@ -2394,7 +2529,8 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
-    ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
+    EeMemProfileScope eeProfile(vaddr, true);
+    ps2TraceGuestWrite(rdram, vaddr,4u, value, 0u, "WRITE32", ctx);
     try
     {
         m_memory.write32(vaddr, value);
@@ -2408,7 +2544,8 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
 {
-    ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
+    EeMemProfileScope eeProfile(vaddr, true);
+    ps2TraceGuestWrite(rdram, vaddr,8u, value, 0u, "WRITE64", ctx);
     try
     {
         m_memory.write64(vaddr, value);
@@ -2423,7 +2560,8 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
 {
     alignas(16) uint64_t _parts[2];
     _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
-    ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
+    EeMemProfileScope eeProfile(vaddr, true);
+    ps2TraceGuestWrite(rdram, vaddr,16u, _parts[0], _parts[1], "WRITE128", ctx);
     try
     {
         m_memory.write128(vaddr, value);
@@ -2446,6 +2584,7 @@ void PS2Runtime::kickGifDmaChainFromMMIO(uint8_t *rdram,
     constexpr uint32_t GIF_TADR = 0x1000A030u;
     constexpr uint32_t GIF_CHCR = 0x1000A000u;
 
+    EeMemProfileScope eeProfile(GIF_CHCR, true);
     ps2TraceGuestWrite(rdram, D_PCR, 4u, dPcrValue, 0u, "WRITE32", ctx);
     m_memory.writeIORegister(D_PCR, dPcrValue);
     ps2TraceGuestWrite(rdram, D_STAT, 4u, dStatValue, 0u, "WRITE32", ctx);
