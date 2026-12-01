@@ -302,9 +302,9 @@ void register_ps2_sif_rpc_tests()
             t.Equals(getRegS32(env.ctx, 2), KE_OK, "SifSetRpcQueue should succeed");
 
             setRegU32(env.ctx, 29, K_STACK_ADDR);
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x10u, 0x9000u);          // cfunc
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x14u, kClientCbufAddr);  // cbuf
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x18u, kQdAddr);          // qd
+            setRegU32(env.ctx, 8, 0x9000u);          // t0: cfunc
+            setRegU32(env.ctx, 9, kClientCbufAddr);  // t1: cbuf
+            setRegU32(env.ctx, 10, kQdAddr);         // t2: qd
 
             setRegU32(env.ctx, 4, kSdAddr);
             setRegU32(env.ctx, 5, kSid);
@@ -521,9 +521,9 @@ void register_ps2_sif_rpc_tests()
             t.Equals(getRegS32(env.ctx, 2), KE_OK, "SifSetRpcQueue should succeed");
 
             setRegU32(env.ctx, 29, K_STACK_ADDR);
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x10u, 0u);
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x14u, kServerCbufAddr);
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x18u, kQdAddr);
+            setRegU32(env.ctx, 8, 0u);
+            setRegU32(env.ctx, 9, kServerCbufAddr);
+            setRegU32(env.ctx, 10, kQdAddr);
 
             setRegU32(env.ctx, 4, kSdAddr);
             setRegU32(env.ctx, 5, kSid);
@@ -574,7 +574,7 @@ void register_ps2_sif_rpc_tests()
             t.Equals(getRegU32Result(env.ctx, 2), 0u, "removing the same queue twice should return 0");
         });
 
-        tc.Run("SifCallRpc falls back to stack ABI when register pack is implausible", [](TestCase &t)
+        tc.Run("SifCallRpc reads args 5-8 from t0-t3 and ignores o32 stack slots", [](TestCase &t)
         {
             TestEnv env;
 
@@ -594,9 +594,9 @@ void register_ps2_sif_rpc_tests()
             t.Equals(getRegS32(env.ctx, 2), KE_OK, "SifSetRpcQueue should succeed");
 
             setRegU32(env.ctx, 29, K_STACK_ADDR);
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x10u, 0u);
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x14u, 0u);
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x18u, kQdAddr);
+            setRegU32(env.ctx, 8, 0u);
+            setRegU32(env.ctx, 9, 0u);
+            setRegU32(env.ctx, 10, kQdAddr);
 
             setRegU32(env.ctx, 4, kSdAddr);
             setRegU32(env.ctx, 5, kSid);
@@ -620,34 +620,36 @@ void register_ps2_sif_rpc_tests()
             std::memset(env.rdram.data() + kRecvAddr, 0, payload.size());
 
             setRegU32(env.ctx, 29, K_STACK_ADDR);
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x10u, static_cast<uint32_t>(payload.size()));
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x14u, kRecvAddr);
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x18u, static_cast<uint32_t>(payload.size()));
+            // Plausible-looking caller-frame words where an o32 callee would look for args 5-9.
+            constexpr uint32_t kDecoyRecvAddr = 0x0002A600u;
+            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x10u, 4u);
+            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x14u, kDecoyRecvAddr);
+            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x18u, 4u);
             writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x1Cu, 0u);
             writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x20u, 0u);
-            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x00u, 0u);
+            writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x00u, 0u); // end_param (9th arg, EE ABI)
 
             setRegU32(env.ctx, 4, kClientAddr);
             setRegU32(env.ctx, 5, 0x99u);
             setRegU32(env.ctx, 6, 0u);
             setRegU32(env.ctx, 7, kSendAddr);
-            setRegU32(env.ctx, 8, 0x03000000u); // implausible size (> 0x02000000 threshold)
-            setRegU32(env.ctx, 9, 0x00000004u); // implausible guest pointer
-            setRegU32(env.ctx, 10, 0x03000001u);
-            setRegU32(env.ctx, 11, 0u);
+            setRegU32(env.ctx, 8, static_cast<uint32_t>(payload.size())); // t0: ssize
+            setRegU32(env.ctx, 9, kRecvAddr);                               // t1: receive
+            setRegU32(env.ctx, 10, static_cast<uint32_t>(payload.size()));  // t2: rsize
+            setRegU32(env.ctx, 11, 0u);                                     // t3: end_function
 
             SifCallRpc(env.rdram.data(), &env.ctx, &env.runtime);
-            t.Equals(getRegS32(env.ctx, 2), KE_OK, "SifCallRpc should succeed with stack ABI fallback");
+            t.Equals(getRegS32(env.ctx, 2), KE_OK, "SifCallRpc should succeed with the EE register ABI");
 
             const SifRpcServerData sdAfterCall = readGuestStruct<SifRpcServerData>(env.rdram.data(), kSdAddr);
             t.Equals(static_cast<uint32_t>(sdAfterCall.size), static_cast<uint32_t>(payload.size()),
-                     "stack ABI sendSize should be selected when register ABI is implausible");
-            t.Equals(sdAfterCall.recvbuf, kRecvAddr, "stack ABI recvBuf should be selected");
+                     "sendSize should come from t0, not sp+0x10");
+            t.Equals(sdAfterCall.recvbuf, kRecvAddr, "recvBuf should come from t1, not sp+0x14");
             t.Equals(static_cast<uint32_t>(sdAfterCall.rsize), static_cast<uint32_t>(payload.size()),
-                     "stack ABI recvSize should be selected");
+                     "recvSize should come from t2, not sp+0x18");
 
             t.IsTrue(std::memcmp(env.rdram.data() + kRecvAddr, payload.data(), payload.size()) == 0,
-                     "recv payload should match stack-selected transfer size");
+                     "recv payload should match the register-selected transfer size");
         });
 
     });

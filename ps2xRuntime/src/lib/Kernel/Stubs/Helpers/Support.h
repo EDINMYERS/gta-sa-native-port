@@ -781,7 +781,8 @@ namespace
               m_ctx(ctx),
               m_runtime(runtime),
               m_fixedArgs(fixedArgs),
-              m_stackBase(getRegU32(ctx, 29) + 0x10)
+              // ee-gcc EABI: no o32 home area; the 9th argument slot is at 0(sp).
+              m_stackBase(getRegU32(ctx, 29))
         {
             if (m_fixedArgs < 0)
             {
@@ -790,40 +791,35 @@ namespace
             m_slotIndex = static_cast<uint32_t>(m_fixedArgs);
         }
 
+        // EE EABI: every argument (int, pointer, long long or soft-float double) takes one 64-bit
+        // slot: a0-a3, t0-t3 (r4-r11), then 8-byte stack slots from 0(sp). GTA SA passes a %f
+        // double in a single register (printf "MI:%d Coors:%f %f %f" at 0x266298, 4th value in t0).
         uint32_t nextU32()
         {
-            const uint32_t value = readWordAtSlot(m_slotIndex);
-            ++m_slotIndex;
-            return value;
+            return static_cast<uint32_t>(nextU64());
         }
 
         uint64_t nextU64()
         {
-            // O32 ABI aligns 64-bit variadic values on even 32-bit slots.
-            if ((m_slotIndex & 1u) != 0u)
-            {
-                ++m_slotIndex;
-            }
-            const uint64_t low = readWordAtSlot(m_slotIndex);
-            const uint64_t high = readWordAtSlot(m_slotIndex + 1u);
-            m_slotIndex += 2u;
-            return low | (high << 32);
+            const uint64_t value = readSlot(m_slotIndex);
+            ++m_slotIndex;
+            return value;
         }
 
     private:
-        uint32_t readWordAtSlot(uint32_t slotIndex) const
+        uint64_t readSlot(uint32_t slotIndex) const
         {
             if (slotIndex < 8u)
             {
-                // EE calls use eight integer argument registers (a0-a3, t0-t3 / r4-r11).
-                return getRegU32(m_ctx, 4 + static_cast<int>(slotIndex));
+                return GPR_U64(m_ctx, 4 + static_cast<int>(slotIndex));
             }
 
-            const uint32_t stackIndex = slotIndex - 8u;
-            const uint32_t stackAddr = m_stackBase + stackIndex * 4u;
-            uint32_t value = 0;
-            (void)tryReadWordFromGuest(m_rdram, m_runtime, stackAddr, value);
-            return value;
+            const uint32_t stackAddr = m_stackBase + (slotIndex - 8u) * 8u;
+            uint32_t low = 0;
+            uint32_t high = 0;
+            (void)tryReadWordFromGuest(m_rdram, m_runtime, stackAddr, low);
+            (void)tryReadWordFromGuest(m_rdram, m_runtime, stackAddr + 4u, high);
+            return static_cast<uint64_t>(low) | (static_cast<uint64_t>(high) << 32);
         }
 
         uint8_t *m_rdram;
@@ -1785,51 +1781,18 @@ namespace
     {
         GsSetDefImageArgs decoded{};
 
-        const uint32_t reg8 = getRegU32(ctx, 8);
-        const uint32_t reg9 = getRegU32(ctx, 9);
-        const uint32_t reg10 = getRegU32(ctx, 10);
-        const uint32_t reg11 = getRegU32(ctx, 11);
-
-        const uint32_t stack0 = readStackU32(rdram, ctx, 16);
-        const uint32_t stack1 = readStackU32(rdram, ctx, 20);
-        const uint32_t stack2 = readStackU32(rdram, ctx, 24);
-        const uint32_t stack3 = readStackU32(rdram, ctx, 28);
-
-        const bool looksLikeCanonicalRegs = (reg10 != 0u || reg11 != 0u);
-        const bool looksLikeCanonicalStack = (stack2 != 0u || stack3 != 0u);
-
-        if (looksLikeCanonicalRegs || looksLikeCanonicalStack)
-        {
-            decoded.vramAddr = getRegU32(ctx, 5);
-            decoded.vramWidth = getRegU32(ctx, 6);
-            decoded.psm = getRegU32(ctx, 7);
-
-            if (looksLikeCanonicalRegs)
-            {
-                decoded.x = reg8;
-                decoded.y = reg9;
-                decoded.width = reg10;
-                decoded.height = reg11;
-            }
-            else
-            {
-                decoded.x = stack0;
-                decoded.y = stack1;
-                decoded.width = stack2;
-                decoded.height = stack3;
-            }
-            return decoded;
-        }
-
-        // Legacy code
-        // a1=x, a2=y, a3=w, stack/reg extension for h/vram/fbw/psm.
-        decoded.x = getRegU32(ctx, 5);
-        decoded.y = getRegU32(ctx, 6);
-        decoded.width = getRegU32(ctx, 7);
-        decoded.height = stack0 != 0u ? stack0 : reg8;
-        decoded.vramAddr = stack1 != 0u ? stack1 : reg9;
-        decoded.vramWidth = stack2 != 0u ? stack2 : reg10;
-        decoded.psm = stack3 != 0u ? stack3 : reg11;
+        // sceGsSetDefLoadImage/StoreImage(gp, bp, bw, psm, x, y, w, h): EE ABI puts x/y/w/h in t0-t3.
+        // GTA SA libgraph (0x5495B0) reads only those registers; its callers (0x356B28, 0x356D84) load
+        // t0-t3 right before the jal. The old heuristic fell back to o32 stack slots or a "legacy"
+        // a1=x layout whenever w and h were both zero.
+        (void)rdram;
+        decoded.vramAddr = getRegU32(ctx, 5);
+        decoded.vramWidth = getRegU32(ctx, 6);
+        decoded.psm = getRegU32(ctx, 7);
+        decoded.x = getRegU32(ctx, 8);
+        decoded.y = getRegU32(ctx, 9);
+        decoded.width = getRegU32(ctx, 10);
+        decoded.height = getRegU32(ctx, 11);
         return decoded;
     }
 

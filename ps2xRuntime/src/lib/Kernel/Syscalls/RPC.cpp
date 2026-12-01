@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "RPC.h"
+#include <atomic>
 #include "../../ps2_iop_transport.h"
 
 namespace ps2_syscalls
@@ -436,19 +437,26 @@ namespace ps2_syscalls
             selectedAbi = PS2IopTransport::selectRpcAbi(runtime, request);
         }
 
-        bool useRegisterConvention = selectedAbi != ps2x::iop::RpcAbi::Stack;
-        if (selectedAbi == ps2x::iop::RpcAbi::RuntimeDefault && !registerPackPlausible && stackPackPlausible)
+        // The EE toolchain (ee-gcc EABI) passes args 5-8 in t0-t3 and the 9th (end_param) at 0(sp);
+        // there is no o32 home area. Every libsif caller in GTA SA (71 sites, e.g. 0x30014C) does
+        // exactly that. Use the o32 stack layout only when the IOP transport asks for it explicitly:
+        // guessing from "plausibility" picked garbage stack words for legal register packs (a
+        // scratchpad receive buffer at 0x70000000 does not look like an RDRAM pointer).
+        const bool useRegisterConvention = selectedAbi != ps2x::iop::RpcAbi::Stack;
+        if (useRegisterConvention && !registerPackPlausible)
         {
-            const bool registersHaveCallback = endFunctionRegisters != 0u && looksLikeGuestPointer(endFunctionRegisters);
-            const bool stackHasCallback = endFunctionStack != 0u && looksLikeGuestPointer(endFunctionStack);
-            if (!(registersHaveCallback && !stackHasCallback))
+            static std::atomic<uint32_t> s_implausibleLogs{0u};
+            if (s_implausibleLogs.fetch_add(1u, std::memory_order_relaxed) < 8u)
             {
-                useRegisterConvention = false;
+                RUNTIME_LOG("[SifCallRpc] unusual t0-t3 args kept (EE ABI): client=0x" << std::hex << clientPtr
+                                                                             << " fno=0x" << rpcNum
+                                                                             << " ssize=0x" << sendSizeRegisters
+                                                                             << " rbuf=0x" << receiveBufferRegisters
+                                                                             << " rsize=0x" << receiveSizeRegisters
+                                                                             << " endfn=0x" << endFunctionRegisters
+                                                                             << " ra=0x" << getRegU32(ctx, 31)
+                                                                             << std::dec << std::endl);
             }
-        }
-        else if (selectedAbi == ps2x::iop::RpcAbi::Registers)
-        {
-            useRegisterConvention = true;
         }
 
         const uint32_t sendSize = useRegisterConvention ? sendSizeRegisters : sendSizeStack;
@@ -708,14 +716,11 @@ namespace ps2_syscalls
         uint32_t sid = getRegU32(ctx, 5);
         uint32_t func = getRegU32(ctx, 6);
         uint32_t buf = getRegU32(ctx, 7);
-        // stack args: cfunc, cbuf, qd...
-        uint32_t sp = getRegU32(ctx, 29);
-        uint32_t cfunc = 0;
-        uint32_t cbuf = 0;
-        uint32_t qd = 0;
-        readStackU32(rdram, sp, 0x10, cfunc);
-        readStackU32(rdram, sp, 0x14, cbuf);
-        readStackU32(rdram, sp, 0x18, qd);
+        // sceSifRegisterRpc(sd, sid, func, buf, cfunc, cbuf, qd): args 5-7 arrive in t0-t2 (EE ABI),
+        // not at the o32 sp+0x10 home slots.
+        const uint32_t cfunc = getRegU32(ctx, 8);
+        const uint32_t cbuf = getRegU32(ctx, 9);
+        const uint32_t qd = getRegU32(ctx, 10);
 
         t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, sdPtr));
         if (!sd)

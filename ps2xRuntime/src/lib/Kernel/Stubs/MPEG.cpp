@@ -777,23 +777,12 @@ namespace ps2_stubs
             return (value + 15u) & ~15u;
         }
 
-        uint32_t readStackArg(uint8_t *rdram, R5900Context *ctx, uint32_t offset)
-        {
-            if (!rdram || !ctx)
-            {
-                return 0u;
-            }
-            return FAST_READ32(getRegU32(ctx, 29) + offset);
-        }
-
+        // Fifth argument: t0 under the EE ABI (a0-a3, t0-t3). A zero t0 is a real value (NULL
+        // callback data); the old o32 fallback to sp+0x10 read the caller's frame instead.
         uint32_t readAbiArg4(uint8_t *rdram, R5900Context *ctx)
         {
-            const uint32_t regArg = getRegU32(ctx, 8);
-            if (regArg != 0u)
-            {
-                return regArg;
-            }
-            return readStackArg(rdram, ctx, 0x10u);
+            (void)rdram;
+            return getRegU32(ctx, 8);
         }
 
         MpegPlaybackState &getPlaybackState(uint32_t mpegAddr)

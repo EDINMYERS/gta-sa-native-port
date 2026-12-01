@@ -81,16 +81,12 @@ namespace ps2_stubs
         const uint32_t cmd = getRegU32(ctx, 5);
         const uint32_t cmdArg0 = getRegU32(ctx, 6);
         const uint32_t cmdArg1 = getRegU32(ctx, 7);
-        const uint32_t sp = getRegU32(ctx, 29);
-        const uint32_t arg4Reg = getRegU32(ctx, 8);
-        const uint32_t arg5Reg = getRegU32(ctx, 9);
-        const uint32_t arg6Reg = getRegU32(ctx, 10);
-        const uint32_t arg4Stk = FAST_READ32(sp + 0x10u);
-        const uint32_t arg5Stk = FAST_READ32(sp + 0x14u);
-        const uint32_t arg6Stk = FAST_READ32(sp + 0x18u);
-        const uint32_t arg4 = (arg4Reg != 0u) ? arg4Reg : arg4Stk;
-        const uint32_t arg5 = (arg5Reg != 0u) ? arg5Reg : arg5Stk;
-        const uint32_t arg6 = (arg6Reg != 0u) ? arg6Reg : arg6Stk;
+        // sceSdRemote(arg, cmd, ...): the EE ABI passes variadic args 5-8 in t0-t3 too. A zero
+        // register (address 0, size 0) is a real value; falling back to o32 sp+0x10 slots read the
+        // caller's frame.
+        const uint32_t arg4 = getRegU32(ctx, 8);
+        const uint32_t arg5 = getRegU32(ctx, 9);
+        const uint32_t arg6 = getRegU32(ctx, 10);
 
         std::lock_guard<std::mutex> lock(g_audio_stub_mutex);
         g_audio_stub_state.initialized = true;
