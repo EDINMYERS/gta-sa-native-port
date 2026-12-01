@@ -1,0 +1,200 @@
+// Unit tests for the raylib-free core of ps2xRuntime's input manager (merge + active-device tracking).
+// Usage: ps2_input_manager_tests [test_name]   (no argument runs all)
+
+#include "runtime/input_manager.h"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+using namespace ps2x::input;
+
+namespace
+{
+    int g_failures = 0;
+
+    template <typename A, typename B>
+    void expectEq(const A &actual, const B &expected, const char *what, int line)
+    {
+        if (!(actual == expected))
+        {
+            std::printf("  FAIL line %d: %s (got %lld, expected %lld)\n", line, what,
+                        static_cast<long long>(actual), static_cast<long long>(expected));
+            ++g_failures;
+        }
+    }
+#define EXPECT_EQ(a, b) expectEq((a), (b), #a " == " #b, __LINE__)
+
+    VirtualPad pad(uint16_t pressed, uint8_t lx = 0x80, uint8_t ly = 0x80, uint8_t rx = 0x80, uint8_t ry = 0x80)
+    {
+        VirtualPad p;
+        p.pressed = pressed;
+        p.lx = lx;
+        p.ly = ly;
+        p.rx = rx;
+        p.ry = ry;
+        return p;
+    }
+
+    void merge_buttons_or()
+    {
+        const VirtualPad m = merge(pad(btn::Cross | btn::Up), pad(btn::Circle));
+        EXPECT_EQ(m.pressed, static_cast<uint16_t>(btn::Cross | btn::Up | btn::Circle));
+        EXPECT_EQ(merge(pad(0), pad(0)).pressed, 0);
+    }
+
+    void merge_axis_larger_magnitude()
+    {
+        // Keyboard full left beats a slightly pushed pad; pad wins once the key is released.
+        EXPECT_EQ(mergeAxis(0x90, 0x00), 0x00);
+        EXPECT_EQ(mergeAxis(0x90, 0x80), 0x90);
+        EXPECT_EQ(mergeAxis(0x80, 0xFF), 0xFF);
+        EXPECT_EQ(mergeAxis(0x20, 0xC0), 0x20); // |-96| > |+64|
+        EXPECT_EQ(mergeAxis(0x40, 0xC0), 0x40); // tie keeps the first (pad)
+        const VirtualPad m = merge(pad(0, 0x10, 0x80, 0x85, 0x80), pad(0, 0xFF, 0x00, 0x80, 0x80));
+        EXPECT_EQ(m.lx, 0xFF); // |+127| beats |-112|
+        EXPECT_EQ(m.ly, 0x00);
+        EXPECT_EQ(m.rx, 0x85);
+        EXPECT_EQ(m.ry, 0x80);
+    }
+
+    void merge_raw_passthrough()
+    {
+        // No deadzone or curve: every raw pad byte survives a merge with an idle second device.
+        for (int v = 0; v < 256; ++v)
+        {
+            const VirtualPad m = merge(pad(0, static_cast<uint8_t>(v), static_cast<uint8_t>(255 - v)), pad(0));
+            EXPECT_EQ(m.lx, v);
+            EXPECT_EQ(m.ly, 255 - v);
+        }
+    }
+
+    void pad_significance()
+    {
+        EXPECT_EQ(padIsSignificant(pad(0), 40), false);
+        EXPECT_EQ(padIsSignificant(pad(btn::Select), 40), true);
+        EXPECT_EQ(padIsSignificant(pad(0, 0x80 + 20), 40), false); // drift
+        EXPECT_EQ(padIsSignificant(pad(0, 0x80 - 39), 40), false);
+        EXPECT_EQ(padIsSignificant(pad(0, 0x80, 0x80, 0x80 + 40), 40), true);
+        EXPECT_EQ(padIsSignificant(pad(0, 0x80, 0x80 - 40), 40), true);
+    }
+
+    void mouse_to_stick()
+    {
+        EXPECT_EQ(mouseToStick(0.0f, 1.0f / 60.0f, 3.0f), 0x80);
+        EXPECT_EQ(mouseToStick(10.0f, 0.0f, 3.0f), 0x80);
+        EXPECT_EQ(mouseToStick(10.0f, 1.0f / 60.0f, 3.0f), 128 + 30);
+        EXPECT_EQ(mouseToStick(-10.0f, 1.0f / 60.0f, 3.0f), 128 - 30);
+        // Same speed at 30 Hz polling: twice the pixels over twice the time gives the same deflection.
+        EXPECT_EQ(mouseToStick(20.0f, 2.0f / 60.0f, 3.0f), 128 + 30);
+        EXPECT_EQ(mouseToStick(1000.0f, 1.0f / 60.0f, 3.0f), 255);
+        EXPECT_EQ(mouseToStick(-1000.0f, 1.0f / 60.0f, 3.0f), 0);
+    }
+
+    void mouse_accumulator()
+    {
+        Config cfg;
+        cfg.mouseSensitivity = 3.0f;
+        MouseAccumulator acc;
+        uint8_t rx = 0, ry = 0;
+        float moved = 0.0f;
+
+        acc.add(5.0f, -5.0f, 1.0f / 60.0f);
+        acc.add(5.0f, -5.0f, 1.0f / 60.0f);
+        acc.consume(cfg, rx, ry, moved);
+        EXPECT_EQ(rx, 128 + 15);
+        EXPECT_EQ(ry, 128 - 15);
+        EXPECT_EQ(moved > 14.0f && moved < 14.2f, true);
+
+        // Game polls again before the next host frame: repeat the last value, report no new movement.
+        acc.consume(cfg, rx, ry, moved);
+        EXPECT_EQ(rx, 128 + 15);
+        EXPECT_EQ(moved, 0.0f);
+
+        // Mouse stopped: a host frame with no motion recentres.
+        acc.add(0.0f, 0.0f, 1.0f / 60.0f);
+        acc.consume(cfg, rx, ry, moved);
+        EXPECT_EQ(rx, 0x80);
+        EXPECT_EQ(ry, 0x80);
+
+        cfg.mouseInvertY = true;
+        acc.add(0.0f, -10.0f, 1.0f / 60.0f);
+        acc.consume(cfg, rx, ry, moved);
+        EXPECT_EQ(ry, 128 + 30);
+
+        acc.reset();
+        acc.consume(cfg, rx, ry, moved);
+        EXPECT_EQ(rx, 0x80);
+    }
+
+    void tracker_switch()
+    {
+        ActiveDeviceTracker t(Device::KeyboardMouse, 150);
+        // Pad never used before: first pad press switches immediately.
+        EXPECT_EQ(t.update(1000, true, false) == Device::Pad, true);
+        // Quiet frames keep the current device.
+        EXPECT_EQ(t.update(1100, false, false) == Device::Pad, true);
+        // Keyboard used 200 ms after the last pad input: switch.
+        EXPECT_EQ(t.update(1200, false, true) == Device::KeyboardMouse, true);
+        // And back to pad after the keyboard has been quiet long enough.
+        EXPECT_EQ(t.update(1400, true, false) == Device::Pad, true);
+    }
+
+    void tracker_hysteresis()
+    {
+        ActiveDeviceTracker t(Device::Pad, 150);
+        t.update(1000, true, false);
+        // Mouse nudged 50 ms after the pad was last used: no switch yet.
+        EXPECT_EQ(t.update(1050, false, true) == Device::Pad, true);
+        EXPECT_EQ(t.update(1149, false, true) == Device::Pad, true);
+        // 150 ms after the last pad input the keyboard/mouse takes over.
+        EXPECT_EQ(t.update(1150, false, true) == Device::KeyboardMouse, true);
+    }
+
+    void tracker_no_flap_when_both_active()
+    {
+        ActiveDeviceTracker t(Device::Pad, 150);
+        // Both devices significant at once (e.g. stick held while typing): stay on the active one.
+        for (uint64_t ms = 0; ms < 2000; ms += 16)
+            EXPECT_EQ(t.update(ms, true, true) == Device::Pad, true);
+        EXPECT_EQ(t.active() == Device::Pad, true);
+    }
+
+    struct TestCase
+    {
+        const char *name;
+        void (*fn)();
+    };
+
+    const TestCase kTests[] = {
+        {"merge_buttons_or", merge_buttons_or},
+        {"merge_axis_larger_magnitude", merge_axis_larger_magnitude},
+        {"merge_raw_passthrough", merge_raw_passthrough},
+        {"pad_significance", pad_significance},
+        {"mouse_to_stick", mouse_to_stick},
+        {"mouse_accumulator", mouse_accumulator},
+        {"tracker_switch", tracker_switch},
+        {"tracker_hysteresis", tracker_hysteresis},
+        {"tracker_no_flap_when_both_active", tracker_no_flap_when_both_active},
+    };
+}
+
+int main(int argc, char **argv)
+{
+    int ran = 0;
+    for (const TestCase &tc : kTests)
+    {
+        if (argc > 1 && std::strcmp(argv[1], tc.name) != 0)
+            continue;
+        const int before = g_failures;
+        tc.fn();
+        std::printf("[%s] %s\n", g_failures == before ? "PASS" : "FAIL", tc.name);
+        ++ran;
+    }
+    if (ran == 0)
+    {
+        std::printf("unknown test: %s\n", argc > 1 ? argv[1] : "");
+        return 2;
+    }
+    return g_failures == 0 ? 0 : 1;
+}

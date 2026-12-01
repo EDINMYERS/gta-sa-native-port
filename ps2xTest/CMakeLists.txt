@@ -8,6 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(gs_cache)
+    add_subdirectory(input)
 endif()
 
 # Static library with test logic (no main), used by ps2xStudio

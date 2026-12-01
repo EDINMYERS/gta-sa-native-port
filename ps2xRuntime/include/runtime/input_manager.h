@@ -1,0 +1,129 @@
+#ifndef PS2X_INPUT_MANAGER_H
+#define PS2X_INPUT_MANAGER_H
+
+// Host-side input manager: merges gamepad and keyboard+mouse into the one virtual PS2 pad the game reads,
+// and tracks which device the player is using right now (for cursor show/hide and, later, button glyphs).
+//
+// Not included by ps2_runtime.h or any header that generated code includes. The core (merge, active-device
+// tracking, mouse-to-stick) has no raylib dependency so it can be unit tested; the raylib glue lives in
+// ps2_pad.cpp.
+
+#include <cstdint>
+#include <mutex>
+
+namespace ps2x::input
+{
+    enum class Device : uint8_t
+    {
+        Pad = 0,
+        KeyboardMouse = 1,
+    };
+
+    // PS2 button bits as the game sees them in data[2..3], but active-HIGH (1 = pressed).
+    namespace btn
+    {
+        constexpr uint16_t Select = 0x0001u;
+        constexpr uint16_t L3 = 0x0002u;
+        constexpr uint16_t R3 = 0x0004u;
+        constexpr uint16_t Start = 0x0008u;
+        constexpr uint16_t Up = 0x0010u;
+        constexpr uint16_t Right = 0x0020u;
+        constexpr uint16_t Down = 0x0040u;
+        constexpr uint16_t Left = 0x0080u;
+        constexpr uint16_t L2 = 0x0100u;
+        constexpr uint16_t R2 = 0x0200u;
+        constexpr uint16_t L1 = 0x0400u;
+        constexpr uint16_t R1 = 0x0800u;
+        constexpr uint16_t Triangle = 0x1000u;
+        constexpr uint16_t Circle = 0x2000u;
+        constexpr uint16_t Cross = 0x4000u;
+        constexpr uint16_t Square = 0x8000u;
+    }
+
+    constexpr uint8_t kStickCenter = 0x80u;
+
+    // One device's contribution, in the PS2's own units (raw 0..255 stick bytes, 0x80 = centre).
+    struct VirtualPad
+    {
+        uint16_t pressed = 0; // active-high btn:: bits
+        uint8_t lx = kStickCenter;
+        uint8_t ly = kStickCenter;
+        uint8_t rx = kStickCenter;
+        uint8_t ry = kStickCenter;
+    };
+
+    struct Config
+    {
+        // Detection only (never applied to what the game reads): a stick counts as "in use" when it is this
+        // far from 0x80. 40/128 ~ 31 %, above typical pad drift and above GTA's own walk threshold.
+        int stickDetectThreshold = 40;
+        // Detection only: the mouse counts as "in use" when it moved this many pixels since the last pad read.
+        float mouseDetectPixels = 6.0f;
+        // The other device must be significant while the active one has been quiet this long before we switch.
+        uint32_t hysteresisMs = 150;
+        // Mouse look: stick offset (0..127) per pixel moved per 1/60 s. PS2X_MOUSE_SENS.
+        float mouseSensitivity = 3.0f;
+        bool mouseInvertY = false; // PS2X_MOUSE_INVERT_Y=1
+    };
+
+    // Larger magnitude per axis (ties keep a), buttons OR'd. Values pass through untouched: no deadzone, no curve.
+    uint8_t mergeAxis(uint8_t a, uint8_t b);
+    VirtualPad merge(const VirtualPad &a, const VirtualPad &b);
+
+    // Pad has significant input: any button, or any stick beyond threshold from centre.
+    bool padIsSignificant(const VirtualPad &pad, int stickThreshold);
+
+    // Mouse delta (pixels) over dtSeconds -> stick byte. Normalised to 60 Hz so the feel does not depend on how
+    // often the game polls. Zero movement gives 0x80.
+    uint8_t mouseToStick(float deltaPixels, float dtSeconds, float sensitivity);
+
+    class ActiveDeviceTracker
+    {
+    public:
+        explicit ActiveDeviceTracker(Device initial = Device::KeyboardMouse, uint32_t hysteresisMs = 150)
+            : m_active(initial), m_hysteresisMs(hysteresisMs) {}
+
+        // Feed one sample; returns the (possibly new) active device.
+        Device update(uint64_t nowMs, bool padSignificant, bool kbmSignificant);
+        Device active() const { return m_active; }
+        void setHysteresis(uint32_t ms) { m_hysteresisMs = ms; }
+
+    private:
+        Device m_active;
+        uint32_t m_hysteresisMs;
+        uint64_t m_lastPadMs = 0;
+        uint64_t m_lastKbmMs = 0;
+        bool m_seenPad = false;
+        bool m_seenKbm = false;
+    };
+
+    // Accumulates host-frame mouse motion (main thread) until the game's next pad read (game thread).
+    class MouseAccumulator
+    {
+    public:
+        void add(float dx, float dy, float dtSeconds);
+        // Returns the right-stick bytes for the motion since the last call. If no host frame ran since the last
+        // call (the game polled twice in one frame), the previous value is repeated so the camera does not stutter.
+        void consume(const Config &cfg, uint8_t &rx, uint8_t &ry, float &movedPixels);
+        void reset();
+
+    private:
+        std::mutex m_mutex;
+        float m_dx = 0.0f, m_dy = 0.0f, m_dt = 0.0f;
+        uint8_t m_lastRx = kStickCenter, m_lastRy = kStickCenter;
+    };
+
+    // ---- Runtime glue (implemented in ps2_pad.cpp / input_manager.cpp) ----------------------------------
+
+    const Config &config();               // read once from the environment
+    Device activeDevice();                // thread-safe
+    bool mouseLocked();                   // F2 toggles: cursor captured, mouse drives the right stick + buttons
+    void onHostFrame();                   // call on the main (window) thread once per frame, after EndDrawing()
+
+    // Vibration. DualShock 2: small motor on/off, large motor 0..255. Thread-safe; sends only on change.
+    // Windows: XInput (left = large/low-frequency motor, right = small/high-frequency). Elsewhere: no-op.
+    void setVibration(int port, uint8_t smallMotor, uint8_t largeMotor);
+    void stopVibration();
+}
+
+#endif

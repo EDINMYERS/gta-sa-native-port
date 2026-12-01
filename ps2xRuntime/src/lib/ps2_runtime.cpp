@@ -13,6 +13,7 @@
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
+#include "runtime/input_manager.h"
 #include "ps2_iop_host.h"
 #include "ps2_audio_stream.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -2891,6 +2892,7 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         EndDrawing();
+        ps2x::input::onHostFrame(); // mouse lock/look, cursor hide while the pad is active
         {
             // PS2X_SCREENSHOT_EVERY=<seconds>: save the presented window to <cwd>\screens\shot_NNNNN.png.
             static const char *s_every = std::getenv("PS2X_SCREENSHOT_EVERY");
@@ -2920,6 +2922,7 @@ void PS2Runtime::run()
     }
 
     requestStop();
+    ps2x::input::stopVibration();
     if (gameThread.joinable())
     {
         gameThread.join();

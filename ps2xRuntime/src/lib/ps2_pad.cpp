@@ -1,160 +1,269 @@
 #include "runtime/ps2_pad.h"
+#include "runtime/input_manager.h"
 #include "ps2_host_backend.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
+
+// Live PS2 pad mapping (Pad.cpp's own keyboard/gamepad mapping is only a fallback that is never reached).
+//
+// Gamepad (raylib pad 0) and keyboard+mouse are BOTH always read and merged into one virtual DualShock 2:
+// buttons OR'd, each stick axis takes whichever device is deflected further. Pad stick bytes are passed
+// through raw (128 + axis*127): no host deadzone or curve, so the game's own stick handling is untouched.
+//
+// Every key drives exactly one PS2 input (fix for OI-23: movement keys no longer also press the D-pad):
+//   Left stick  : W A S D                 Right stick : Arrow keys (and the mouse while locked)
+//   D-pad       : I K J L (up/down/left/right) or Numpad 8 2 4 6
+//   Cross       : X or Space              Circle      : C (Esc is not a game button)
+//   Square      : Z or Numpad 0           Triangle    : V or Numpad 1
+//   L1 / R1     : Q / E                   L2 / R2     : Left Shift / Right Shift
+//   L3 / R3     : F / R                   Start       : Enter        Select : Tab
+//   F2          : lock/unlock the mouse (runtime hotkey, not a game button). While locked the cursor is
+//                 captured, mouse motion drives the right stick, left button = Circle, right button = R1.
+// Port 1 reads as a connected pad with nothing pressed (it used to mirror port 0).
 
 namespace
 {
-    constexpr uint8_t kPadAnalogMarker = 0x73;
-    constexpr uint8_t kPadStickCenter = 0x80;
+    using namespace ps2x::input;
 
-    constexpr uint16_t PAD_LEFT = 0x0080u;
-    constexpr uint16_t PAD_DOWN = 0x0040u;
-    constexpr uint16_t PAD_RIGHT = 0x0020u;
-    constexpr uint16_t PAD_UP = 0x0010u;
-    constexpr uint16_t PAD_START = 0x0008u;
-    constexpr uint16_t PAD_R3 = 0x0004u;
-    constexpr uint16_t PAD_L3 = 0x0002u;
-    constexpr uint16_t PAD_SELECT = 0x0001u;
-    constexpr uint16_t PAD_SQUARE = 0x8000u;
-    constexpr uint16_t PAD_CROSS = 0x4000u;
-    constexpr uint16_t PAD_CIRCLE = 0x2000u;
-    constexpr uint16_t PAD_TRIANGLE = 0x1000u;
-    constexpr uint16_t PAD_R1 = 0x0800u;
-    constexpr uint16_t PAD_L1 = 0x0400u;
-    constexpr uint16_t PAD_R2 = 0x0200u;
-    constexpr uint16_t PAD_L2 = 0x0100u;
+    constexpr uint8_t kPadAnalogMarker = 0x73;
+    constexpr int kGamepad = 0;
+
+    struct KeyBinding
+    {
+        int key;
+        uint16_t button;
+    };
+
+    constexpr KeyBinding kKeyButtons[] = {
+        {KEY_I, btn::Up},
+        {KEY_KP_8, btn::Up},
+        {KEY_K, btn::Down},
+        {KEY_KP_2, btn::Down},
+        {KEY_J, btn::Left},
+        {KEY_KP_4, btn::Left},
+        {KEY_L, btn::Right},
+        {KEY_KP_6, btn::Right},
+        {KEY_X, btn::Cross},
+        {KEY_SPACE, btn::Cross},
+        {KEY_C, btn::Circle},
+        {KEY_Z, btn::Square},
+        {KEY_KP_0, btn::Square},
+        {KEY_V, btn::Triangle},
+        {KEY_KP_1, btn::Triangle},
+        {KEY_Q, btn::L1},
+        {KEY_E, btn::R1},
+        {KEY_LEFT_SHIFT, btn::L2},
+        {KEY_RIGHT_SHIFT, btn::R2},
+        {KEY_F, btn::L3},
+        {KEY_R, btn::R3},
+        {KEY_ENTER, btn::Start},
+        {KEY_TAB, btn::Select},
+    };
+
+    struct PadBinding
+    {
+        int button;
+        uint16_t ps2;
+    };
+
+    constexpr PadBinding kPadButtons[] = {
+        {GAMEPAD_BUTTON_LEFT_FACE_UP, btn::Up},
+        {GAMEPAD_BUTTON_LEFT_FACE_DOWN, btn::Down},
+        {GAMEPAD_BUTTON_LEFT_FACE_LEFT, btn::Left},
+        {GAMEPAD_BUTTON_LEFT_FACE_RIGHT, btn::Right},
+        {GAMEPAD_BUTTON_RIGHT_FACE_DOWN, btn::Cross},
+        {GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, btn::Circle},
+        {GAMEPAD_BUTTON_RIGHT_FACE_LEFT, btn::Square},
+        {GAMEPAD_BUTTON_RIGHT_FACE_UP, btn::Triangle},
+        {GAMEPAD_BUTTON_LEFT_TRIGGER_1, btn::L1},
+        {GAMEPAD_BUTTON_RIGHT_TRIGGER_1, btn::R1},
+        {GAMEPAD_BUTTON_LEFT_TRIGGER_2, btn::L2},
+        {GAMEPAD_BUTTON_RIGHT_TRIGGER_2, btn::R2},
+        {GAMEPAD_BUTTON_MIDDLE_RIGHT, btn::Start},
+        {GAMEPAD_BUTTON_MIDDLE_LEFT, btn::Select},
+        {GAMEPAD_BUTTON_LEFT_THUMB, btn::L3},
+        {GAMEPAD_BUTTON_RIGHT_THUMB, btn::R3},
+    };
+
+    std::atomic<uint8_t> g_activeDevice{static_cast<uint8_t>(Device::KeyboardMouse)};
+    std::atomic<bool> g_mouseLocked{false};
+    std::atomic<bool> g_kbmPulse{false}; // a runtime hotkey (F2) counts as keyboard use
+    std::mutex g_trackerMutex;
+    ActiveDeviceTracker g_tracker{Device::KeyboardMouse};
+    MouseAccumulator g_mouse;
+
+    uint64_t nowMs()
+    {
+        using namespace std::chrono;
+        return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+    }
 
     // Keyboard digital axis -> PS2 stick byte (full deflection, opposite keys cancel to centre).
     uint8_t keyAxis(bool negative, bool positive)
     {
         if (negative == positive)
-            return kPadStickCenter;
+            return kStickCenter;
         return negative ? 0x00u : 0xFFu;
+    }
+
+    uint8_t padAxis(int axis)
+    {
+        return static_cast<uint8_t>(128 + GetGamepadAxisMovement(kGamepad, axis) * 127);
+    }
+
+    VirtualPad readGamepad()
+    {
+        VirtualPad pad;
+        for (const PadBinding &b : kPadButtons)
+        {
+            if (IsGamepadButtonDown(kGamepad, b.button))
+                pad.pressed |= b.ps2;
+        }
+        pad.lx = padAxis(GAMEPAD_AXIS_LEFT_X);
+        pad.ly = padAxis(GAMEPAD_AXIS_LEFT_Y);
+        pad.rx = padAxis(GAMEPAD_AXIS_RIGHT_X);
+        pad.ry = padAxis(GAMEPAD_AXIS_RIGHT_Y);
+        return pad;
+    }
+
+    VirtualPad readKeyboard()
+    {
+        VirtualPad kb;
+        for (const KeyBinding &b : kKeyButtons)
+        {
+            if (IsKeyDown(b.key))
+                kb.pressed |= b.button;
+        }
+        kb.lx = keyAxis(IsKeyDown(KEY_A), IsKeyDown(KEY_D));
+        kb.ly = keyAxis(IsKeyDown(KEY_W), IsKeyDown(KEY_S)); // up = 0x00
+        kb.rx = keyAxis(IsKeyDown(KEY_LEFT), IsKeyDown(KEY_RIGHT));
+        kb.ry = keyAxis(IsKeyDown(KEY_UP), IsKeyDown(KEY_DOWN));
+        return kb;
+    }
+
+    void writeNeutral(uint8_t *data)
+    {
+        std::memset(data, 0, 32);
+        data[0] = 0x01;
+        data[1] = kPadAnalogMarker;
+        data[2] = 0xFF;
+        data[3] = 0xFF;
+        data[4] = data[5] = data[6] = data[7] = kStickCenter;
     }
 }
 
-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
+namespace ps2x::input
+{
+    Device activeDevice()
+    {
+        return static_cast<Device>(g_activeDevice.load(std::memory_order_relaxed));
+    }
+
+    bool mouseLocked()
+    {
+        return g_mouseLocked.load(std::memory_order_relaxed);
+    }
+
+    void onHostFrame()
+    {
+        // Main thread only: GLFW cursor calls are not thread-safe. Input state was just refreshed by EndDrawing().
+        static int s_skipFrames = 0;
+        static bool s_hiddenForPad = false;
+
+        bool locked = g_mouseLocked.load(std::memory_order_relaxed);
+        if (IsKeyPressed(KEY_F2))
+        {
+            locked = !locked;
+            g_mouseLocked.store(locked, std::memory_order_relaxed);
+            g_kbmPulse.store(true, std::memory_order_relaxed);
+            if (locked)
+                DisableCursor();
+            else
+                EnableCursor();
+            s_hiddenForPad = false;
+            s_skipFrames = 2; // DisableCursor recentres the cursor; drop that jump
+            g_mouse.reset();
+            std::printf("[input] mouse %s\n", locked ? "locked (mouse-look on, F2 to release)" : "released");
+        }
+        else if (locked && !IsCursorHidden())
+        {
+            // Something (e.g. the debug UI changing cursor shape) showed the cursor again; recapture it.
+            DisableCursor();
+            s_skipFrames = 2;
+        }
+
+        const Vector2 delta = GetMouseDelta();
+        if (s_skipFrames > 0)
+            --s_skipFrames;
+        else
+            g_mouse.add(delta.x, delta.y, GetFrameTime());
+
+        if (!locked)
+        {
+            const bool wantHidden = (activeDevice() == Device::Pad);
+            if (wantHidden != s_hiddenForPad)
+            {
+                if (wantHidden)
+                    HideCursor();
+                else
+                    ShowCursor();
+                s_hiddenForPad = wantHidden;
+            }
+        }
+    }
+}
+
+bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
         return false;
 
-    std::memset(data, 0, 32);
-    data[0] = 0x01;
-    data[1] = kPadAnalogMarker;
-    data[2] = 0xFF;
-    data[3] = 0xFF;
-    data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+    writeNeutral(data);
+    if (port != 0)
+        return true;
 
-    uint16_t btns = 0xFFFFu;
-    constexpr int kGamepad = 0;
-    const bool useGamepad = IsGamepadAvailable(kGamepad);
-    auto clearBit = [&btns](uint16_t mask)
-    { btns &= ~mask; };
+    const Config &cfg = config();
 
-    if (useGamepad)
+    const bool padConnected = IsGamepadAvailable(kGamepad);
+    const VirtualPad pad = padConnected ? readGamepad() : VirtualPad{};
+    VirtualPad kbm = readKeyboard();
+
+    uint8_t mouseRx = kStickCenter, mouseRy = kStickCenter;
+    float mouseMoved = 0.0f;
+    g_mouse.consume(cfg, mouseRx, mouseRy, mouseMoved);
+    if (g_mouseLocked.load(std::memory_order_relaxed))
     {
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
-            clearBit(PAD_UP);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
-            clearBit(PAD_DOWN);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
-            clearBit(PAD_LEFT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
-            clearBit(PAD_RIGHT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
-            clearBit(PAD_CROSS);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
-            clearBit(PAD_CIRCLE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
-            clearBit(PAD_SQUARE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP))
-            clearBit(PAD_TRIANGLE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
-            clearBit(PAD_L1);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
-            clearBit(PAD_R1);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
-            clearBit(PAD_L2);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
-            clearBit(PAD_R2);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
-            clearBit(PAD_START);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
-            clearBit(PAD_SELECT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
-            clearBit(PAD_L3);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
-            clearBit(PAD_R3);
-
-        float lx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_X);
-        float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
-        float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
-        float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
-        data[6] = static_cast<uint8_t>(128 + lx * 127);
-        data[7] = static_cast<uint8_t>(128 + ly * 127);
-        data[4] = static_cast<uint8_t>(128 + rx * 127);
-        data[5] = static_cast<uint8_t>(128 + ry * 127);
+        kbm.rx = mergeAxis(kbm.rx, mouseRx);
+        kbm.ry = mergeAxis(kbm.ry, mouseRy);
+        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+            kbm.pressed |= btn::Circle;
+        if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT))
+            kbm.pressed |= btn::R1;
     }
 
-    // Keyboard is always read; its buttons are OR'd with the gamepad's.
-    //   D-pad    : Arrow keys or W/A/S/D
-    //   Cross    : X or Space          Circle   : C (Esc is intentionally not mapped)
-    //   Square   : Z or Numpad 0       Triangle : V or Numpad 1
-    //   L1 / R1  : Q / E               L2 / R2  : Left Shift / Right Shift
-    //   L3 / R3  : F / R               Start    : Enter      Select : Tab
-    // With no gamepad connected, W/A/S/D also drive the left stick and the arrow keys
-    // the right stick (0x00/0xFF extremes, centre 0x80). D-pad bits are unaffected.
-    const bool kUp = IsKeyDown(KEY_UP);
-    const bool kDown = IsKeyDown(KEY_DOWN);
-    const bool kLeft = IsKeyDown(KEY_LEFT);
-    const bool kRight = IsKeyDown(KEY_RIGHT);
-    const bool kW = IsKeyDown(KEY_W);
-    const bool kS = IsKeyDown(KEY_S);
-    const bool kA = IsKeyDown(KEY_A);
-    const bool kD = IsKeyDown(KEY_D);
-
-    if (kUp || kW)
-        clearBit(PAD_UP);
-    if (kDown || kS)
-        clearBit(PAD_DOWN);
-    if (kLeft || kA)
-        clearBit(PAD_LEFT);
-    if (kRight || kD)
-        clearBit(PAD_RIGHT);
-    if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
-        clearBit(PAD_CROSS);
-    if (IsKeyDown(KEY_C))
-        clearBit(PAD_CIRCLE);
-    if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
-        clearBit(PAD_SQUARE);
-    if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
-        clearBit(PAD_TRIANGLE);
-    if (IsKeyDown(KEY_Q))
-        clearBit(PAD_L1);
-    if (IsKeyDown(KEY_E))
-        clearBit(PAD_R1);
-    if (IsKeyDown(KEY_LEFT_SHIFT))
-        clearBit(PAD_L2);
-    if (IsKeyDown(KEY_RIGHT_SHIFT))
-        clearBit(PAD_R2);
-    if (IsKeyDown(KEY_F))
-        clearBit(PAD_L3);
-    if (IsKeyDown(KEY_R))
-        clearBit(PAD_R3);
-    if (IsKeyDown(KEY_ENTER))
-        clearBit(PAD_START);
-    if (IsKeyDown(KEY_TAB))
-        clearBit(PAD_SELECT);
-
-    if (!useGamepad)
+    const bool kbmSignificant = kbm.pressed != 0 || kbm.lx != kStickCenter || kbm.ly != kStickCenter ||
+                                kbm.rx != kStickCenter || kbm.ry != kStickCenter ||
+                                mouseMoved >= cfg.mouseDetectPixels ||
+                                g_kbmPulse.exchange(false, std::memory_order_relaxed);
+    const bool padSignificant = padConnected && padIsSignificant(pad, cfg.stickDetectThreshold);
     {
-        data[6] = keyAxis(kA, kD);        // left stick X
-        data[7] = keyAxis(kW, kS);        // left stick Y (up = 0x00)
-        data[4] = keyAxis(kLeft, kRight); // right stick X
-        data[5] = keyAxis(kUp, kDown);    // right stick Y (up = 0x00)
+        std::lock_guard<std::mutex> lock(g_trackerMutex);
+        g_tracker.setHysteresis(cfg.hysteresisMs);
+        const Device active = g_tracker.update(nowMs(), padSignificant, kbmSignificant);
+        g_activeDevice.store(static_cast<uint8_t>(active), std::memory_order_relaxed);
     }
 
+    const VirtualPad merged = merge(pad, kbm);
+    const uint16_t btns = static_cast<uint16_t>(~merged.pressed); // active-low on the wire
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
+    data[4] = merged.rx;
+    data[5] = merged.ry;
+    data[6] = merged.lx;
+    data[7] = merged.ly;
     return true;
 }
