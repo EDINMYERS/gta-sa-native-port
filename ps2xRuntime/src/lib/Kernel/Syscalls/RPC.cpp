@@ -970,34 +970,12 @@ namespace ps2_syscalls
 
     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        uint32_t cid = getRegU32(ctx, 4);
-        uint32_t packetAddr = getRegU32(ctx, 5);
-        uint32_t packetSize = getRegU32(ctx, 6);
-        uint32_t srcExtra = getRegU32(ctx, 7);
-
-        uint32_t sp = getRegU32(ctx, 29);
-        uint32_t destExtra = 0;
-        uint32_t sizeExtra = 0;
-        readStackU32(rdram, sp, 0x10, destExtra);
-        readStackU32(rdram, sp, 0x14, sizeExtra);
-
-        if (sizeExtra > 0 && srcExtra && destExtra)
-        {
-            rpcCopyToRdram(rdram, destExtra, srcExtra, sizeExtra);
-        }
-
-        static int logCount = 0;
-        if (logCount < 5)
-        {
-            RUNTIME_LOG("[sceSifSendCmd] cid=0x" << std::hex << cid
-                                                 << " packet=0x" << packetAddr
-                                                 << " psize=0x" << packetSize
-                                                 << " extra=0x" << destExtra << std::dec << std::endl);
-            ++logCount;
-        }
-
-        // Return non-zero on success.
-        setReturnS32(ctx, 1);
+        // Both sceSifSendCmd and _sceSifSendCmd (7 args, extra mode word in
+        // $a1) bind here. The old body read dest/size from the stack (EE ABI
+        // passes them in t0/t1), ignored the mode word, and copied the extra
+        // data into EE RAM at the IOP destination address. The stub handles
+        // both forms and writes the extra data to IOP memory.
+        ps2_stubs::sceSifSendCmd(rdram, ctx, runtime);
     }
 
     void sceRpcGetPacket(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

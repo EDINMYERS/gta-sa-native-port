@@ -1421,24 +1421,45 @@ namespace ps2_stubs
 
     void strcasecmp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // Compares in place, no copies (this is called a lot from model/anim
+        // name lookups). Same limits as before: each string ends at NUL, at an
+        // unreadable byte, at guest address 0, or after 1024 bytes. Result
+        // follows newlib: tolower(a) - tolower(b) at the first difference,
+        // with an ended string reading as 0, so the sign matches the old
+        // length-difference result.
+        constexpr uint32_t kMaxLen = 1024u;
         const uint32_t lhsAddr = getRegU32(ctx, 4);
         const uint32_t rhsAddr = getRegU32(ctx, 5);
-        const std::string lhs = readPs2CStringBounded(rdram, runtime, lhsAddr, 1024);
-        const std::string rhs = readPs2CStringBounded(rdram, runtime, rhsAddr, 1024);
 
-        const size_t n = std::min(lhs.size(), rhs.size());
-        for (size_t i = 0; i < n; ++i)
+        const auto readFolded = [rdram, runtime](uint32_t base, uint32_t index) -> int
         {
-            const int a = std::tolower(static_cast<unsigned char>(lhs[i]));
-            const int b = std::tolower(static_cast<unsigned char>(rhs[i]));
+            if (base == 0u)
+                return 0;
+            const uint64_t guestAddr = static_cast<uint64_t>(base) + index;
+            if (guestAddr > 0xFFFFFFFFull)
+                return 0;
+            uint8_t byte = 0u;
+            if (!tryReadByteFromGuest(rdram, runtime, static_cast<uint32_t>(guestAddr), byte))
+                return 0;
+            if (byte >= 'A' && byte <= 'Z')
+                byte = static_cast<uint8_t>(byte + ('a' - 'A'));
+            return static_cast<int>(byte);
+        };
+
+        for (uint32_t i = 0; i < kMaxLen; ++i)
+        {
+            const int a = readFolded(lhsAddr, i);
+            const int b = readFolded(rhsAddr, i);
             if (a != b)
             {
                 setReturnS32(ctx, a - b);
                 return;
             }
+            if (a == 0)
+                break;
         }
 
-        setReturnS32(ctx, static_cast<int32_t>(lhs.size()) - static_cast<int32_t>(rhs.size()));
+        setReturnS32(ctx, 0);
     }
 
     void vfprintf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

@@ -548,7 +548,23 @@ namespace ps2_stubs
 
     void sceCdCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, 0);
+        // libcdvd: sceCdCallback(func) installs the command-completion
+        // callback and returns the previous one. The runtime has no async CD
+        // completion path (reads finish inside the call), so the callback is
+        // recorded for the return value but never invoked. Logged once.
+        (void)rdram;
+        (void)runtime;
+        static std::atomic<uint32_t> s_callback{0u};
+        static std::atomic<bool> s_logged{false};
+        const uint32_t func = getRegU32(ctx, 4);
+        const uint32_t previous = s_callback.exchange(func, std::memory_order_acq_rel);
+        if (!s_logged.exchange(true, std::memory_order_relaxed))
+        {
+            std::cerr << "[sceCdCallback] func=0x" << std::hex << func
+                      << " recorded but never called (CD commands complete synchronously), RA=0x"
+                      << getRegU32(ctx, 31) << std::dec << std::endl;
+        }
+        setReturnU32(ctx, previous);
     }
 
     void sceCdChangeThreadPriority(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

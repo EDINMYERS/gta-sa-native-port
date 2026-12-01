@@ -1277,69 +1277,67 @@ namespace ps2_stubs
 
     void sceGsSyncPath(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        int32_t mode = static_cast<int32_t>(getRegU32(ctx, 4));
+        // libgraph: mode 0 waits for PATH1/2/3 to drain (returns 0, or -1 on
+        // timeout); mode != 0 polls and returns a busy mask
+        // (1 = D1 STR, 2 = D2 STR, 4 = VIF1 FQC/VPS, 0x10 = GIF APATH).
+        //
+        // DMA, VIF and GIF transfers complete synchronously in this runtime:
+        // flushing the queued transfers is the only thing that can make a
+        // path go idle. Nothing advances while we sit here, so a busy-spin on
+        // the registers (the old 0x1000000-poll loop) can only burn host time.
+        // Flush a few times, then answer from the register state.
+        const int32_t mode = static_cast<int32_t>(getRegU32(ctx, 4));
         auto &mem = runtime->memory();
 
-        if (mode == 0)
+        const auto busyMask = [&mem]() -> uint32_t
+        {
+            uint32_t result = 0u;
+            if ((mem.readIORegister(0x10009000u) & 0x100u) != 0u) // D1_CHCR.STR
+                result |= 0x1u;
+            if ((mem.readIORegister(0x1000A000u) & 0x100u) != 0u) // D2_CHCR.STR
+                result |= 0x2u;
+            if ((mem.readIORegister(0x10003C00u) & 0x1F000003u) != 0u) // VIF1_STAT FQC|VPS
+                result |= 0x4u;
+            if ((mem.readIORegister(0x10003020u) & 0xC00u) != 0u) // GIF_STAT APATH
+                result |= 0x10u;
+            return result;
+        };
+
+        mem.processPendingTransfers();
+        uint32_t busy = busyMask();
+
+        if (mode != 0)
+        {
+            // The guest polls this in a loop right after sceDmaSend*; the
+            // flush above is what lets that loop see the transfer finish.
+            setReturnS32(ctx, static_cast<int32_t>(busy));
+            return;
+        }
+
+        constexpr uint32_t kMaxFlushPasses = 4u;
+        for (uint32_t pass = 0u; busy != 0u && pass < kMaxFlushPasses; ++pass)
         {
             mem.processPendingTransfers();
-
-            uint32_t count = 0;
-            constexpr uint32_t kTimeout = 0x1000000;
-
-            while ((mem.readIORegister(0x10009000) & 0x100) != 0)
-            {
-                if (++count > kTimeout)
-                {
-                    setReturnS32(ctx, -1);
-                    return;
-                }
-            }
-
-            while ((mem.readIORegister(0x1000A000) & 0x100) != 0)
-            {
-                if (++count > kTimeout)
-                {
-                    setReturnS32(ctx, -1);
-                    return;
-                }
-            }
-
-            while ((mem.readIORegister(0x10003C00) & 0x1F000003) != 0)
-            {
-                if (++count > kTimeout)
-                {
-                    setReturnS32(ctx, -1);
-                    return;
-                }
-            }
-
-            while ((mem.readIORegister(0x10003020) & 0xC00) != 0)
-            {
-                if (++count > kTimeout)
-                {
-                    setReturnS32(ctx, -1);
-                    return;
-                }
-            }
-
-            setReturnS32(ctx, 0);
+            busy = busyMask();
         }
-        else
+
+        if (busy != 0u)
         {
-            uint32_t result = 0;
-
-            if ((mem.readIORegister(0x10009000) & 0x100) != 0)
-                result |= 1;
-            if ((mem.readIORegister(0x1000A000) & 0x100) != 0)
-                result |= 2;
-            if ((mem.readIORegister(0x10003C00) & 0x1F000003) != 0)
-                result |= 4;
-            if ((mem.readIORegister(0x10003020) & 0xC00) != 0)
-                result |= 0x10;
-
-            setReturnS32(ctx, result);
+            // Same result as libgraph's timeout path, without the spin. Seen
+            // when a drain is parked on DMAC stall control.
+            static std::atomic<uint32_t> s_busyLogs{0u};
+            const uint32_t logIndex = s_busyLogs.fetch_add(1u, std::memory_order_relaxed);
+            if (logIndex < 16u)
+            {
+                std::cerr << "[sceGsSyncPath] mode 0: paths still busy after flush, mask=0x"
+                          << std::hex << busy << std::dec
+                          << " (returning -1, no spin)" << std::endl;
+            }
+            setReturnS32(ctx, -1);
+            return;
         }
+
+        setReturnS32(ctx, 0);
     }
 
     void sceGsSyncV(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

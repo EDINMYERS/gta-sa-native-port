@@ -24,9 +24,35 @@ namespace ps2_stubs
 
     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t srcAddr = getRegU32(ctx, 7); // $a3
-        const uint32_t dstAddr = readStackU32(rdram, ctx, 16);
-        const uint32_t size = readStackU32(rdram, ctx, 20);
+        // Two libkernel entry points share this handler (the recompiler maps
+        // "_sceSifSendCmd" onto "sceSifSendCmd" by its leading-underscore alias):
+        //   sceSifSendCmd (cid, pkt, pktsize, src, dest, size)        6 args
+        //   _sceSifSendCmd(cid, mode, pkt, pktsize, src, dest, size)  7 args
+        // sceSifSendCmd/isceSifSendCmd are thin wrappers that call
+        // _sceSifSendCmd with mode 0/1. EE ABI: args 5-8 are in t0-t3, not on
+        // the stack. A packet pointer is never below 0x100, so a small $a1 is
+        // the mode word of the 7-argument form.
+        const uint32_t a1 = getRegU32(ctx, 5);
+        const bool hasMode = a1 < 0x100u;
+        const uint32_t srcAddr = hasMode ? getRegU32(ctx, 8) : getRegU32(ctx, 7);
+        const uint32_t dstAddr = hasMode ? getRegU32(ctx, 9) : getRegU32(ctx, 8);
+        const uint32_t size = hasMode ? getRegU32(ctx, 10) : getRegU32(ctx, 9);
+
+        static std::atomic<uint32_t> s_logs{0u};
+        if (s_logs.fetch_add(1u, std::memory_order_relaxed) < 8u)
+        {
+            std::cerr << "[sceSifSendCmd] " << (hasMode ? "_sceSifSendCmd form, mode=" : "6-arg form, pkt=0x")
+                      << std::hex << a1 << " cid=0x" << getRegU32(ctx, 4)
+                      << " src=0x" << srcAddr << " dest=0x" << dstAddr << " size=0x" << size
+                      << " RA=0x" << getRegU32(ctx, 31) << std::dec << std::endl;
+        }
+
+        constexpr uint32_t kMaxExtraBytes = 1u * 1024u * 1024u;
+        if (size > kMaxExtraBytes)
+        {
+            setReturnS32(ctx, 0);
+            return;
+        }
         if (size != 0u && srcAddr != 0u && dstAddr != 0u)
         {
             std::vector<uint8_t> payload(size);
