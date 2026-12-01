@@ -16,6 +16,7 @@
 #include "ps2_iop_host.h"
 #include "ps2_audio_stream.h"
 #include "ps2x/iop/iop_subsystem.h"
+#include "ps2_guest_layout.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -215,7 +216,9 @@ namespace
     constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
-    constexpr uint32_t kGuestHeapHardLimit = 0x01F00000u;
+    // 0x01FFC000 (main stack in the top 16 KB, runtime pools/stacks in 0x10000-0x100000), or 0x01F00000
+    // with PS2X_LEGACY_HIGH_STACKS=1. See ps2_guest_layout.h.
+    inline uint32_t kGuestHeapHardLimit() { return ps2_guest_layout::guestHeapHardLimit(); }
 
     constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
     constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
@@ -700,11 +703,11 @@ PS2Runtime::PS2Runtime()
     m_guestHeapBlocks.clear();
     m_guestHeapBase = kGuestHeapDefaultBase;
     m_guestHeapEnd = kGuestHeapDefaultBase;
-    m_guestHeapLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+    m_guestHeapLimit = std::min(kGuestHeapHardLimit(), PS2_RAM_SIZE);
     m_guestHeapSuggestedBase = kGuestHeapDefaultBase;
     m_guestHeapConfigured = false;
-    m_asyncCallbackStackFloor = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-    m_asyncCallbackStackTop = PS2_RAM_SIZE;
+    m_asyncCallbackStackFloor = ps2_guest_layout::asyncStackFloor();
+    m_asyncCallbackStackTop = ps2_guest_layout::asyncStackTop();
 }
 
 void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
@@ -1136,6 +1139,15 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         if (!scratch)
         {
             maxLoadedRdramEnd = std::max(maxLoadedRdramEnd, static_cast<uint32_t>(segmentMemEnd));
+            if (!ps2_guest_layout::legacyHigh() && ph.memsz != 0u &&
+                physAddr < ps2_guest_layout::kLowAreaEnd && segmentMemEnd > ps2_guest_layout::kLowAreaBase)
+            {
+                std::cerr << "[runtime] ELF segment " << i << " (0x" << std::hex << physAddr << "-0x" << segmentMemEnd
+                          << ") overlaps the runtime low area 0x" << ps2_guest_layout::kLowAreaBase << "-0x"
+                          << ps2_guest_layout::kLowAreaEnd << std::dec
+                          << "; falling back to the legacy high layout (pools/callback stacks at 0x01F00000)" << std::endl;
+                ps2_guest_layout::forceLegacyHigh();
+            }
         }
 
         if (ph.flags & 0x1u) // PF_X
@@ -1176,7 +1188,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         std::lock_guard<std::mutex> lock(m_guestHeapMutex);
         if (!m_guestHeapConfigured)
         {
-            const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+            const uint32_t hardLimit = std::min(kGuestHeapHardLimit(), PS2_RAM_SIZE);
             m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
             m_guestHeapBase = m_guestHeapSuggestedBase;
             m_guestHeapEnd = m_guestHeapSuggestedBase;
@@ -1185,9 +1197,22 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     }
     {
         std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
-        const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-        m_asyncCallbackStackFloor = std::min(std::max(hardLimit, suggestedHeapBase), PS2_RAM_SIZE);
-        m_asyncCallbackStackTop = PS2_RAM_SIZE;
+        if (ps2_guest_layout::legacyHigh())
+        {
+            // Floor above the fixed RPC/TLS/boot pools (0x01F00000-0x01F31000). It used to be 0x01F00000,
+            // so the 50th callback stack silently overwrote the pools.
+            m_asyncCallbackStackFloor = std::min(std::max(ps2_guest_layout::kHighStackFloor, suggestedHeapBase), PS2_RAM_SIZE);
+            m_asyncCallbackStackTop = PS2_RAM_SIZE;
+        }
+        else
+        {
+            m_asyncCallbackStackFloor = ps2_guest_layout::kLowStackFloor;
+            m_asyncCallbackStackTop = ps2_guest_layout::kLowStackTop;
+        }
+        std::cerr << "[runtime] guest layout: " << (ps2_guest_layout::legacyHigh() ? "legacy-high" : "low")
+                  << " pools=0x" << std::hex << ps2_guest_layout::poolsBase()
+                  << " callback stacks=0x" << m_asyncCallbackStackFloor << "-0x" << m_asyncCallbackStackTop
+                  << " heap limit=0x" << std::min(kGuestHeapHardLimit(), PS2_RAM_SIZE) << std::dec << std::endl;
     }
 
     LoadedModule module;
@@ -2021,13 +2046,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
     {
         normalized &= PS2_RAM_MASK;
     }
-    const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+    const uint32_t hardLimit = std::min(kGuestHeapHardLimit(), PS2_RAM_SIZE);
     return std::min(normalized, hardLimit);
 }
 
 uint32_t PS2Runtime::clampGuestHeapLimit(uint32_t guestLimit) const
 {
-    const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+    const uint32_t hardLimit = std::min(kGuestHeapHardLimit(), PS2_RAM_SIZE);
     if (guestLimit == 0u || guestLimit > hardLimit)
     {
         return hardLimit;
@@ -2405,6 +2430,17 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
     base &= ~(normalizedAlignment - 1u);
     if (base < m_asyncCallbackStackFloor || base >= top)
     {
+        std::cerr << "[runtime] async callback stack area exhausted: need 0x" << std::hex << allocSize
+                  << " below 0x" << top << ", floor 0x" << m_asyncCallbackStackFloor << std::dec << std::endl;
+        return 0u;
+    }
+    // Hard check: a callback stack must never cover the fixed RPC/TLS/boot pools.
+    const uint32_t poolsBase = ps2_guest_layout::poolsBase();
+    const uint32_t poolsEnd = poolsBase + ps2_guest_layout::kPoolsBytes;
+    if (base < poolsEnd && top > poolsBase)
+    {
+        std::cerr << "[runtime] refusing async callback stack 0x" << std::hex << base << "-0x" << top
+                  << ": it overlaps the RPC/TLS/boot pools 0x" << poolsBase << "-0x" << poolsEnd << std::dec << std::endl;
         return 0u;
     }
 
