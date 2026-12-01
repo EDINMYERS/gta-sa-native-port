@@ -2,6 +2,11 @@
 #include "CD.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
+#include "ps2x/iop/cd_iso9660.h"
+
+#include <fstream>
+#include <map>
+#include <memory>
 
 namespace ps2_stubs
 {
@@ -188,10 +193,124 @@ namespace ps2_stubs
             return now + ticks;
         }
 
+        // ---- ISO image mode ------------------------------------------------------------------------
+        // With a CD image configured, sceCdSearchFile must hand out the image's own LSNs: sceCdRead then
+        // reads the image at lsn * 2048 (readCdSectors falls through to the image when no pseudo file
+        // matches). Pseudo LSNs from the extracted folder start at 0x100000 = 2 GiB into the image and
+        // would read the wrong data there. Files found this way are remembered so that streaming
+        // (sceCdStStart) still knows where a file ends.
+        struct CdIsoState
+        {
+            std::filesystem::path imagePath;
+            std::ifstream image;
+            std::unique_ptr<ps2x::iop::Iso9660Reader> reader;
+            bool checked = false;
+            std::map<uint32_t, uint32_t> fileEndByLsn; // first LSN -> one past the last LSN
+        };
+        CdIsoState g_cdIso;
+
+        ps2x::iop::Iso9660Reader *cdIsoReader()
+        {
+            const std::filesystem::path imagePath = getCdImagePath();
+            if (imagePath.empty())
+            {
+                return nullptr;
+            }
+            if (g_cdIso.checked && g_cdIso.imagePath == imagePath)
+            {
+                return g_cdIso.reader ? g_cdIso.reader.get() : nullptr;
+            }
+            g_cdIso.checked = true;
+            g_cdIso.imagePath = imagePath;
+            g_cdIso.fileEndByLsn.clear();
+            g_cdIso.reader.reset();
+            g_cdIso.image = std::ifstream(imagePath, std::ios::binary);
+            if (!g_cdIso.image.is_open())
+            {
+                return nullptr;
+            }
+            auto reader = std::make_unique<ps2x::iop::Iso9660Reader>([](uint32_t lsn, uint8_t *destination)
+                                                                     {
+                g_cdIso.image.clear();
+                g_cdIso.image.seekg(static_cast<std::streamoff>(lsn) * kCdSectorSize, std::ios::beg);
+                g_cdIso.image.read(reinterpret_cast<char *>(destination), kCdSectorSize);
+                return g_cdIso.image.gcount() == static_cast<std::streamsize>(kCdSectorSize); });
+            if (!reader->open())
+            {
+                std::cerr << "[cd] CD image " << imagePath.string()
+                          << " has no ISO9660 volume; sceCdSearchFile uses the CD root folder" << std::endl;
+                return nullptr;
+            }
+            g_cdIso.reader = std::move(reader);
+            return g_cdIso.reader.get();
+        }
+
+        uint32_t streamEndForStart(uint32_t lbn)
+        {
+            const uint32_t registered = cdStreamingEndLbnForStart(lbn);
+            if (registered != 0xFFFFFFFFu)
+            {
+                return registered;
+            }
+            auto it = g_cdIso.fileEndByLsn.upper_bound(lbn);
+            if (it != g_cdIso.fileEndByLsn.begin())
+            {
+                --it;
+                if (lbn < it->second)
+                {
+                    return it->second;
+                }
+            }
+            return 0xFFFFFFFFu;
+        }
+
+        // ---- read modes ---------------------------------------------------------------------------
+        // sceCdRMode.datapattern: 0 = 2048-byte user data, 1 = 2328, 2 = 2340 (Mode 2 sector without sync).
+        uint32_t cdSectorSizeForMode(const uint8_t *rdram, uint32_t modeAddr)
+        {
+            if (modeAddr == 0u)
+            {
+                return kCdSectorSize;
+            }
+            const uint8_t *mode = getConstMemPtr(rdram, modeAddr);
+            if (!mode)
+            {
+                return kCdSectorSize;
+            }
+            switch (mode[2])
+            {
+            case 1u:
+                return 2328u;
+            case 2u:
+                return 2340u;
+            default:
+                return kCdSectorSize;
+            }
+        }
+
+        // 2340 = BCD MSF header + mode, subheader, 2048 data, EDC/ECC; 2328 = data + EDC/ECC (zeroed here).
+        void frameCdSector(uint32_t lsn, const uint8_t *data, uint8_t *out, uint32_t sectorSize)
+        {
+            std::memset(out, 0, sectorSize);
+            uint8_t *user = out;
+            if (sectorSize == 2340u)
+            {
+                const uint32_t absolute = lsn + 150u;
+                out[0] = toBcd(absolute / 4500u);
+                out[1] = toBcd((absolute / 75u) % 60u);
+                out[2] = toBcd(absolute % 75u);
+                out[3] = 2u;
+                out[6] = 0x08u;
+                out[10] = 0x08u;
+                user = out + 12u;
+            }
+            std::memcpy(user, data, kCdSectorSize);
+        }
+
         void restartCdStreamAt(uint32_t lbn, PS2Runtime *runtime)
         {
             g_cdStreamingLbn = lbn;
-            g_cdStreamingEndLbn = cdStreamingEndLbnForStart(lbn);
+            g_cdStreamingEndLbn = streamEndForStart(lbn);
             resetCdStreamProduction(runtime);
         }
     }
@@ -236,6 +355,47 @@ namespace ps2_stubs
         const uint32_t a0 = getRegU32(ctx, 4); // usually lbn
         const uint32_t a1 = getRegU32(ctx, 5); // usually sector count
         const uint32_t a2 = getRegU32(ctx, 6); // usually destination buffer
+        const uint32_t a3 = getRegU32(ctx, 7); // sceCdRMode *
+
+        // libcdvd: sceCdRead returns 1 once the command is issued, even if the read then fails; the
+        // failure is reported by sceCdGetError (SCECdErREAD 0x30, SCECdErEOM 0x32 past the end).
+        constexpr int32_t kCdErrorRead = 0x30;
+        constexpr int32_t kCdErrorEndOfMedia = 0x32;
+
+        const uint32_t sectorSize = cdSectorSizeForMode(rdram, a3);
+        if (sectorSize != kCdSectorSize)
+        {
+            static uint32_t framedLogCount = 0u;
+            if (framedLogCount < 4u)
+            {
+                ++framedLogCount;
+                std::cerr << "[sceCdRead] " << sectorSize << "-byte sectors requested (lsn=0x" << std::hex << a0
+                          << std::dec << " sectors=" << a1 << "): Mode 2 framing synthesized around 2048-byte data"
+                          << std::endl;
+            }
+            const uint32_t offset = a2 & PS2_RAM_MASK;
+            const uint32_t maxSectors = static_cast<uint32_t>((PS2_RAM_SIZE - offset) / sectorSize);
+            const uint32_t sectors = std::min(a1, maxSectors);
+            std::vector<uint8_t> data(static_cast<size_t>(sectors) * kCdSectorSize);
+            const bool ok = sectors == 0u || readCdSectors(a0, sectors, data.data(), data.size());
+            if (ok)
+            {
+                for (uint32_t i = 0u; i < sectors; ++i)
+                {
+                    frameCdSector(a0 + i, data.data() + static_cast<size_t>(i) * kCdSectorSize,
+                                  rdram + offset + static_cast<size_t>(i) * sectorSize, sectorSize);
+                }
+                g_cdStreamingLbn = a0 + sectors;
+                g_lastCdError = sectors == a1 ? 0 : kCdErrorRead;
+            }
+            else
+            {
+                g_lastCdError = isResolvableCdLbn(a0) ? kCdErrorRead : kCdErrorEndOfMedia;
+                logCdFailure("sceCdRead(framed)", "read-failed", a0, a1);
+            }
+            setReturnS32(ctx, 1);
+            return;
+        }
 
         struct CdReadArgs
         {
@@ -346,11 +506,14 @@ namespace ps2_stubs
         if (ok)
         {
             g_cdStreamingLbn = selected.lbn + selected.sectors;
+            g_lastCdError = 0;
             setReturnS32(ctx, 1); // command accepted/success
             return;
         }
 
-        setReturnS32(ctx, 0);
+        // Issued but failed: the caller learns it from sceCdSync + sceCdGetError, as on hardware.
+        g_lastCdError = isResolvableCdLbn(a0) ? kCdErrorRead : kCdErrorEndOfMedia;
+        setReturnS32(ctx, 1);
     }
 
     void sceCdSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -647,6 +810,43 @@ namespace ps2_stubs
             g_lastCdError = -1;
             logCdFailure("sceCdSearchFile", "normalized-path-empty", 0u, 0u, path);
             setReturnS32(ctx, 0);
+            return;
+        }
+
+        if (ps2x::iop::Iso9660Reader *iso = cdIsoReader())
+        {
+            // Image mode: the image is the only layout; no fallback to folder pseudo LSNs.
+            const std::optional<ps2x::iop::Iso9660Entry> isoEntry = iso->find(normalizedPath);
+            if (!isoEntry || isoEntry->directory)
+            {
+                g_lastCdError = -1;
+                logCdFailure("sceCdSearchFile", "not-in-image", 0u, 0u, path);
+                setReturnS32(ctx, 0);
+                return;
+            }
+            CdFileEntry imageEntry;
+            imageEntry.hostPath = getCdImagePath();
+            imageEntry.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(isoEntry->size, 0xFFFFFFFFu));
+            imageEntry.baseLbn = isoEntry->lsn;
+            imageEntry.sectors = sectorsForBytes(isoEntry->size);
+            if (!writeCdSearchResult(rdram, fileAddr, path, imageEntry))
+            {
+                g_lastCdError = -1;
+                logCdFailure("sceCdSearchFile", "result-write-failed", imageEntry.baseLbn, imageEntry.sectors, path);
+                setReturnS32(ctx, 0);
+                return;
+            }
+            g_cdIso.fileEndByLsn[imageEntry.baseLbn] = imageEntry.baseLbn + imageEntry.sectors;
+            g_cdStreamingLbn = imageEntry.baseLbn;
+            g_cdStreamingEndLbn = imageEntry.baseLbn + imageEntry.sectors;
+            g_lastCdError = 0;
+            if (shouldTrace)
+            {
+                RUNTIME_LOG("[sceCdSearchFile:image] path=\"" << sanitizeForLog(path)
+                                                              << "\" lsn=0x" << std::hex << imageEntry.baseLbn
+                                                              << " size=0x" << imageEntry.sizeBytes << std::dec << std::endl);
+            }
+            setReturnS32(ctx, 1);
             return;
         }
 

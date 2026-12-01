@@ -299,12 +299,13 @@ namespace ps2x::iop::detail
             if (iequals(call.library, "sysmem") && sysmem.dispatchImport(call.ordinal, cpu))
                 return ImportDisposition::Handled;
 
-            if (iequals(call.library, "cdvdman") && cdvd.dispatchImport(call.ordinal, cpu))
+            if (iequals(call.library, "cdvdman") && cdvd.dispatchImport(call.ordinal, cpu, totalCycles))
             {
                 if (const auto callback = cdvd.takeCompletionCallback())
                 {
+                    // delayCycles is non-zero only with PS2X_CD_TIMING=1 (seek + transfer time).
                     pendingGuestCallbacks.emplace(
-                        totalCycles + kCdvdCompletionCycles,
+                        totalCycles + std::max(kCdvdCompletionCycles, callback->delayCycles),
                         ScheduledGuestCallback{
                             callback->address,
                             callback->gp,

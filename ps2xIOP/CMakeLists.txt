@@ -6,6 +6,7 @@ option(PS2X_IOP_BUILD_TESTS "Build ps2xIOP emulator smoke tests" OFF)
 
 add_library(ps2_iop STATIC
     src/ps2_path.cpp
+    src/cd_iso9660.cpp
     src/iop_module_manager.cpp
     src/iop_subsystem.cpp
     src/emulator/iop_emulator.cpp
@@ -70,6 +71,10 @@ if(PS2X_IOP_BUILD_TESTS)
     target_link_libraries(ps2_iop_spu2_tests PRIVATE ps2_iop)
     target_include_directories(ps2_iop_spu2_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME ps2_iop_spu2_tests COMMAND ps2_iop_spu2_tests)
+    add_executable(ps2_iop_cdvd_tests tests/iop_cdvd_tests.cpp)
+    target_link_libraries(ps2_iop_cdvd_tests PRIVATE ps2_iop)
+    target_include_directories(ps2_iop_cdvd_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME ps2_iop_cdvd_tests COMMAND ps2_iop_cdvd_tests)
 
 endif()
 
