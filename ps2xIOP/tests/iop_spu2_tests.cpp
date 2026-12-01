@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -248,12 +249,264 @@ namespace
                                   { return sample == 0; }),
                       "an aborted AutoDMA must stop feeding the mix");
     }
+
+    bool testReverbAddressing()
+    {
+        // ESA 0x10000, EEA 0x1: the area is 0x10000..0x1FFFF.
+        return expect(reverbAreaSize(0x10000u, 0x1u) == 0x10000u, "EEA names the high bits of the inclusive end") &&
+               expect(reverbAreaSize(0x12345u, 0x1u) == 0x20000u - 0x12345u, "ESA need not be aligned") &&
+               expect(reverbAreaSize(0x30000u, 0x1u) == 0u, "an end below ESA leaves no work area") &&
+               expect(reverbAreaSize(0xF0000u, 0xFu) == 0x10000u, "the area may end at the top of sound RAM") &&
+               expect(reverbAddress(0x10000u, 0x1u, 0u, 0) == 0x10000u, "offset 0 at cursor 0 is ESA") &&
+               expect(reverbAddress(0x10000u, 0x1u, 0x1234u, 0x100) == 0x11334u, "offsets are relative to the cursor") &&
+               expect(reverbAddress(0x10000u, 0x1u, 0xFFFFu, 1) == 0x10000u, "cursor + offset wraps to ESA") &&
+               expect(reverbAddress(0x10000u, 0x1u, 0u, -1) == 0x1FFFFu, "[m - 1] at cursor 0 wraps to the area end") &&
+               expect(reverbAddress(0x10000u, 0x1u, 5u, 0x30000) == 0x10005u, "offsets past the area size wrap modulo the size") &&
+               expect(reverbAddress(0x12345u, 0x1u, 0xDCBAu, 1) == 0x12345u, "an unaligned area wraps at its own size") &&
+               expect(reverbAddress(0x30000u, 0x1u, 7u, 9) == 0x30000u, "an empty area pins every access to ESA");
+    }
+
+    bool testSweepCurves()
+    {
+        VolumeSweep fixed;
+        fixed.write(0x3FFFu);
+        if (!expect(fixed.level == 0x7FFE && !fixed.sweeping, "a fixed volume is the register doubled") ||
+            !expect((fixed.write(0x4000u), fixed.level == -0x8000), "fixed volumes are signed"))
+            return false;
+
+        // Linear increase, rate 0x28 (shift 10, step +7): +14 every sample until 0x7FFF.
+        VolumeSweep up;
+        up.write(0x8000u | 0x28u);
+        up.level = 0;
+        for (int32_t n = 1; n <= 3000; ++n)
+        {
+            up.tick();
+            if (up.level != std::min(14 * n, 0x7FFF))
+                return expect(false, "linear sweep (shift 10) should add 14 per sample");
+        }
+        if (!expect(!up.sweeping, "a sweep stops at full scale"))
+            return false;
+
+        // Linear increase, rate 0x31 (shift 12, step +6): +6 every second sample.
+        VolumeSweep slow;
+        slow.write(0x8000u | 0x31u);
+        for (int32_t n = 1; n <= 200; ++n)
+        {
+            slow.tick();
+            if (slow.level != 6 * (n / 2))
+                return expect(false, "shift 12 should step every 2 samples");
+        }
+
+        // Exponential increase slows to a quarter above 0x6000: rate 0x20 (shift 8) steps 7 << 3 = 56.
+        VolumeSweep expUp;
+        expUp.write(0x8000u | 0x4000u | 0x20u);
+        expUp.level = 0x6000 - 56;
+        expUp.tick();
+        expUp.tick();
+        const int32_t afterFast = expUp.level;
+        for (int i = 0; i < 3; ++i)
+            expUp.tick();
+        if (!expect(afterFast == 0x6000 + 56, "exponential increase is linear up to 0x6000") ||
+            !expect(expUp.level == afterFast, "above 0x6000 it waits 4 samples per step") ||
+            !expect((expUp.tick(), expUp.level == afterFast + 56), "and then steps"))
+            return false;
+
+        // Exponential decrease, rate 0x24 (shift 9, step -8 << 2 = -32): level += (-32 * level) >> 15.
+        VolumeSweep down;
+        down.write(0x3FFFu);
+        down.write(0x8000u | 0x4000u | 0x2000u | 0x24u);
+        int32_t expected = 0x7FFE;
+        int32_t samples = 0;
+        while (down.sweeping && samples < 1000000)
+        {
+            down.tick();
+            expected = std::max(0, expected + ((-32 * expected) >> 15));
+            ++samples;
+            if (down.level != expected)
+                return expect(false, "exponential decrease should follow level * (1 - 32/32768)");
+        }
+        if (!expect(down.level == 0 && samples > 1000, "an exponential decrease decays all the way to silence"))
+            return false;
+
+        // Negative phase sweeps the inverted level: an increase heads to -0x7FFF.
+        VolumeSweep negative;
+        negative.write(0x8000u | 0x1000u | 0x28u);
+        for (int i = 0; i < 100; ++i)
+            negative.tick();
+        if (!expect(negative.level == -1400, "negative phase increases towards -0x7FFF"))
+            return false;
+
+        // ADSR uses the same table: attack rate 0 (shift 0) adds 7 << 11 per sample.
+        uint32_t counter = 0u;
+        int32_t level = stepEnvelope(0, counter, 0u, false, false);
+        return expect(level == 0x3800, "the fastest attack adds 0x3800 per sample") &&
+               expect(stepEnvelope(0x7000, counter, 0x7Cu, true, false) == 0x7000 && counter == 1u,
+                      "shift 31 waits 2^20 samples per step");
+    }
+
+    bool testMasterVolumeSweep()
+    {
+        IopMemory memory;
+        setupOneShotVoice(memory, 0x5000u);
+        memory.write16(kSpu + 0x788u, 0x8000u | 0x2000u | 0x28u); // core 1 MVOLL: linear decrease
+        std::vector<int16_t> out;
+        memory.mixSpu2(100u, out);
+        return expect(memory.read16(kSpu + 0x798u) == 0x7FFEu - 16u * 100u,
+                      "MVOLX should ramp down 16 per sample from the previous level (shift 10, step -8 << 1)") &&
+               expect(memory.read16(kSpu + 0x79Au) == 0x7FFEu, "the fixed right master volume stays put");
+    }
+
+    void writeReverbAddress(IopMemory &memory, uint32_t index, uint32_t value)
+    {
+        const uint32_t reg = kSpu + kCore1 + 0x2E4u + index * 4u;
+        memory.write16(reg, static_cast<uint16_t>(value >> 16u));
+        memory.write16(reg + 2u, static_cast<uint16_t>(value));
+    }
+
+    // Core 1 voice 0 plays a looping DC level into the reverb only (no dry path). The reverb is set up
+    // as a pure delay: SAME (vIIR full) stores the input at +0x200, COMB1 reads it back at +0x100
+    // (256 steps later), and both all-pass stages (gain 0, dAPF 1) add one step each.
+    void setupReverbDelay(IopMemory &memory, uint16_t attr)
+    {
+        const uint32_t core = kSpu + kCore1;
+        writeSpuRam(memory, 1u, 0x5000u, adpcmBlock(0u, 0u, 0x07u, std::vector<uint8_t>(28u, 7u)));
+        memory.write16(core + 0x00u, 0x3FFFu);
+        memory.write16(core + 0x02u, 0x3FFFu);
+        memory.write16(core + 0x04u, 0x1000u);
+        memory.write16(core + 0x06u, 0x000Fu);
+        memory.write16(core + 0x08u, 0x1FC0u);
+        memory.write16(core + 0x1C0u, 0u);
+        memory.write16(core + 0x1C2u, 0x5000u);
+        memory.write16(core + 0x18Cu, 1u); // VMIXEL
+        memory.write16(core + 0x194u, 1u); // VMIXER
+        memory.write16(core + 0x198u, 0x0300u); // MMIX: voices to the reverb only
+        memory.write16(core + 0x2E0u, 0x000Fu); // ESA 0xF0000
+        memory.write16(core + 0x2E2u, 0x0000u);
+        memory.write16(core + 0x33Cu, 0x000Fu); // EEA: the area ends at 0xFFFFF
+
+        // dAPF1, dAPF2, mLSAME, mRSAME, mLCOMB1, mRCOMB1, mLCOMB2, mRCOMB2, dLSAME, dRSAME, mLDIFF, mRDIFF,
+        // mLCOMB3, mRCOMB3, mLCOMB4, mRCOMB4, dLDIFF, dRDIFF, mLAPF1, mRAPF1, mLAPF2, mRAPF2
+        const uint32_t layout[22] = {1u, 1u, 0x200u, 0x2200u, 0x100u, 0x2100u, 0x4000u, 0x4000u, 0x4000u, 0x4000u, 0x6000u, 0x6100u,
+                                     0x4000u, 0x4000u, 0x4000u, 0x4000u, 0x4000u, 0x4000u, 0x400u, 0x2400u, 0x500u, 0x2500u};
+        for (uint32_t i = 0; i < 22u; ++i)
+            writeReverbAddress(memory, i, layout[i]);
+        memory.write16(kSpu + 0x79Cu, 0x7FFFu); // vIIR
+        memory.write16(kSpu + 0x79Eu, 0x7FFFu); // vCOMB1
+        memory.write16(kSpu + 0x7ACu, 0x7FFFu); // vLIN
+        memory.write16(kSpu + 0x7AEu, 0x7FFFu); // vRIN
+        setVolume(memory, 0x78Cu, 0x7FFFu); // core 1 EVOL
+        setVolume(memory, 0x788u, 0x3FFFu); // core 1 MVOL
+        memory.write16(core + 0x19Au, attr);
+        memory.write16(core + 0x1A0u, 1u);
+    }
+
+    void setReverbSwitch(const char *value)
+    {
+#ifdef _WIN32
+        _putenv_s("PS2X_SPU2_NO_REVERB", value);
+#else
+        if (*value != '\0')
+            setenv("PS2X_SPU2_NO_REVERB", value, 1);
+        else
+            unsetenv("PS2X_SPU2_NO_REVERB");
+#endif
+    }
+
+    bool testReverbDelay()
+    {
+        setReverbSwitch("");
+        IopMemory memory;
+        setupReverbDelay(memory, 0x8080u); // core on, effects on
+        std::vector<int16_t> out;
+        memory.mixSpu2(1200u, out);
+        const bool silentBeforeDelay = std::all_of(out.begin(), out.begin() + 2 * 500, [](int16_t s)
+                                                   { return s == 0; });
+        const int16_t endLeft = out[out.size() - 2u];
+        const int16_t endRight = out.back();
+        const std::span<uint16_t> ram = memory.spu2().ram();
+        if (!expect(silentBeforeDelay, "the reverb return should arrive only after the work-area delay") ||
+            !expect(endLeft > 0x5000 && endRight > 0x5000, "the delayed wet signal should come back through EVOL and MVOL") ||
+            !expect(static_cast<int16_t>(ram[0xF0000u + 0x200u + 1000u]) > 0x5000, "SAME should store the input in the work area"))
+            return false;
+
+        // Effects disabled in ATTR: no wet return and the work area is left alone.
+        IopMemory dry;
+        setupReverbDelay(dry, 0x8000u);
+        out.clear();
+        dry.mixSpu2(1200u, out);
+        const std::span<uint16_t> dryRam = dry.spu2().ram();
+        if (!expect(std::all_of(out.begin(), out.end(), [](int16_t s)
+                                { return s == 0; }),
+                    "ATTR bit 7 off mutes the reverb") ||
+            !expect(std::all_of(dryRam.begin() + 0xF0000, dryRam.end(), [](uint16_t w)
+                                { return w == 0u; }),
+                    "ATTR bit 7 off leaves the work area untouched"))
+            return false;
+
+        // PS2X_SPU2_NO_REVERB=1 turns the whole unit off.
+        setReverbSwitch("1");
+        IopMemory disabled;
+        setReverbSwitch("");
+        setupReverbDelay(disabled, 0x8080u);
+        out.clear();
+        disabled.mixSpu2(1200u, out);
+        return expect(std::all_of(out.begin(), out.end(), [](int16_t s)
+                                  { return s == 0; }),
+                      "PS2X_SPU2_NO_REVERB=1 should disable the reverb");
+    }
+
+    bool testNoiseVoice()
+    {
+        IopMemory memory;
+        setupOneShotVoice(memory, 0x5000u);
+        writeSpuRam(memory, 1u, 0x5000u, adpcmBlock(0u, 0u, 0x07u, {})); // silent looping block
+        memory.write16(kSpu + kCore1 + 0x184u, 1u); // NON voice 0
+        memory.write16(kSpu + kCore1 + 0x19Au, 0x8000u | 0x3F00u); // fastest noise clock
+        memory.write16(kSpu + kCore1 + 0x1A0u, 1u);
+        std::vector<int16_t> out;
+        memory.mixSpu2(400u, out);
+        const auto [low, high] = std::minmax_element(out.begin() + 40, out.end());
+        size_t changes = 0;
+        for (size_t i = 42; i < out.size(); i += 2)
+            changes += out[i] != out[i - 2] ? 1u : 0u;
+        return expect(*low < -0x2000 && *high > 0x2000, "a NON voice should play full-range noise over silent ADPCM") &&
+               expect(changes > 100u, "the fastest noise clock should change level most samples");
+    }
+
+    bool testPitchModulation()
+    {
+        const auto run = [](bool modulate)
+        {
+            IopMemory memory;
+            setupOneShotVoice(memory, 0x5000u);
+            // Voice 0: a loud looping DC level, kept out of the mix; voice 1: the one-shot at half pitch.
+            writeSpuRam(memory, 1u, 0x6000u, adpcmBlock(0u, 0u, 0x07u, std::vector<uint8_t>(28u, 7u)));
+            const uint32_t core = kSpu + kCore1;
+            memory.write16(core + 0x1C2u, 0x6000u);
+            memory.write16(core + 0x10u, 0x3FFFu);
+            memory.write16(core + 0x12u, 0x3FFFu);
+            memory.write16(core + 0x14u, 0x0800u);
+            memory.write16(core + 0x16u, 0x000Fu);
+            memory.write16(core + 0x18u, 0x1FC0u);
+            memory.write16(core + 0x1CCu, 0u);
+            memory.write16(core + 0x1CEu, 0x5000u);
+            memory.write16(core + 0x180u, modulate ? 2u : 0u); // PMON voice 1
+            memory.write16(core + 0x1A0u, 3u);
+            std::vector<int16_t> out;
+            memory.mixSpu2(80u, out);
+            return (memory.read16(core + 0x340u) & 2u) != 0u;
+        };
+        // 56 samples at pitch 0x800 take 112 frames; a ~+0.87 factor from voice 0 makes it about 60.
+        return expect(!run(false), "an unmodulated half-pitch voice is still playing at frame 80") &&
+               expect(run(true), "PMON should speed the voice up by the previous voice's output");
+    }
 }
 
 int main()
 {
     if (!testAdpcmDecode() || !testVoicePlaysAndEnds() || !testVoiceIrqAndKeyOff() || !testDmaWritesSoundRam() ||
-        !testAutoDmaStreamsPcm())
+        !testAutoDmaStreamsPcm() || !testReverbAddressing() || !testSweepCurves() ||
+        !testMasterVolumeSweep() || !testReverbDelay() || !testNoiseVoice() || !testPitchModulation())
         return EXIT_FAILURE;
     std::cout << "ps2xIOP SPU2 tests passed\n";
     return EXIT_SUCCESS;

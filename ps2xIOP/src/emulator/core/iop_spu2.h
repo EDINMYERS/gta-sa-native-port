@@ -18,9 +18,35 @@ namespace ps2x::iop::detail
     // (high byte), the other seven pack 28 4-bit samples.
     void decodeAdpcmBlock(const uint16_t *block, int16_t *out, AdpcmHistory &history);
 
+    // One sample of the SPU envelope engine shared by ADSR and volume sweeps. `rate` is the 7-bit
+    // shift/step code (shift = rate >> 2, step = rate & 3); `counter` counts samples between steps.
+    // Returns the new level, clamped to 0..0x7FFF.
+    [[nodiscard]] int32_t stepEnvelope(int32_t level, uint32_t &counter, uint32_t rate, bool decrease, bool exponential);
+
+    // Voice VOLL/VOLR and core MVOL. Bit 15 clear: fixed volume (bits 0-14 = volume / 2). Bit 15 set:
+    // sweep from the current level; bit 14 exponential, bit 13 decrease, bit 12 negative phase,
+    // bits 0-6 rate. The level steps once per 48 kHz sample.
+    struct VolumeSweep
+    {
+        uint16_t reg = 0u;
+        int32_t level = 0; // -0x8000..0x7FFF
+        uint32_t counter = 0u;
+        bool sweeping = false;
+
+        void write(uint16_t value);
+        void tick();
+    };
+
+    // Reverb work area [ESA, (EEA << 16) | 0xFFFF] (word addresses). The reverb address registers are
+    // word offsets from the moving buffer position `cursor` and wrap inside the work area.
+    [[nodiscard]] uint32_t reverbAreaSize(uint32_t esa, uint32_t eeaHi); // 0 when EEA's end lies below ESA
+    [[nodiscard]] uint32_t reverbAddress(uint32_t esa, uint32_t eeaHi, uint32_t cursor, int32_t offset);
+
     // SPU2 (0x1F900000-0x1F9007FF): two cores of 24 ADPCM voices, 2 MB sound RAM, AutoDMA PCM input
     // and DMA channels 4/7. The disc's own libsd drives it, so voices, streams and IRQs behave as the
-    // drivers expect. Reverb is not emulated: the effect return is left out of the mix.
+    // drivers expect. Each core has the hardware reverb (work area in sound RAM, processed at half rate,
+    // wet sends VMIXEL/VMIXER and MMIX wet bits, return through EVOL), a noise generator (NON, ATTR
+    // noise clock), pitch modulation (PMON) and volume sweeps. PS2X_SPU2_NO_REVERB=1 turns reverb off.
     class IopSpu2
     {
     public:
@@ -74,11 +100,9 @@ namespace ps2x::iop::detail
 
         struct Voice
         {
-            uint16_t volumeLeftReg = 0u;
-            uint16_t volumeRightReg = 0u;
-            int32_t volumeLeft = 0;
-            int32_t volumeRight = 0;
-            uint16_t pitch = 0u;
+            VolumeSweep volumeLeft;
+            VolumeSweep volumeRight;
+            uint16_t pitch = 0u; // raw register; clamped to 0x3FFF after pitch modulation
             uint16_t adsr1 = 0u;
             uint16_t adsr2 = 0u;
             int32_t envelope = 0;
@@ -108,6 +132,19 @@ namespace ps2x::iop::detail
             uint32_t remaining = 0u;
         };
 
+        struct Reverb
+        {
+            // 48 kHz rings: wet input history, and the zero-stuffed half-rate reverb output.
+            std::array<int16_t, 64> inLeft{};
+            std::array<int16_t, 64> inRight{};
+            std::array<int16_t, 64> outLeft{};
+            std::array<int16_t, 64> outRight{};
+            uint32_t ring = 0u;
+            uint32_t cursor = 0u; // position in the work area, one word per half-rate step
+            bool odd = false;
+            bool idle = true; // rings hold only zeros
+        };
+
         struct Core
         {
             std::array<Voice, kVoicesPerCore> voices{};
@@ -122,6 +159,10 @@ namespace ps2x::iop::detail
             std::array<int16_t, kAdmaBlockFrames> inputLeft{};
             std::array<int16_t, kAdmaBlockFrames> inputRight{};
             uint32_t admaHalf = 0u;
+            std::array<VolumeSweep, 2> master{};
+            int32_t noiseTimer = 0;
+            uint16_t noiseLevel = 0u;
+            Reverb reverb;
         };
 
         [[nodiscard]] uint16_t readCore(uint32_t core, uint32_t reg);
@@ -133,9 +174,12 @@ namespace ps2x::iop::detail
         void loadBlock(uint32_t coreIndex, Voice &voice, uint32_t voiceIndex);
         int32_t nextSample(uint32_t coreIndex, Voice &voice, uint32_t voiceIndex);
         static void tickEnvelope(Voice &voice);
+        static void tickNoise(Core &core);
         void pullAdmaBlock(uint32_t coreIndex);
-        // MVOL uses the voice volume format (15-bit, optional sweep); AVOL/BVOL are plain signed 16-bit.
-        [[nodiscard]] int32_t globalVolume(uint32_t reg) const;
+        // One 48 kHz frame of wet input in, wet output (before EVOL) out.
+        void processReverb(uint32_t coreIndex, int32_t wetLeft, int32_t wetRight, int32_t &outLeft, int32_t &outRight);
+        void reverbStep(uint32_t coreIndex, int32_t inLeft, int32_t inRight, int32_t &outLeft, int32_t &outRight);
+        // AVOL/BVOL/EVOL and the reverb coefficients are plain signed 16-bit; MVOL sweeps (Core::master).
         [[nodiscard]] int32_t plainVolume(uint32_t reg) const;
 
         std::span<uint8_t> m_iopRam;
@@ -145,5 +189,6 @@ namespace ps2x::iop::detail
         uint16_t m_irqInfo = 0u;
         uint32_t m_admaFrame = 0u;
         uint32_t m_events = 0u;
+        bool m_reverbEnabled = true;
     };
 }
