@@ -1,5 +1,7 @@
 #include "Common.h"
 #include "Pad.h"
+#include "PadActuator.h"
+#include "runtime/input_manager.h"
 
 namespace ps2_stubs
 {
@@ -68,6 +70,7 @@ namespace ps2_stubs
             uint8_t lastData[32]{};
             uint32_t readCount = 0u;
             uint32_t lastReadDataAddr = 0u;
+            ps2x::padact::Align actAlign{};
         };
 
         std::mutex g_padOverrideMutex;
@@ -207,6 +210,81 @@ namespace ps2_stubs
             {
                 state.lx = axisToByte(ax);
                 state.ly = axisToByte(ay);
+            }
+        }
+
+        // ---- Vibration (port 0 only, forwarded to the host pad) ----------------------------------------------
+        // The game's last command is kept so rumble can resume when the window regains focus.
+        std::mutex g_vibStateMutex;
+        ps2x::padact::Motors g_vibCommanded{};
+        bool g_vibFocusMuted = false;
+        int g_vibLogCount = 0;
+
+        bool vibrationDisabled()
+        {
+            static const bool disabled = []
+            {
+                const char *s = std::getenv("PS2X_NO_VIBRATION");
+                const bool off = s && s[0] == '1';
+                if (off)
+                {
+                    std::printf("[pad] vibration disabled (PS2X_NO_VIBRATION=1)\n");
+                }
+                return off;
+            }();
+            return disabled;
+        }
+
+        void commandPort0Vibration(const ps2x::padact::Motors &motors)
+        {
+            if (vibrationDisabled())
+            {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(g_vibStateMutex);
+            if (g_vibLogCount < 8 && !(motors == g_vibCommanded))
+            {
+                std::printf("[pad] vibration small=%u large=0x%02x%s\n", motors.small, motors.large,
+                            g_vibFocusMuted ? " (muted: window unfocused)" : "");
+                ++g_vibLogCount;
+            }
+            g_vibCommanded = motors;
+            if (!g_vibFocusMuted)
+            {
+                ps2x::input::setVibration(0, motors.small, motors.large);
+            }
+        }
+
+        void stopPort0Vibration()
+        {
+            if (vibrationDisabled())
+            {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(g_vibStateMutex);
+            g_vibCommanded = ps2x::padact::Motors{};
+            ps2x::input::stopVibration();
+        }
+
+        // Called on every port-0 pad read (game thread, once per game frame): mute while the window is not
+        // focused, and restore the game's last command when focus returns.
+        void updateVibrationFocus()
+        {
+            if (vibrationDisabled())
+            {
+                return;
+            }
+            const bool focused = IsWindowReady() && IsWindowFocused();
+            std::lock_guard<std::mutex> lock(g_vibStateMutex);
+            if (!focused && !g_vibFocusMuted)
+            {
+                g_vibFocusMuted = true;
+                ps2x::input::stopVibration();
+            }
+            else if (focused && g_vibFocusMuted)
+            {
+                g_vibFocusMuted = false;
+                ps2x::input::setVibration(0, g_vibCommanded.small, g_vibCommanded.large);
             }
         }
 
@@ -366,6 +444,7 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_padStateMutex);
             resetPadStateLocked();
         }
+        stopPort0Vibration();
         setReturnS32(ctx, 1);
     }
 
@@ -585,6 +664,7 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_padStateMutex);
             resetPadStateLocked();
         }
+        stopPort0Vibration();
         setReturnS32(ctx, 1);
     }
 
@@ -597,19 +677,26 @@ namespace ps2_stubs
     {
         (void)rdram;
         (void)runtime;
-        std::lock_guard<std::mutex> lock(g_padStateMutex);
-        PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
-                                                           static_cast<int>(getRegU32(ctx, 5)));
-        if (!portState)
+        const int port = static_cast<int>(getRegU32(ctx, 4));
         {
-            setReturnS32(ctx, 0);
-            return;
-        }
+            std::lock_guard<std::mutex> lock(g_padStateMutex);
+            PadPortState *portState = lookupPadPortStateLocked(port, static_cast<int>(getRegU32(ctx, 5)));
+            if (!portState)
+            {
+                setReturnS32(ctx, 0);
+                return;
+            }
 
-        portState->open = false;
-        portState->pressureEnabled = false;
-        portState->reqState = 0u;
-        portState->transientState = 0u;
+            portState->open = false;
+            portState->pressureEnabled = false;
+            portState->reqState = 0u;
+            portState->transientState = 0u;
+            portState->actAlign = ps2x::padact::Align{};
+        }
+        if (port == 0)
+        {
+            stopPort0Vibration();
+        }
         setReturnS32(ctx, 1);
     }
 
@@ -652,6 +739,11 @@ namespace ps2_stubs
         {
             setReturnS32(ctx, 0);
             return;
+        }
+
+        if (port == 0)
+        {
+            updateVibrationFocus();
         }
 
         ps2TraceGuestRangeWrite(rdram, dataAddr, 32u, "scePadRead", ctx);
@@ -703,17 +795,44 @@ namespace ps2_stubs
         setReturnS32(ctx, 0);
     }
 
+    // scePadSetActAlign(port, slot, const u8 data[6]): data[i] = actuator driven by byte i of the direct data.
     void scePadSetActAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
         (void)runtime;
+        const uint8_t *align = getConstMemPtr(rdram, getRegU32(ctx, 6));
+        std::lock_guard<std::mutex> lock(g_padStateMutex);
+        PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
+                                                           static_cast<int>(getRegU32(ctx, 5)));
+        if (portState && align)
+        {
+            std::memcpy(portState->actAlign.map, align, ps2x::padact::kActBytes);
+        }
         setReturnS32(ctx, 1);
     }
 
+    // scePadSetActDirect(port, slot, const u8 data[6]): motor values, routed through the stored alignment.
     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
         (void)runtime;
+        const int port = static_cast<int>(getRegU32(ctx, 4));
+        const uint8_t *src = getConstMemPtr(rdram, getRegU32(ctx, 6));
+        uint8_t data[ps2x::padact::kActBytes]{};
+        ps2x::padact::Align align;
+        {
+            std::lock_guard<std::mutex> lock(g_padStateMutex);
+            const PadPortState *portState = lookupPadPortStateLocked(port, static_cast<int>(getRegU32(ctx, 5)));
+            if (!portState || !src)
+            {
+                setReturnS32(ctx, 1);
+                return;
+            }
+            align = portState->actAlign;
+            std::memcpy(data, src, sizeof(data));
+        }
+        if (port == 0)
+        {
+            commandPort0Vibration(ps2x::padact::decode(align, data));
+        }
         setReturnS32(ctx, 1);
     }
 

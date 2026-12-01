@@ -9,6 +9,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(gs_cache)
     add_subdirectory(input)
+    add_subdirectory(padvib)
 endif()
 
 # Static library with test logic (no main), used by ps2xStudio
