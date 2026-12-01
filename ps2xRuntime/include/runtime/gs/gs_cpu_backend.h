@@ -300,6 +300,30 @@ private:
         uint16_t minV = 0;
         uint16_t maxV = 0;
         bool linear = false;
+        // TEX1 level of detail, decoded when a pixel's LOD decides what is sampled: mipmapping (MXL > 0 and
+        // a MIPMAP MMIN), or magnification and minification filters that differ. Otherwise lod is false and
+        // every pixel samples level 0 with `linear`.
+        struct Level
+        {
+            uint32_t tbp = 0;
+            uint32_t tbw = 0;
+            int texW = 1;
+            int texH = 1;
+            uint16_t minU = 0;
+            uint16_t maxU = 0;
+            uint16_t minV = 0;
+            uint16_t maxV = 0;
+            float scale = 1.0f; // level texels per level-0 texel, 2^-n
+        };
+        bool lod = false;
+        bool lcm = false;
+        bool magLinear = false;
+        bool minLinear = false;
+        bool mipLinear = false; // *_MIPMAP_LINEAR: blend the two nearest levels
+        uint8_t maxLevel = 0;   // MXL while mipmapping, else 0
+        float lodK = 0.0f;
+        float lodScale = 1.0f; // 2^L
+        std::array<Level, 7> levels{};
     };
     TextureSampler MakeTextureSampler(const GSDrawState &state, GSMem::TexturePageCache &cache, const uint32_t *clut = nullptr);
     void ExpandClut(const GSDrawState &state, uint32_t *rgba);
@@ -308,6 +332,12 @@ private:
     uint32_t SampleTexel(const TextureSampler &sampler, int u, int v);
     static uint32_t ConvertTexel(const TextureSampler &sampler, uint32_t raw);
     uint32_t SampleTextureAxes(const TextureSampler &sampler, const TextureAxis &u, const TextureAxis &v);
+    uint32_t SampleTextureAxesAt(const TextureSampler &sampler, uint32_t tbp, uint32_t tbw, bool linear, const TextureAxis &u, const TextureAxis &v);
+    // GS LOD for an interpolated Q: K when LCM is set, else (log2(1/|Q|) << L) + K.
+    static float TextureLod(const TextureSampler &sampler, float q);
+    // Samples level-0 texel coordinates (u, v) the way TEX1 selects for this LOD (sampler.lod set).
+    uint32_t SampleTextureLod(const TextureSampler &sampler, float lod, float u, float v);
+    uint32_t SampleTextureLevel(const TextureSampler &sampler, uint32_t level, bool linear, float u, float v);
     uint32_t LookupCLUT(const GSDrawState &state, uint8_t index, uint8_t cpsm, uint8_t csm, uint8_t csa, uint8_t sourcePsm);
 
     void PerformLocalToLocalTransfer();

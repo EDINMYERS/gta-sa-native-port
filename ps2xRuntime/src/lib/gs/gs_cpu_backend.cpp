@@ -612,6 +612,139 @@ namespace
         return out;
 #endif
     }
+
+    // PS2X_GS_MIPMAP=0 samples only the base level with the TEX1 filter the rasterizer used before LOD
+    // support (linear when MMAG or MMIN is linear), for A/B comparisons.
+    bool gsMipmapEnabled()
+    {
+        static const bool enabled = []()
+        {
+            const char *value = std::getenv("PS2X_GS_MIPMAP");
+            return value == nullptr || value[0] == '\0' || value[0] != '0';
+        }();
+        return enabled;
+    }
+
+    struct Tex1Fields
+    {
+        bool lcm = false;
+        uint8_t mxl = 0;
+        bool mmag = false;
+        uint8_t mmin = 0;
+        bool mtba = false;
+        uint8_t l = 0;
+        int k16 = 0; // K, signed with 4 fraction bits
+    };
+
+    Tex1Fields decodeTex1(uint64_t tex1)
+    {
+        Tex1Fields f{};
+        f.lcm = (tex1 & 0x1u) != 0u;
+        f.mxl = static_cast<uint8_t>(std::min<uint32_t>(static_cast<uint32_t>((tex1 >> 2) & 0x7u), 6u));
+        f.mmag = ((tex1 >> 5) & 0x1u) != 0u;
+        f.mmin = static_cast<uint8_t>((tex1 >> 6) & 0x7u);
+        f.mtba = ((tex1 >> 9) & 0x1u) != 0u;
+        f.l = static_cast<uint8_t>((tex1 >> 19) & 0x3u);
+        const int k = static_cast<int>((tex1 >> 32) & 0xFFFu);
+        f.k16 = (k & 0x800) != 0 ? k - 0x1000 : k;
+        return f;
+    }
+
+    // MMIN 1 LINEAR, 4 LINEAR_MIPMAP_NEAREST, 5 LINEAR_MIPMAP_LINEAR (6/7 are undefined; kept linear as before).
+    bool minFilterLinear(uint8_t mmin)
+    {
+        return mmin == 1u || (mmin & 0x4u) != 0u;
+    }
+
+    bool mipmapsEnabled(const Tex1Fields &f)
+    {
+        return f.mxl != 0u && f.mmin >= 2u && f.mmin <= 5u && gsMipmapEnabled();
+    }
+
+    struct MipLevelAddress
+    {
+        uint32_t tbp = 0;
+        uint32_t tbw = 0;
+    };
+
+    // Base pointer and buffer width of levels 0..MXL; returns how many levels the primitive can sample.
+    uint32_t mipLevelAddresses(const GSContext &ctx, const Tex1Fields &f, MipLevelAddress *out)
+    {
+        const auto &tex = ctx.tex0;
+        out[0] = {tex.tbp0, tex.tbw};
+        if (!mipmapsEnabled(f))
+            return 1u;
+        if (f.mtba)
+        {
+            // MTBA: levels 1-3 are packed after the base level, each with half the previous buffer width.
+            uint32_t bp = tex.tbp0;
+            uint32_t bw = std::max<uint32_t>(tex.tbw, 1u);
+            uint32_t th = 1u << std::min<uint32_t>(tex.th, 10u);
+            const uint32_t bpp = std::max<uint32_t>(bitsPerPixel(tex.psm), 4u);
+            for (uint32_t level = 1u; level <= 3u; ++level)
+            {
+                bp += (bw * 64u * th * bpp / 8u) / 256u;
+                bw = std::max<uint32_t>(bw >> 1u, 1u);
+                th = std::max<uint32_t>(th >> 1u, 1u);
+                out[level] = {bp & 0x3FFFu, bw};
+            }
+        }
+        else
+        {
+            const uint64_t m = ctx.miptbp1;
+            out[1] = {static_cast<uint32_t>(m & 0x3FFFu), static_cast<uint32_t>((m >> 14) & 0x3Fu)};
+            out[2] = {static_cast<uint32_t>((m >> 20) & 0x3FFFu), static_cast<uint32_t>((m >> 34) & 0x3Fu)};
+            out[3] = {static_cast<uint32_t>((m >> 40) & 0x3FFFu), static_cast<uint32_t>((m >> 54) & 0x3Fu)};
+        }
+        const uint64_t m2 = ctx.miptbp2;
+        out[4] = {static_cast<uint32_t>(m2 & 0x3FFFu), static_cast<uint32_t>((m2 >> 14) & 0x3Fu)};
+        out[5] = {static_cast<uint32_t>((m2 >> 20) & 0x3FFFu), static_cast<uint32_t>((m2 >> 34) & 0x3Fu)};
+        out[6] = {static_cast<uint32_t>((m2 >> 40) & 0x3FFFu), static_cast<uint32_t>((m2 >> 54) & 0x3Fu)};
+        return static_cast<uint32_t>(f.mxl) + 1u;
+    }
+
+    // Smallest span covering both (conservative: may include pages between them).
+    PageSpan unionPageSpan(const PageSpan &a, const PageSpan &b)
+    {
+        if (a.count == 0u)
+            return b;
+        if (b.count == 0u)
+            return a;
+        const uint64_t lo = std::min(a.first, b.first);
+        const uint64_t hi = std::max<uint64_t>(static_cast<uint64_t>(a.first) + a.count, static_cast<uint64_t>(b.first) + b.count);
+        PageSpan span{};
+        span.first = static_cast<uint32_t>(lo);
+        span.count = static_cast<uint32_t>(std::min<uint64_t>(hi - lo, kVramPageCount));
+        return span;
+    }
+
+    // Pages a textured primitive can sample: level 0, plus levels 1..MXL while mipmapping.
+    PageSpan texturePageSpan(const GSDrawState &state)
+    {
+        const auto &ctx = state.context;
+        const auto &tex = ctx.tex0;
+        const uint32_t extentU = (ctx.clamp & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureWidth, 1u);
+        const uint32_t extentV = ((ctx.clamp >> 2) & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureHeight, 1u);
+        PageSpan span = pageSpan(tex.tbp0, tex.tbw, tex.psm, 0u, 0u, extentU - 1u, extentV - 1u);
+        const Tex1Fields f = decodeTex1(ctx.tex1);
+        if (!mipmapsEnabled(f))
+            return span;
+        MipLevelAddress levels[7];
+        const uint32_t count = mipLevelAddresses(ctx, f, levels);
+        for (uint32_t level = 1u; level < count; ++level)
+        {
+            const uint32_t u = std::max<uint32_t>(extentU >> level, 1u);
+            const uint32_t v = std::max<uint32_t>(extentV >> level, 1u);
+            span = unionPageSpan(span, pageSpan(levels[level].tbp, std::max<uint32_t>(levels[level].tbw, 1u), tex.psm, 0u, 0u, u - 1u, v - 1u));
+        }
+        return span;
+    }
+
+    // Colour stages after alpha blending (GS order: blend, dither, COLCLAMP).
+    PS2_GS_ALWAYS_INLINE uint8_t colorClampOrWrap(int value, bool wrap)
+    {
+        return wrap ? static_cast<uint8_t>(value & 0xFF) : clampU8(value);
+    }
 }
 
 namespace
@@ -1124,12 +1257,7 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
     const PageSpan depth = pageSpan(GSInternal::framePageBaseToBlock(ctx.zbuf.zbp), fbw, ctx.zbuf.psm, 0u, 0u, maxX, maxY);
     PageSpan texture{};
     if (state.prim.tme)
-    {
-        const auto &tex = ctx.tex0;
-        const uint32_t extentU = (ctx.clamp & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureWidth, 1u);
-        const uint32_t extentV = ((ctx.clamp >> 2) & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureHeight, 1u);
-        texture = pageSpan(tex.tbp0, tex.tbw, tex.psm, 0u, 0u, extentU - 1u, extentV - 1u);
-    }
+        texture = texturePageSpan(state);
     // T8H/T4HL/T4HH sample only the top byte of 32-bit words, which RGB24/Z24 writes leave alone, so
     // such reads do not depend on the order of those writes.
     const bool topReader = texture.count != 0u && readsTopByteOnly(ctx.tex0.psm);
@@ -2261,10 +2389,7 @@ void GSCpuBackend::PrepareTexturePageCache(const GSDrawState &state)
     bool copyOnMiss = false;
     if (state.prim.tme)
     {
-        const auto &tex = ctx.tex0;
-        const uint32_t extentU = (ctx.clamp & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureWidth, 1u);
-        const uint32_t extentV = ((ctx.clamp >> 2) & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureHeight, 1u);
-        const PageSpan texture = pageSpan(tex.tbp0, tex.tbw, tex.psm, 0u, 0u, extentU - 1u, extentV - 1u);
+        const PageSpan texture = texturePageSpan(state);
         copyOnMiss = spansOverlap(texture, frame) || spansOverlap(texture, depth);
     }
     m_texturePageCache.SetCopyOnMiss(copyOnMiss, frame.first, frame.count, depth.first, depth.count);
@@ -2492,6 +2617,13 @@ struct GSCpuBackend::PixelPipeline
     uint8_t csel = 0;
     uint8_t dsel = 0;
     uint8_t fix = 0;
+    // SCANMSK: rows with (y & 1) == scanmskParity are not drawn; -1 draws every row.
+    int scanmskParity = -1;
+    // COLCLAMP.CLAMP = 0: colour values wrap to their low 8 bits after blending instead of saturating.
+    bool colclampWrap = false;
+    // DTHE on a 16-bit frame: DIMX[y & 3][x & 3] (signed, -4..3) is added to RGB after blending.
+    bool dither = false;
+    int8_t dimx[4][4]{};
     // Direct addressing for colour and depth; null falls back to the generic VRAM accessors.
     GSMem::PixelOffsetFn frameOffset = nullptr;
     GSMem::PixelOffsetFn depthOffset = nullptr;
@@ -2597,7 +2729,8 @@ PS2_GS_ALWAYS_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe,
     constexpr bool knownDepth = DepthPsm != kAnyTarget;
     const GSDrawState &state = *pipe.state;
     const auto &ctx = state.context;
-    if (x < ctx.scissor.x0 || x > ctx.scissor.x1 || y < ctx.scissor.y0 || y > ctx.scissor.y1)
+    if (x < ctx.scissor.x0 || x > ctx.scissor.x1 || y < ctx.scissor.y0 || y > ctx.scissor.y1 ||
+        static_cast<int>(y & 1) == pipe.scanmskParity)
     {
         if (pipe.stats)
             ++pipe.stats->scissorRejects;
@@ -2759,16 +2892,40 @@ PS2_GS_ALWAYS_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe,
                 int cAlpha = (csel == 0) ? a : (csel == 1) ? da
                                                            : fix;
 
-                r = clampU8(((pickRGB(asel, r, dr) - pickRGB(bsel, r, dr)) * cAlpha >> 7) + pickRGB(dsel, r, dr));
-                g = clampU8(((pickRGB(asel, g, dg) - pickRGB(bsel, g, dg)) * cAlpha >> 7) + pickRGB(dsel, g, dg));
-                b = clampU8(((pickRGB(asel, b, db) - pickRGB(bsel, b, db)) * cAlpha >> 7) + pickRGB(dsel, b, db));
+                int rv = ((pickRGB(asel, r, dr) - pickRGB(bsel, r, dr)) * cAlpha >> 7) + pickRGB(dsel, r, dr);
+                int gv = ((pickRGB(asel, g, dg) - pickRGB(bsel, g, dg)) * cAlpha >> 7) + pickRGB(dsel, g, dg);
+                int bv = ((pickRGB(asel, b, db) - pickRGB(bsel, b, db)) * cAlpha >> 7) + pickRGB(dsel, b, db);
+                if (pipe.dither)
+                {
+                    const int d = pipe.dimx[y & 3][x & 3];
+                    rv += d;
+                    gv += d;
+                    bv += d;
+                }
+                r = colorClampOrWrap(rv, pipe.colclampWrap);
+                g = colorClampOrWrap(gv, pipe.colclampWrap);
+                b = colorClampOrWrap(bv, pipe.colclampWrap);
             }
             else
             {
                 r = srcR;
                 g = srcG;
                 b = srcB;
+                if (pipe.dither)
+                {
+                    const int d = pipe.dimx[y & 3][x & 3];
+                    r = colorClampOrWrap(r + d, pipe.colclampWrap);
+                    g = colorClampOrWrap(g + d, pipe.colclampWrap);
+                    b = colorClampOrWrap(b + d, pipe.colclampWrap);
+                }
             }
+        }
+        else if (pipe.dither)
+        {
+            const int d = pipe.dimx[y & 3][x & 3];
+            r = colorClampOrWrap(r + d, pipe.colclampWrap);
+            g = colorClampOrWrap(g + d, pipe.colclampWrap);
+            b = colorClampOrWrap(b + d, pipe.colclampWrap);
         }
 
         if (writeMask.writeAlpha && pipe.fbaSetsAlpha)
@@ -2842,7 +2999,8 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
     const u32 fbp = pipe.fbp;
     const u32 fbw = pipe.fbw;
     const u32 zbp = pipe.zbp;
-    const bool rowInScissor = y >= ctx.scissor.y0 && y <= ctx.scissor.y1;
+    // Only 32/24-bit targets come here, so DTHE (16-bit only) never applies.
+    const bool rowInScissor = y >= ctx.scissor.y0 && y <= ctx.scissor.y1 && static_cast<int>(y & 1) != pipe.scanmskParity;
 
     uint32_t frameOff[SpanPixels::kMax];
     uint32_t depthOff[SpanPixels::kMax];
@@ -2887,7 +3045,10 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
     if (blends)
     {
         int i = 0;
+        const bool wrap = pipe.colclampWrap;
 #if defined(__ARM_NEON)
+        if (!wrap)
+        {
         auto selectMasks = [](uint8_t sel, int32x4_t &source, int32x4_t &dest)
         {
             source = vdupq_n_s32(sel == 0 ? -1 : 0);
@@ -2947,6 +3108,7 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
                 blendB[i + k] = static_cast<uint8_t>(bbv[k]);
             }
         }
+        }
 #endif
         for (; i < n; ++i)
         {
@@ -2965,9 +3127,9 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
             };
             const int a = span.a[i];
             const int cAlpha = (pipe.csel == 0) ? a : (pipe.csel == 1) ? da : pipe.fix;
-            blendR[i] = clampU8(((pickRGB(pipe.asel, span.r[i], dr) - pickRGB(pipe.bsel, span.r[i], dr)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.r[i], dr));
-            blendG[i] = clampU8(((pickRGB(pipe.asel, span.g[i], dg) - pickRGB(pipe.bsel, span.g[i], dg)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.g[i], dg));
-            blendB[i] = clampU8(((pickRGB(pipe.asel, span.b[i], db) - pickRGB(pipe.bsel, span.b[i], db)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.b[i], db));
+            blendR[i] = colorClampOrWrap(((pickRGB(pipe.asel, span.r[i], dr) - pickRGB(pipe.bsel, span.r[i], dr)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.r[i], dr), wrap);
+            blendG[i] = colorClampOrWrap(((pickRGB(pipe.asel, span.g[i], dg) - pickRGB(pipe.bsel, span.g[i], dg)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.g[i], dg), wrap);
+            blendB[i] = colorClampOrWrap(((pickRGB(pipe.asel, span.b[i], db) - pickRGB(pipe.bsel, span.b[i], db)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.b[i], db), wrap);
         }
     }
 
@@ -3090,6 +3252,23 @@ GSCpuBackend::PixelPipeline GSCpuBackend::MakePixelPipeline(const GSDrawState &s
     pipe.csel = (alphaReg >> 4) & 3;
     pipe.dsel = (alphaReg >> 6) & 3;
     pipe.fix = static_cast<uint8_t>((alphaReg >> 32) & 0xFF);
+    // SCANMSK.MSK: 2 skips even rows, 3 skips odd rows (0 and the reserved 1 draw every row).
+    const uint32_t scanmsk = static_cast<uint32_t>(state.scanmsk & 0x3u);
+    pipe.scanmskParity = scanmsk == 2u ? 0 : scanmsk == 3u ? 1 : -1;
+    pipe.colclampWrap = (state.colclamp & 0x1u) == 0u;
+    // Like PCSX2, dithering only applies to 16-bit frames: a 32-bit frame keeps all 8 bits per channel.
+    pipe.dither = (state.dthe & 0x1u) != 0u && pipe.framebuffer16;
+    if (pipe.dither)
+    {
+        for (uint32_t row = 0; row < 4u; ++row)
+        {
+            for (uint32_t column = 0; column < 4u; ++column)
+            {
+                const int value = static_cast<int>((state.dimx >> (row * 16u + column * 4u)) & 0x7u);
+                pipe.dimx[row][column] = static_cast<int8_t>((value & 0x4) != 0 ? value - 8 : value);
+            }
+        }
+    }
     pipe.frameOffset = GSMem::TargetPixelOffset(pipe.fpsm);
     pipe.depthOffset = GSMem::TargetPixelOffset(pipe.zpsm);
     return pipe;
@@ -3168,6 +3347,35 @@ GSCpuBackend::TextureSampler GSCpuBackend::MakeTextureSampler(const GSDrawState 
     sampler.fetch = GSMem::TextureFetcher(tex.psm);
     sampler.fetchQuad = GSMem::TextureQuadFetcher(tex.psm);
 
+    const Tex1Fields tex1 = decodeTex1(ctx.tex1);
+    const bool mipmaps = mipmapsEnabled(tex1);
+    sampler.magLinear = tex1.mmag;
+    sampler.minLinear = minFilterLinear(tex1.mmin);
+    sampler.lod = gsMipmapEnabled() && (mipmaps || sampler.magLinear != sampler.minLinear);
+    if (sampler.lod)
+    {
+        sampler.lcm = tex1.lcm;
+        sampler.lodK = static_cast<float>(tex1.k16) / 16.0f;
+        sampler.lodScale = static_cast<float>(1u << tex1.l);
+        sampler.mipLinear = mipmaps && (tex1.mmin & 0x1u) != 0u;
+        sampler.maxLevel = mipmaps ? tex1.mxl : 0u;
+        MipLevelAddress addresses[7];
+        const uint32_t count = mipLevelAddresses(ctx, tex1, addresses);
+        for (uint32_t level = 0; level < count; ++level)
+        {
+            TextureSampler::Level &out = sampler.levels[level];
+            out.tbp = addresses[level].tbp;
+            out.tbw = level == 0u ? addresses[level].tbw : std::max<uint32_t>(addresses[level].tbw, 1u);
+            out.texW = std::max(sampler.texW >> level, 1);
+            out.texH = std::max(sampler.texH >> level, 1);
+            out.minU = static_cast<uint16_t>(sampler.minU >> level);
+            out.maxU = static_cast<uint16_t>(sampler.maxU >> level);
+            out.minV = static_cast<uint16_t>(sampler.minV >> level);
+            out.maxV = static_cast<uint16_t>(sampler.maxV >> level);
+            out.scale = 1.0f / static_cast<float>(1u << level);
+        }
+    }
+
     if (clut && (isFourBitIndexedPsm(tex.psm) || isEightBitIndexedPsm(tex.psm)))
     {
         sampler.clut = clut;
@@ -3221,6 +3429,8 @@ uint32_t GSCpuBackend::SampleTexture(const TextureSampler &sampler, float s, flo
         texVf = t * invQ * static_cast<float>(texH);
     }
 
+    if (sampler.lod)
+        return SampleTextureLod(sampler, TextureLod(sampler, q), texUf, texVf);
     return SampleTextureAxes(sampler,
                              PrepareTextureAxis(texUf, texW, sampler.wrapU, sampler.minU, sampler.maxU, sampler.linear),
                              PrepareTextureAxis(texVf, texH, sampler.wrapV, sampler.minV, sampler.maxV, sampler.linear));
@@ -3269,17 +3479,17 @@ PS2_GS_ALWAYS_INLINE uint32_t GSCpuBackend::ConvertTexel(const TextureSampler &s
     return 0xFFFF00FFu;
 }
 
-uint32_t GSCpuBackend::SampleTextureAxes(const TextureSampler &sampler, const TextureAxis &u, const TextureAxis &v)
+PS2_GS_ALWAYS_INLINE uint32_t GSCpuBackend::SampleTextureAxesAt(const TextureSampler &sampler, uint32_t tbp, uint32_t tbw, bool linear, const TextureAxis &u, const TextureAxis &v)
 {
-    if (!sampler.linear)
+    if (!linear)
     {
-        return SampleTexel(sampler, u.c0, v.c0);
+        return ConvertTexel(sampler, sampler.fetch(*sampler.cache, m_vram, tbp, tbw, static_cast<u32>(u.c0), static_cast<u32>(v.c0)));
     }
 
     const float fx = u.frac;
     const float fy = v.frac;
     uint32_t quad[4];
-    sampler.fetchQuad(*sampler.cache, m_vram, sampler.tbp0, sampler.tbw, static_cast<u32>(u.c0), static_cast<u32>(u.c1),
+    sampler.fetchQuad(*sampler.cache, m_vram, tbp, tbw, static_cast<u32>(u.c0), static_cast<u32>(u.c1),
                       static_cast<u32>(v.c0), static_cast<u32>(v.c1), quad);
     const uint32_t c00 = ConvertTexel(sampler, quad[0]);
     const uint32_t c10 = ConvertTexel(sampler, quad[1]);
@@ -3313,6 +3523,62 @@ uint32_t GSCpuBackend::SampleTextureAxes(const TextureSampler &sampler, const Te
            (static_cast<uint32_t>(g) << 8) |
            (static_cast<uint32_t>(b) << 16) |
            (static_cast<uint32_t>(a) << 24);
+}
+
+uint32_t GSCpuBackend::SampleTextureAxes(const TextureSampler &sampler, const TextureAxis &u, const TextureAxis &v)
+{
+    return SampleTextureAxesAt(sampler, sampler.tbp0, sampler.tbw, sampler.linear, u, v);
+}
+
+float GSCpuBackend::TextureLod(const TextureSampler &sampler, float q)
+{
+    if (sampler.lcm)
+        return sampler.lodK;
+    // log2(1/Q) = -log2(|Q|); fabsQ maps a zero Q to 1 as texel coordinates do.
+    return sampler.lodK - std::log2(std::fabs(fabsQ(q))) * sampler.lodScale;
+}
+
+uint32_t GSCpuBackend::SampleTextureLevel(const TextureSampler &sampler, uint32_t level, bool linear, float u, float v)
+{
+    const TextureSampler::Level &l = sampler.levels[level];
+    return SampleTextureAxesAt(sampler, l.tbp, l.tbw, linear,
+                               PrepareTextureAxis(u * l.scale, l.texW, sampler.wrapU, l.minU, l.maxU, linear),
+                               PrepareTextureAxis(v * l.scale, l.texH, sampler.wrapV, l.minV, l.maxV, linear));
+}
+
+uint32_t GSCpuBackend::SampleTextureLod(const TextureSampler &sampler, float lod, float u, float v)
+{
+    // LOD <= 0 magnifies (MMAG, level 0); LOD > 0 minifies (MMIN) and, while mipmapping, picks levels.
+    if (!(lod > 0.0f))
+        return SampleTextureLevel(sampler, 0u, sampler.magLinear, u, v);
+    const bool linear = sampler.minLinear;
+    const uint32_t maxLevel = sampler.maxLevel;
+    if (maxLevel == 0u)
+        return SampleTextureLevel(sampler, 0u, linear, u, v);
+    if (!sampler.mipLinear)
+    {
+        // *_MIPMAP_NEAREST: the level nearest the LOD.
+        const float rounded = std::floor(lod + 0.5f);
+        const uint32_t level = rounded >= static_cast<float>(maxLevel) ? maxLevel : static_cast<uint32_t>(rounded);
+        return SampleTextureLevel(sampler, level, linear, u, v);
+    }
+    if (lod >= static_cast<float>(maxLevel))
+        return SampleTextureLevel(sampler, maxLevel, linear, u, v);
+    // *_MIPMAP_LINEAR: blend levels floor(LOD) and floor(LOD) + 1 by the LOD fraction (8-bit weight).
+    const uint32_t level = static_cast<uint32_t>(lod);
+    const int weight = static_cast<int>((lod - static_cast<float>(level)) * 256.0f);
+    const uint32_t c0 = SampleTextureLevel(sampler, level, linear, u, v);
+    if (weight <= 0)
+        return c0;
+    const uint32_t c1 = SampleTextureLevel(sampler, level + 1u, linear, u, v);
+    uint32_t out = 0u;
+    for (uint32_t shift = 0; shift < 32u; shift += 8u)
+    {
+        const int a = static_cast<int>((c0 >> shift) & 0xFFu);
+        const int b = static_cast<int>((c1 >> shift) & 0xFFu);
+        out |= static_cast<uint32_t>((a + (((b - a) * weight) >> 8)) & 0xFF) << shift;
+    }
+    return out;
 }
 
 void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext &raster)
@@ -3415,23 +3681,38 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
             return normalized * invQ * static_cast<float>(size);
         };
 
+        const PixelPipeline pipe = MakePixelPipeline(state, raster);
+        const TextureSampler sampler = MakeTextureSampler(state, *raster.cache, raster.clut);
+        // With TEX1 LOD in play, the sprite's single Q (the second vertex's) gives one LOD for every pixel.
+        const float spriteLod = sampler.lod ? TextureLod(sampler, v1.q) : 0.0f;
         thread_local std::vector<TextureAxis> columns;
+        thread_local std::vector<float> columnCoords;
         columns.resize(static_cast<size_t>(drawX1 - drawX0 + 1));
+        if (sampler.lod)
+            columnCoords.resize(static_cast<size_t>(drawX1 - drawX0 + 1));
         for (int x = drawX0; x <= drawX1; ++x)
         {
             float tx = (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
             float texUf = u0f + (u1f - u0f) * tx;
-            columns[static_cast<size_t>(x - drawX0)] =
-                PrepareTextureAxis(axisCoordinate(texUf, texW), texW, wrapU, minU, maxU, state.linearFilter);
+            if (sampler.lod)
+                columnCoords[static_cast<size_t>(x - drawX0)] = axisCoordinate(texUf, texW);
+            else
+                columns[static_cast<size_t>(x - drawX0)] =
+                    PrepareTextureAxis(axisCoordinate(texUf, texW), texW, wrapU, minU, maxU, state.linearFilter);
         }
+        auto sampleColumn = [&](int x, const TextureAxis &row, float rowCoord) -> uint32_t
+        {
+            if (sampler.lod)
+                return SampleTextureLod(sampler, spriteLod, columnCoords[static_cast<size_t>(x - drawX0)], rowCoord);
+            return SampleTextureAxes(sampler, columns[static_cast<size_t>(x - drawX0)], row);
+        };
 
-        const PixelPipeline pipe = MakePixelPipeline(state, raster);
-        const TextureSampler sampler = MakeTextureSampler(state, *raster.cache, raster.clut);
         for (int y = raster.firstRow(drawY0); y <= raster.lastRow(drawY1); ++y)
         {
             float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
             float texVf = v0f + (v1f - v0f) * ty;
-            const TextureAxis row = PrepareTextureAxis(axisCoordinate(texVf, texH), texH, wrapV, minV, maxV, state.linearFilter);
+            const float rowCoord = axisCoordinate(texVf, texH);
+            const TextureAxis row = sampler.lod ? TextureAxis{} : PrepareTextureAxis(rowCoord, texH, wrapV, minV, maxV, state.linearFilter);
 
             if (raster.batched)
             {
@@ -3449,7 +3730,7 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
                         {
                             const int x = chunkX + i;
                             raster.beginSample(y, x);
-                            texels[i] = SampleTextureAxes(sampler, columns[static_cast<size_t>(x - drawX0)], row);
+                            texels[i] = sampleColumn(x, row, rowCoord);
                             raster.sampled(y, x);
                         }
                         span.count = count;
@@ -3485,7 +3766,7 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
             for (int x = drawX0; x <= drawX1; ++x)
             {
                 raster.beginSample(y, x);
-                const uint32_t texel = SampleTextureAxes(sampler, columns[static_cast<size_t>(x - drawX0)], row);
+                const uint32_t texel = sampleColumn(x, row, rowCoord);
                 raster.sampled(y, x);
 
                 uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
@@ -3647,6 +3928,9 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
             uint32_t texels[kChunk];
             TextureAxis axesU[kChunk];
             TextureAxis axesV[kChunk];
+            float lods[kChunk];
+            float coordU[kChunk];
+            float coordV[kChunk];
             for (int chunkX = spanX0; chunkX <= spanX1; chunkX += kChunk)
             {
                 const int chunkEnd = std::min(spanX1, chunkX + kChunk - 1);
@@ -3712,14 +3996,36 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                         texUf = is * invQ * texWf;
                         texVf = it * invQ * texHf;
                     }
+                    if (sampler.lod)
+                    {
+                        // TEX1 LOD: keep level-0 coordinates and the pixel's LOD; levels are picked when sampling.
+                        // UV coordinates ignore Q, but the LOD still uses it.
+                        const float iq = v0.q * w0 + v1.q * w1 + v2.q * w2;
+                        coordU[i] = texUf;
+                        coordV[i] = texVf;
+                        lods[i] = TextureLod(sampler, iq);
+                        continue;
+                    }
                     axesU[i] = PrepareTextureAxis(texUf, sampler.texW, sampler.wrapU, sampler.minU, sampler.maxU, sampler.linear);
                     axesV[i] = PrepareTextureAxis(texVf, sampler.texH, sampler.wrapV, sampler.minV, sampler.maxV, sampler.linear);
                 }
-                for (int i = 0; i < count; ++i)
+                if (sampler.lod)
                 {
-                    raster.beginSample(y, xs[i]);
-                    texels[i] = SampleTextureAxes(sampler, axesU[i], axesV[i]);
-                    raster.sampled(y, xs[i]);
+                    for (int i = 0; i < count; ++i)
+                    {
+                        raster.beginSample(y, xs[i]);
+                        texels[i] = SampleTextureLod(sampler, lods[i], coordU[i], coordV[i]);
+                        raster.sampled(y, xs[i]);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < count; ++i)
+                    {
+                        raster.beginSample(y, xs[i]);
+                        texels[i] = SampleTextureAxes(sampler, axesU[i], axesV[i]);
+                        raster.sampled(y, xs[i]);
+                    }
                 }
                 auto writeChunk = [&](auto frameFormat, auto depthFormat)
                 {
@@ -3816,7 +4122,8 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                     iv = static_cast<uint16_t>(v0.v * w0 + v1.v * w1 + v2.v * w2);
                     is = 0.0f;
                     it = 0.0f;
-                    iq = 1.0f;
+                    // UV coordinates ignore Q, but the TEX1 LOD still uses it.
+                    iq = sampler.lod ? v0.q * w0 + v1.q * w1 + v2.q * w2 : 1.0f;
                 }
                 else
                 {

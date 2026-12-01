@@ -52,6 +52,10 @@ add_gs_cache_suite(ps2_gs_clut_cache_tests gs_clut_cache_tests.cpp clut
     reserved_cld nonindexed_cld tex2_reload shared_contexts
     csa_ct32 csa_ct16 csa_ct16s texa_without_reload palette_before_filtering high_planes)
 
+add_gs_cache_suite(ps2_gs_feature_tests gs_feature_tests.cpp feature
+    mip_nearest_fixed_lod mip_lod_from_q mip_triangle_lod_from_q mip_trilinear mip_auto_base
+    mag_min_filter_split colclamp_wrap dither_ct16 scanmsk)
+
 if(PS2_GS_CACHE_BUILD_MEMORY_TESTS)
     add_gs_cache_suite(ps2_gs_memory_cache_tests gs_memory_cache_tests.cpp memory
         ct32 ct24 ct16 ct16s t8 t4 t8h t4hl t4hh z32 z24 z16 z16s
