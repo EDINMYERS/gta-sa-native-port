@@ -42,11 +42,21 @@ namespace ps2x::iop::detail
     [[nodiscard]] uint32_t reverbAreaSize(uint32_t esa, uint32_t eeaHi); // 0 when EEA's end lies below ESA
     [[nodiscard]] uint32_t reverbAddress(uint32_t esa, uint32_t eeaHi, uint32_t cursor, int32_t offset);
 
+    // 4-tap Gaussian interpolation table (512 entries), indexed the way the hardware indexes it: with
+    // i = pitch counter bits 4-11, the taps weigh oldest/older/old/new by [0xFF - i], [0x1FF - i],
+    // [0x100 + i] and [i]. See iop_spu2.cpp for where the values come from.
+    [[nodiscard]] const std::array<int16_t, 512> &gaussTable();
+    // One interpolated sample; `counter` is the voice pitch counter (12-bit fraction, bits 4-11 used).
+    // Each tap is (weight * sample) >> 15 before summing, as on hardware; the sum is clamped to 16 bits.
+    [[nodiscard]] int32_t gaussInterpolate(uint32_t counter, int32_t oldest, int32_t older, int32_t old, int32_t newest);
+
     // SPU2 (0x1F900000-0x1F9007FF): two cores of 24 ADPCM voices, 2 MB sound RAM, AutoDMA PCM input
     // and DMA channels 4/7. The disc's own libsd drives it, so voices, streams and IRQs behave as the
     // drivers expect. Each core has the hardware reverb (work area in sound RAM, processed at half rate,
     // wet sends VMIXEL/VMIXER and MMIX wet bits, return through EVOL), a noise generator (NON, ATTR
     // noise clock), pitch modulation (PMON) and volume sweeps. PS2X_SPU2_NO_REVERB=1 turns reverb off.
+    // Voices use the hardware 4-tap Gaussian interpolation; PS2X_SPU2_LINEAR_INTERP=1 selects the old
+    // linear interpolation. Reverb work-area reads and writes match IRQA like voice and DMA accesses.
     class IopSpu2
     {
     public:
@@ -121,6 +131,9 @@ namespace ps2x::iop::detail
             uint32_t sampleIndex = 28u;
             std::array<int16_t, 28> samples{};
             AdpcmHistory history;
+            // Last four decoded samples, oldest first (Gaussian taps); linear uses previous/current.
+            int32_t oldest = 0;
+            int32_t older = 0;
             int32_t previous = 0;
             int32_t current = 0;
         };
@@ -190,5 +203,6 @@ namespace ps2x::iop::detail
         uint32_t m_admaFrame = 0u;
         uint32_t m_events = 0u;
         bool m_reverbEnabled = true;
+        bool m_linearInterp = false;
     };
 }

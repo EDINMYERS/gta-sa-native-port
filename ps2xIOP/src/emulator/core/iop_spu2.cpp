@@ -1,6 +1,7 @@
 #include "iop_spu2.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -125,6 +126,48 @@ namespace ps2x::iop::detail
         }
     }
 
+    const std::array<int16_t, 512> &gaussTable()
+    {
+        // PROVISIONAL VALUES. The hardware table is a fixed 512-entry ROM constant, published in public
+        // hardware documentation (psx-spx, "SPU Interpolation"; the SPU2 keeps the PS1 table). No
+        // offline copy of that listing was available for this change, so the values below are generated
+        // from a sampled Gaussian kernel with the hardware's layout and scale: entry k is the weight of
+        // a tap (511.5 - k) / 256 samples from the interpolation point, rising monotonically to the peak
+        // at 0x1FF, scaled so the four weights of a fraction sum to about 0x7F80 (just under unity, as on
+        // hardware). The indexing and fixed-point maths in gaussInterpolate are the hardware's; replacing
+        // this body with the 512 published values makes the interpolation bit-exact.
+        static const std::array<int16_t, 512> table = []
+        {
+            constexpr double kSigma = 0.565; // kernel width in samples
+            std::array<double, 512> raw{};
+            for (int k = 0; k < 512; ++k)
+            {
+                const double d = (511.5 - k) / 256.0;
+                raw[k] = std::exp(-(d * d) / (2.0 * kSigma * kSigma));
+            }
+            double total = 0.0;
+            for (int i = 0; i < 256; ++i)
+                total += raw[0xFF - i] + raw[0x1FF - i] + raw[0x100 + i] + raw[i];
+            const double scale = 0x7F80 * 256.0 / total;
+            std::array<int16_t, 512> out{};
+            for (int k = 0; k < 512; ++k)
+                out[k] = static_cast<int16_t>(std::lround(raw[k] * scale));
+            return out;
+        }();
+        return table;
+    }
+
+    int32_t gaussInterpolate(uint32_t counter, int32_t oldest, int32_t older, int32_t old, int32_t newest)
+    {
+        const std::array<int16_t, 512> &g = gaussTable();
+        const uint32_t i = (counter >> 4u) & 0xFFu;
+        int32_t out = (g[0xFFu - i] * oldest) >> 15;
+        out += (g[0x1FFu - i] * older) >> 15;
+        out += (g[0x100u + i] * old) >> 15;
+        out += (g[i] * newest) >> 15;
+        return std::clamp(out, -0x8000, 0x7FFF);
+    }
+
     int32_t stepEnvelope(int32_t level, uint32_t &counter, uint32_t rate, bool decrease, bool exponential)
     {
         // Envelope timing as documented for the PS1 SPU, which the SPU2 keeps for ADSR and sweeps.
@@ -216,7 +259,8 @@ namespace ps2x::iop::detail
     }
 
     IopSpu2::IopSpu2(std::span<uint8_t> iopRam)
-        : m_iopRam(iopRam), m_ram(kRamWords), m_reverbEnabled(!envFlag("PS2X_SPU2_NO_REVERB"))
+        : m_iopRam(iopRam), m_ram(kRamWords), m_reverbEnabled(!envFlag("PS2X_SPU2_NO_REVERB")),
+          m_linearInterp(envFlag("PS2X_SPU2_LINEAR_INTERP"))
     {
         reset();
     }
@@ -486,6 +530,8 @@ namespace ps2x::iop::detail
             voice.pitchCounter = 0u;
             voice.sampleIndex = 28u;
             voice.history = {};
+            voice.oldest = 0;
+            voice.older = 0;
             voice.previous = 0;
             voice.current = 0;
             core.endFlags &= ~(1u << i);
@@ -737,13 +783,18 @@ namespace ps2x::iop::detail
             const uint32_t reg = (kRegReverbAddr + i * 4u) / 2u;
             addr[i] = static_cast<int32_t>(combineAddress(core.regs[reg], core.regs[reg + 1u]));
         }
+        // Work-area reads and writes match IRQA like voice fetches and DMA do (both cores' IRQA).
         const auto read = [&](int32_t offset) -> int32_t
         {
-            return static_cast<int16_t>(m_ram[reverbAddress(esa, eea, reverb.cursor, offset)]);
+            const uint32_t address = reverbAddress(esa, eea, reverb.cursor, offset);
+            checkIrqAll(address, 1u);
+            return static_cast<int16_t>(m_ram[address]);
         };
         const auto write = [&](int32_t offset, int32_t value)
         {
-            m_ram[reverbAddress(esa, eea, reverb.cursor, offset)] = static_cast<uint16_t>(clamp16(value));
+            const uint32_t address = reverbAddress(esa, eea, reverb.cursor, offset);
+            checkIrqAll(address, 1u);
+            m_ram[address] = static_cast<uint16_t>(clamp16(value));
         };
 
         const uint32_t g = kCoreVolumeStride * coreIndex;
@@ -880,6 +931,8 @@ namespace ps2x::iop::detail
                     while (voice.pitchCounter >= 0x1000u && voice.phase != Phase::Off)
                     {
                         voice.pitchCounter -= 0x1000u;
+                        voice.oldest = voice.older;
+                        voice.older = voice.previous;
                         voice.previous = voice.current;
                         voice.current = nextSample(coreIndex, voice, i);
                     }
@@ -895,10 +948,14 @@ namespace ps2x::iop::detail
                         // Noise replaces the decoded sample; ADPCM decoding still runs for the loop flags.
                         sample = static_cast<int16_t>(core.noiseLevel);
                     }
-                    else
+                    else if (m_linearInterp)
                     {
                         const int32_t fraction = static_cast<int32_t>(voice.pitchCounter);
                         sample = voice.previous + (((voice.current - voice.previous) * fraction) >> 12);
+                    }
+                    else
+                    {
+                        sample = gaussInterpolate(voice.pitchCounter, voice.oldest, voice.older, voice.previous, voice.current);
                     }
                     const int32_t value = (sample * voice.envelope) >> 15;
                     previousOutput = value;

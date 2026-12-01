@@ -500,13 +500,136 @@ namespace
         return expect(!run(false), "an unmodulated half-pitch voice is still playing at frame 80") &&
                expect(run(true), "PMON should speed the voice up by the previous voice's output");
     }
+
+    bool testGaussTable()
+    {
+        const std::array<int16_t, 512> &g = gaussTable();
+        for (uint32_t k = 1; k < 512u; ++k)
+        {
+            if (!expect(g[k] >= g[k - 1u], "the Gaussian table rises monotonically to its peak at 0x1FF"))
+                return false;
+        }
+        for (uint32_t i = 0; i < 256u; ++i)
+        {
+            const int32_t sum = g[0xFFu - i] + g[0x1FFu - i] + g[0x100u + i] + g[i];
+            if (!expect(sum >= 0x7E00 && sum <= 0x8100, "the four weights of every fraction should sum to about unity"))
+                return false;
+            // Symmetry: fraction i on (a, b, c, d) equals fraction 0xFF - i on the reversed taps.
+            const uint32_t counter = i << 4u;
+            const uint32_t mirror = (0xFFu - i) << 4u;
+            if (!expect(gaussInterpolate(counter, 100, -2000, 7000, 30000) == gaussInterpolate(mirror, 30000, 7000, -2000, 100),
+                        "the kernel should be symmetric about the interpolation midpoint"))
+                return false;
+        }
+        return true;
+    }
+
+    bool testGaussInterpolation()
+    {
+        const std::array<int16_t, 512> &g = gaussTable();
+        // Fraction 0 sits on `older`: an impulse there comes out scaled by the peak weight, and only the
+        // pitch counter's bits 4-11 select the weights (bits 0-3 are ignored, as on hardware).
+        if (!expect(gaussInterpolate(0u, 0, 0x7FFF, 0, 0) == (g[0x1FF] * 0x7FFF) >> 15, "fraction 0 weighs `older` by entry 0x1FF") ||
+            !expect(gaussInterpolate(0x00Fu, 0, 0x7FFF, 0, 0) == gaussInterpolate(0u, 0, 0x7FFF, 0, 0), "pitch counter bits 0-3 are not used") ||
+            !expect(gaussInterpolate(0x800u, 0, 0, 0, 0x4000) == (g[0x80] * 0x4000) >> 15, "the newest tap uses entry i"))
+            return false;
+
+        // Known sequence: a ramp 0, 0x1000, 0x2000, 0x3000 read halfway between older and old is the
+        // midpoint 0x1800 (up to the table's slightly-below-unity gain), each tap rounded down by >> 15.
+        const int32_t mid = gaussInterpolate(0x800u, 0, 0x1000, 0x2000, 0x3000);
+        const int32_t expected = ((g[0x7F] * 0) >> 15) + ((g[0x17F] * 0x1000) >> 15) + ((g[0x180] * 0x2000) >> 15) + ((g[0x80] * 0x3000) >> 15);
+        if (!expect(mid == expected, "interpolation should follow the hardware tap formula") ||
+            !expect(mid > 0x1780 && mid < 0x1820, "a linear ramp should interpolate to its midpoint"))
+            return false;
+        // A DC level stays (nearly) flat across all fractions; full scale stays in 16 bits.
+        for (uint32_t c = 0; c < 0x1000u; c += 0x10u)
+        {
+            const int32_t dc = gaussInterpolate(c, 0x4000, 0x4000, 0x4000, 0x4000);
+            if (!expect(dc > 0x3F00 && dc <= 0x4040, "a DC level should pass through at unity gain") ||
+                !expect(gaussInterpolate(c, -0x8000, -0x8000, -0x8000, -0x8000) >= -0x8000, "the result is clamped to 16 bits"))
+                return false;
+        }
+        return true;
+    }
+
+    void setLinearSwitch(const char *value)
+    {
+#ifdef _WIN32
+        _putenv_s("PS2X_SPU2_LINEAR_INTERP", value);
+#else
+        if (*value != '\0')
+            setenv("PS2X_SPU2_LINEAR_INTERP", value, 1);
+        else
+            unsetenv("PS2X_SPU2_LINEAR_INTERP");
+#endif
+    }
+
+    // Core 1 voice 0 plays an alternating full-scale square at half pitch; returns the DAC output.
+    std::vector<int16_t> renderSquare()
+    {
+        IopMemory memory;
+        setupOneShotVoice(memory, 0x5000u);
+        std::vector<uint8_t> nibbles;
+        for (uint32_t i = 0; i < 28u; ++i)
+            nibbles.push_back((i & 1u) != 0u ? 8u : 7u);
+        writeSpuRam(memory, 1u, 0x5000u, adpcmBlock(0u, 0u, 0x03u, nibbles)); // loop end + repeat
+        memory.write16(kSpu + kCore1 + 0x04u, 0x0800u);
+        memory.write16(kSpu + kCore1 + 0x1A0u, 1u);
+        std::vector<int16_t> out;
+        memory.mixSpu2(64u, out);
+        return out;
+    }
+
+    bool testInterpolationSwitch()
+    {
+        setLinearSwitch("");
+        const std::vector<int16_t> gauss = renderSquare();
+        setLinearSwitch("1");
+        const std::vector<int16_t> linear = renderSquare();
+        setLinearSwitch("");
+        // Linear reaches the square's full swing; the Gaussian kernel low-passes it.
+        const auto swing = [](const std::vector<int16_t> &out)
+        {
+            const auto [lo, hi] = std::minmax_element(out.begin() + 40, out.end());
+            return static_cast<int32_t>(*hi) - static_cast<int32_t>(*lo);
+        };
+        return expect(gauss != linear, "PS2X_SPU2_LINEAR_INTERP=1 should change the interpolation") &&
+               expect(swing(gauss) < swing(linear), "Gaussian interpolation should soften a full-scale square");
+    }
+
+    // IRQA inside the reverb work area fires when the reverb touches it, like voice and DMA accesses.
+    bool testReverbIrq()
+    {
+        setReverbSwitch("");
+        const auto run = [](uint16_t attr)
+        {
+            IopMemory memory;
+            setupReverbDelay(memory, attr);
+            memory.write16(kSpu + kCore1 + 0x19Cu, 0x000Fu);
+            memory.write16(kSpu + kCore1 + 0x19Eu, 0x0200u + 300u); // SAME write at cursor 300
+            std::vector<int16_t> out;
+            memory.mixSpu2(400u, out); // ~200 reverb steps: not there yet
+            const bool early = memory.takeDmaStart().has_value();
+            memory.mixSpu2(400u, out);
+            const auto irq = memory.takeDmaStart();
+            return std::pair<bool, bool>{early, irq && irq->irq == IopSpu2::kIrq};
+        };
+        const auto [earlyOn, firedOn] = run(0x80C0u); // core on, IRQ enabled, effects on
+        const auto [earlyOff, firedOff] = run(0x8040u); // effects off: the work area is not touched
+        if (!expect(!earlyOn, "the reverb IRQ must wait for the cursor to reach IRQA") ||
+            !expect(firedOn, "a reverb work-area write at IRQA should raise the SPU2 interrupt") ||
+            !expect(!earlyOff && !firedOff, "with effects off the reverb does not touch IRQA"))
+            return false;
+        return true;
+    }
 }
 
 int main()
 {
     if (!testAdpcmDecode() || !testVoicePlaysAndEnds() || !testVoiceIrqAndKeyOff() || !testDmaWritesSoundRam() ||
         !testAutoDmaStreamsPcm() || !testReverbAddressing() || !testSweepCurves() ||
-        !testMasterVolumeSweep() || !testReverbDelay() || !testNoiseVoice() || !testPitchModulation())
+        !testMasterVolumeSweep() || !testReverbDelay() || !testNoiseVoice() || !testPitchModulation() ||
+        !testGaussTable() || !testGaussInterpolation() || !testInterpolationSwitch() || !testReverbIrq())
         return EXIT_FAILURE;
     std::cout << "ps2xIOP SPU2 tests passed\n";
     return EXIT_SUCCESS;
