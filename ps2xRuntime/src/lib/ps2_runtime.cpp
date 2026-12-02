@@ -2877,9 +2877,19 @@ void PS2Runtime::run()
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
-        const float dstWidth = srcWidth * scale;
-        const float dstHeight = srcHeight * scale;
+        // Display aspect: the PS2 shows its 640x448 frame on a 4:3 TV, so pixels are not square.
+        // PS2X_ASPECT=4:3 (default), 16:9, or "pixel" (square pixels, the old behaviour).
+        static const float s_aspect = []() -> float {
+            const char *a = std::getenv("PS2X_ASPECT");
+            if (a == nullptr || *a == '\0' || std::strcmp(a, "4:3") == 0)
+                return 4.0f / 3.0f;
+            if (std::strcmp(a, "16:9") == 0)
+                return 16.0f / 9.0f;
+            return 0.0f; // pixel
+        }();
+        const float srcAspect = (s_aspect > 0.0f) ? s_aspect : (srcWidth / srcHeight);
+        const float dstHeight = std::min(screenHeight, screenWidth / srcAspect);
+        const float dstWidth = dstHeight * srcAspect;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         const Rectangle dstRect{
             (screenWidth - dstWidth) * 0.5f,
