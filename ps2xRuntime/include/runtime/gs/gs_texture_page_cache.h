@@ -35,7 +35,7 @@ namespace GSMem
                 m_pageBase = pageBase;
                 m_hasCopy = m_copyOnMiss && CopyRangeHas(pageBase / kPageSize);
                 if (m_hasCopy)
-                    std::memcpy(m_bytes.data(), vram + pageBase, kPageSize);
+                    std::memcpy(m_bytes.data(), (m_missSource ? m_missSource : vram) + pageBase, kPageSize);
             }
             return (m_hasCopy ? m_bytes.data() : vram + pageBase) + (byteAddress & (kPageSize - 1u));
         }
@@ -91,6 +91,14 @@ namespace GSMem
             m_copyCount[1] = count1;
         }
 
+        // Where a copy-on-miss load reads from: a VRAM-sized image holding the copy-range pages as they were
+        // before the primitive started (nullptr: live VRAM). A primitive then never samples its own writes,
+        // as on PCSX2, which converts a draw's texture pages before drawing.
+        void SetMissSource(const uint8_t* source) noexcept
+        {
+            m_missSource = source;
+        }
+
 
         // Replaces the cached page with a copy, as if it had been loaded when VRAM held these bytes.
         void SetCopy(const uint8_t* bytes, uint32_t pageBase) noexcept
@@ -143,6 +151,7 @@ namespace GSMem
         {
             Invalidate();
             m_copyOnMiss = false;
+            m_missSource = nullptr;
             m_tracking = tracking;
             m_track = {};
         }
@@ -199,6 +208,7 @@ namespace GSMem
         uint32_t m_pageBase = UINT32_MAX;
         bool m_hasCopy = false;
         bool m_copyOnMiss = false;
+        const uint8_t* m_missSource = nullptr;
         bool m_tracking = false;
         uint32_t m_tagPrimitive = 0u;
         int m_tagY = -1;
