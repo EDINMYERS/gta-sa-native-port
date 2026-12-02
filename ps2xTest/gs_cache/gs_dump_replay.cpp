@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,139 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <dbghelp.h>
+#include <mmsystem.h>
+#include <tlhelp32.h>
+#include <atomic>
+#include <map>
+#include <thread>
+#pragma comment(lib, "dbghelp.lib")
+#pragma comment(lib, "winmm.lib")
+namespace
+{
+    // PS2X_REPLAY_PROFILE=1: samples every thread's instruction pointer each millisecond and prints the
+    // hottest functions and source lines at exit (needs a PDB: build with /Zi and link with /DEBUG).
+    class SamplingProfiler
+    {
+    public:
+        void start()
+        {
+            m_thread = std::thread([this]() { run(); });
+        }
+        ~SamplingProfiler()
+        {
+            if (!m_thread.joinable())
+                return;
+            m_stop = true;
+            m_thread.join();
+            report();
+        }
+
+    private:
+        void run()
+        {
+            const DWORD self = GetCurrentThreadId();
+            const DWORD pid = GetCurrentProcessId();
+            timeBeginPeriod(1);
+            std::map<DWORD, HANDLE> threads;
+            for (uint32_t round = 0; !m_stop; ++round)
+            {
+                if (round % 64u == 0u)
+                {
+                    // Raster workers start later than the profiler; the thread list is refreshed now and then.
+                    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                    THREADENTRY32 te{};
+                    te.dwSize = sizeof(te);
+                    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+                        if (te.th32OwnerProcessID == pid && te.th32ThreadID != self && !threads.count(te.th32ThreadID))
+                            if (HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID))
+                                threads[te.th32ThreadID] = t;
+                    CloseHandle(snap);
+                }
+                for (const auto &[id, t] : threads)
+                {
+                    if (SuspendThread(t) == DWORD(-1))
+                        continue;
+                    CONTEXT ctx{};
+                    ctx.ContextFlags = CONTEXT_CONTROL;
+                    if (GetThreadContext(t, &ctx))
+                        ++m_samples[ctx.Rip];
+                    ResumeThread(t);
+                }
+                Sleep(1);
+            }
+            for (const auto &[id, t] : threads)
+                CloseHandle(t);
+            timeEndPeriod(1);
+        }
+        void report()
+        {
+            HANDLE process = GetCurrentProcess();
+            SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+            SymInitialize(process, nullptr, TRUE);
+            std::map<std::string, uint64_t> functions, lines;
+            uint64_t total = 0, idle = 0;
+            for (const auto &[address, count] : m_samples)
+            {
+                alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 512];
+                SYMBOL_INFO *symbol = reinterpret_cast<SYMBOL_INFO *>(buffer);
+                symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+                symbol->MaxNameLen = 511;
+                DWORD64 displacement = 0;
+                std::string name = SymFromAddr(process, address, &displacement, symbol) ? symbol->Name : "?";
+                char module[MAX_PATH] = "?";
+                HMODULE handle = nullptr;
+                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       reinterpret_cast<LPCSTR>(address), &handle))
+                    GetModuleFileNameA(handle, module, MAX_PATH);
+                const std::string mod = module;
+                if (mod.find("ntdll") != std::string::npos || mod.find("KERNEL") != std::string::npos ||
+                    mod.find("kernel") != std::string::npos)
+                {
+                    idle += count;
+                    continue;
+                }
+                total += count;
+                functions[name] += count;
+                IMAGEHLP_LINE64 line{};
+                line.SizeOfStruct = sizeof(line);
+                DWORD lineDisplacement = 0;
+                if (SymGetLineFromAddr64(process, address, &lineDisplacement, &line))
+                {
+                    std::string file = line.FileName;
+                    file = file.substr(file.find_last_of("/\\") + 1);
+                    lines[file + ":" + std::to_string(line.LineNumber)] += count;
+                }
+            }
+            auto top = [&](const std::map<std::string, uint64_t> &m, size_t n, const char *title)
+            {
+                std::vector<std::pair<uint64_t, std::string>> v;
+                for (const auto &[k, c] : m)
+                    v.push_back({c, k});
+                std::sort(v.rbegin(), v.rend());
+                std::fprintf(stderr, "[profile] %s (%llu busy samples, %llu in system/wait code):\n", title,
+                             (unsigned long long)total, (unsigned long long)idle);
+                for (size_t i = 0; i < std::min(n, v.size()); ++i)
+                    std::fprintf(stderr, "[profile] %6.2f%% %s\n", 100.0 * double(v[i].first) / double(total ? total : 1), v[i].second.c_str());
+            };
+            top(functions, 25, "functions");
+            top(lines, 60, "source lines");
+        }
+
+        std::thread m_thread;
+        std::atomic<bool> m_stop{false};
+        std::map<DWORD64, uint64_t> m_samples;
+    };
+}
+#endif
+
+// Defined in gs_cpu_backend.cpp: prints PS2X_GS_STATS counters since the previous report.
+void ps2xGsStatsReportNow();
 
 namespace
 {
@@ -268,6 +402,11 @@ int main(int argc, char **argv)
         return 2;
     }
     initCrc();
+#if defined(_WIN32)
+    SamplingProfiler profiler;
+    if (std::getenv("PS2X_REPLAY_PROFILE"))
+        profiler.start();
+#endif
     std::ifstream in(argv[1], std::ios::binary);
     std::vector<uint8_t> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const std::string out = argv[2];
@@ -301,7 +440,6 @@ int main(int argc, char **argv)
     if (rd32(b, state) != 9u)
         std::cerr << "warning: GSState freeze version " << rd32(b, state) << " (expected 9)\n";
     const size_t memOff = state + stateSize - kVramSize - 84u;
-    std::vector<uint8_t> vram(b.begin() + memOff, b.begin() + memOff + kVramSize);
     const size_t regsOff = state + stateSize;
     PrivRegs priv;
     priv.load(b.data() + regsOff);
@@ -310,9 +448,40 @@ int main(int argc, char **argv)
                 (unsigned long long)priv.display1, (unsigned long long)priv.dispfb2, (unsigned long long)priv.display2,
                 (unsigned long long)priv.bgcolor);
 
+    // Timing and identity options (all optional):
+    //   PS2X_REPLAY_THREADS=N  raster participants (default 1; 0 = the runtime default, all cores but two)
+    //   PS2X_REPLAY_LOOPS=N    replay the dump N times from the dumped state; the first pass writes images
+    //   PS2X_REPLAY_NOPNG=1    skip images and screenshot comparisons
+    // Every pass prints a 64-bit hash of all 4 MiB of local memory at each vsync and at the end, so two builds
+    // or settings can be checked for bit-identical output, and the GS time per frame (packets + flush).
+    const char *threadsEnv = std::getenv("PS2X_REPLAY_THREADS");
+    const uint32_t threads = threadsEnv ? uint32_t(std::max(0, std::atoi(threadsEnv))) : 1u;
+    const char *loopsEnv = std::getenv("PS2X_REPLAY_LOOPS");
+    const int loops = loopsEnv ? std::max(1, std::atoi(loopsEnv)) : 1;
+    const bool noPng = std::getenv("PS2X_REPLAY_NOPNG") != nullptr;
+    const PrivRegs dumpedPriv = priv;
+    auto hashVram = [](const std::vector<uint8_t> &mem)
+    {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < mem.size(); i += 8)
+        {
+            uint64_t v;
+            std::memcpy(&v, mem.data() + i, 8);
+            h = (h ^ v) * 0x100000001b3ull;
+            h ^= h >> 29;
+        }
+        return h;
+    };
+    std::vector<double> frameMs;
+    std::vector<uint8_t> vram;
+    for (int loop = 0; loop < loops; ++loop)
+    {
+    const bool images = loop == 0 && !noPng;
+    vram.assign(b.begin() + memOff, b.begin() + memOff + kVramSize);
+    priv = dumpedPriv;
     auto backendOwner = std::make_unique<GSCpuBackend>();
     GSCpuBackend *backend = backendOwner.get();
-    backend->SetRasterThreads(1);
+    backend->SetRasterThreads(threads);
     GS gs;
     gs.setRasterBackend(std::move(backendOwner));
     gs.init(vram.data(), kVramSize, nullptr);
@@ -350,15 +519,18 @@ int main(int argc, char **argv)
     gs.writeRegister(GS_REG_ST, u64at(40));
     gs.writeRegister(GS_REG_UV, u64at(41));
 
-    const Frame init = present(*backend, priv);
-    writePng(out + "_init.png", init.rgb, init.w, init.h);
-    compare(init, ref, shotW, shotH, out + "_diff_init.png", "init (dumped memory, PCRTC only)");
+    if (images)
+    {
+        const Frame init = present(*backend, priv);
+        writePng(out + "_init.png", init.rgb, init.w, init.h);
+        compare(init, ref, shotW, shotH, out + "_diff_init.png", "init (dumped memory, PCRTC only)");
+    }
 
     static FILE *trace = std::getenv("PS2X_REPLAY_TRACE") ? std::fopen(std::getenv("PS2X_REPLAY_TRACE"), "w") : nullptr;
     auto traceAd = [&](const uint8_t *d, uint32_t n)
     {
         // A+D (PACKED, REGS=0xE) register writes, for reading a frame's draw setup.
-        if (!trace)
+        if (!trace || loop != 0)
             return;
         const uint64_t lo = rd64(d), hi = rd64(d + 8);
         const uint32_t nloop = uint32_t(lo & 0x7FFF), flg = uint32_t((lo >> 58) & 3);
@@ -384,6 +556,7 @@ int main(int argc, char **argv)
     size_t p = regsOff + 8192u;
     uint32_t vsync = 0, transfers = 0;
     Frame last;
+    auto frameStart = std::chrono::steady_clock::now();
     while (p < b.size())
     {
         const uint8_t id = b[p];
@@ -398,11 +571,19 @@ int main(int argc, char **argv)
         }
         else if (id == 1)
         {
-            last = present(*backend, priv);
-            writePng(out + "_vs" + std::to_string(vsync) + ".png", last.rgb, last.w, last.h);
-            compare(last, ref, shotW, shotH, out + "_diff_vs" + std::to_string(vsync) + ".png", ("vsync " + std::to_string(vsync)).c_str());
+            backend->Flush();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frameStart).count();
+            frameMs.push_back(ms);
+            std::printf("pass %d vsync %u: gs %.3f ms, vram hash %016llx\n", loop, vsync, ms, (unsigned long long)hashVram(vram));
+            if (images)
+            {
+                last = present(*backend, priv);
+                writePng(out + "_vs" + std::to_string(vsync) + ".png", last.rgb, last.w, last.h);
+                compare(last, ref, shotW, shotH, out + "_diff_vs" + std::to_string(vsync) + ".png", ("vsync " + std::to_string(vsync)).c_str());
+            }
             ++vsync;
             p += 2;
+            frameStart = std::chrono::steady_clock::now();
         }
         else if (id == 2)
             p += 5;
@@ -417,6 +598,16 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    backend->Flush();
+    std::printf("pass %d end: vram hash %016llx\n", loop, (unsigned long long)hashVram(vram));
+    if (std::getenv("PS2X_GS_STATS"))
+    {
+        std::fflush(stdout);
+        std::fprintf(stderr, "[gsstats] pass %d (%u vsyncs): rates per second of this pass\n", loop, vsync);
+        ps2xGsStatsReportNow();
+    }
+    if (!images)
+        continue;
     std::printf("replayed %u transfers, %u vsyncs; PMODE=%llx DISPFB2=%llx\n", transfers, vsync,
                 (unsigned long long)priv.pmode, (unsigned long long)priv.dispfb2);
     if (vsync == 0)
@@ -430,5 +621,17 @@ int main(int argc, char **argv)
             std::printf("runtime display heuristic: no preferred source\n");
     }
     compare(last, ref, shotW, shotH, out + "_diff_last.png", "replayed (last vsync)");
+    }
+    if (!frameMs.empty())
+    {
+        // Frames after the first pass are timed warm; the first pass also pays for page faults and images.
+        std::vector<double> warm(frameMs.begin() + (loops > 1 ? frameMs.size() / loops : 0), frameMs.end());
+        std::sort(warm.begin(), warm.end());
+        double sum = 0.0;
+        for (double v : warm)
+            sum += v;
+        std::printf("gs time per frame over %zu frames (threads=%u): mean %.3f ms, median %.3f ms, min %.3f ms\n", warm.size(),
+                    threads, sum / double(warm.size()), warm[warm.size() / 2], warm.front());
+    }
     return 0;
 }
