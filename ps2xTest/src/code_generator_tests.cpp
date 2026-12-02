@@ -3,6 +3,7 @@
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/types.h"
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <regex>
@@ -10,6 +11,28 @@
 #include <utility>
 
 using namespace ps2recomp;
+
+// Applies the _MM_SHUFFLE immediates emitted by the code generator to plain lanes, so a test can check the
+// generated permutation against the EE Core manual without compiling the generated text.
+static bool parseShuffles(const std::string &code, std::vector<std::array<int, 4>> &out)
+{
+    static const std::regex re(R"(_MM_SHUFFLE\(\s*(\d)\s*,\s*(\d)\s*,\s*(\d)\s*,\s*(\d)\s*\))");
+    out.clear();
+    for (std::sregex_iterator it(code.begin(), code.end(), re), end; it != end; ++it)
+        out.push_back({std::stoi((*it)[1]), std::stoi((*it)[2]), std::stoi((*it)[3]), std::stoi((*it)[4])});
+    return !out.empty();
+}
+
+// _MM_SHUFFLE(d,c,b,a): result lane0 = src[a], lane1 = src[b], lane2 = src[c], lane3 = src[d].
+template <typename T>
+static void applyShuffle4(T *lanes, const std::array<int, 4> &sh)
+{
+    const T src[4] = {lanes[0], lanes[1], lanes[2], lanes[3]};
+    lanes[0] = src[sh[3]];
+    lanes[1] = src[sh[2]];
+    lanes[2] = src[sh[1]];
+    lanes[3] = src[sh[0]];
+}
 
 static Instruction makeBranch(uint32_t address, uint32_t targetOffsetWords)
 {
@@ -1282,6 +1305,130 @@ void register_code_generator_tests()
                 t.IsTrue(out.find("GPR_VEC(ctx, 4)") == std::string::npos,
                          std::string(item.name) + " should not read its source from rs");
             }
+        });
+
+        tc.Run("MMI permutations follow the EE manual lane order (PEXEW/PEXCW/PROT3W/PEXEH/PEXCH/PREVH)", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            auto emit = [&](uint8_t function, uint8_t sa) {
+                Instruction inst{};
+                inst.isMMI = true;
+                inst.opcode = OPCODE_MMI;
+                inst.function = function;
+                inst.sa = sa;
+                inst.rd = 3;
+                inst.rs = 4;
+                inst.rt = 5;
+                return gen.translateInstruction(inst);
+            };
+
+            struct WordCase
+            {
+                const char *name;
+                uint8_t function, sa;
+                std::array<uint32_t, 4> expect; // rd words for rt = {0,1,2,3}
+            };
+            const WordCase words[] = {
+                {"PEXEW", MMI_MMI2, MMI2_PEXEW, {2, 1, 0, 3}},
+                {"PEXCW", MMI_MMI3, MMI3_PEXCW, {0, 2, 1, 3}},
+                {"PROT3W", MMI_MMI2, MMI2_PROT3W, {1, 2, 0, 3}},
+            };
+            for (const WordCase &c : words)
+            {
+                const std::string out = emit(c.function, c.sa);
+                std::vector<std::array<int, 4>> sh;
+                t.IsTrue(parseShuffles(out, sh) && sh.size() == 1, std::string(c.name) + " should emit one word shuffle: " + out);
+                if (sh.size() != 1)
+                    continue;
+                uint32_t lanes[4] = {0, 1, 2, 3};
+                applyShuffle4(lanes, sh[0]);
+                for (int i = 0; i < 4; ++i)
+                    t.Equals(lanes[i], c.expect[i], std::string(c.name) + " word " + std::to_string(i));
+            }
+
+            struct HalfCase
+            {
+                const char *name;
+                uint8_t function, sa;
+                std::array<uint16_t, 8> expect; // rd halfwords for rt = {0..7}
+            };
+            const HalfCase halves[] = {
+                {"PEXEH", MMI_MMI2, MMI2_PEXEH, {2, 1, 0, 3, 6, 5, 4, 7}},
+                {"PEXCH", MMI_MMI3, MMI3_PEXCH, {0, 2, 1, 3, 4, 6, 5, 7}},
+                {"PREVH", MMI_MMI2, MMI2_PREVH, {3, 2, 1, 0, 7, 6, 5, 4}},
+            };
+            for (const HalfCase &c : halves)
+            {
+                const std::string out = emit(c.function, c.sa);
+                std::vector<std::array<int, 4>> sh;
+                // shufflelo(shufflehi(x, A), B): two immediates, both applied per doubleword.
+                t.IsTrue(parseShuffles(out, sh) && sh.size() == 2 && out.find("_mm_shufflelo_epi16") != std::string::npos &&
+                             out.find("_mm_shufflehi_epi16") != std::string::npos,
+                         std::string(c.name) + " should emit shufflelo/shufflehi: " + out);
+                if (sh.size() != 2)
+                    continue;
+                uint16_t lanes[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+                applyShuffle4(lanes + 4, sh[0]);
+                applyShuffle4(lanes, sh[1]);
+                for (int i = 0; i < 8; ++i)
+                    t.Equals(lanes[i], c.expect[i], std::string(c.name) + " halfword " + std::to_string(i));
+            }
+
+            // PINTH: rd = {rt.h0, rs.h4, rt.h1, rs.h5, ...}; PINTEH: rd = {rt.h0, rs.h0, rt.h2, rs.h2, ...}.
+            const std::string pinth = emit(MMI_MMI2, MMI2_PINTH);
+            t.IsTrue(pinth.find("_mm_unpacklo_epi16(GPR_VEC(ctx, 5), _mm_srli_si128(GPR_VEC(ctx, 4), 8))") != std::string::npos,
+                     "PINTH should interleave rt's low half with rs's high half: " + pinth);
+            const std::string pinteh = emit(MMI_MMI3, MMI3_PINTEH);
+            t.IsTrue(pinteh.find("_mm_and_si128(GPR_VEC(ctx, 5), _mm_set1_epi32(0xFFFF))") != std::string::npos &&
+                         pinteh.find("_mm_slli_epi32(GPR_VEC(ctx, 4), 16)") != std::string::npos,
+                     "PINTEH should take even halfwords of rt (low) and rs (high): " + pinteh);
+        });
+
+        tc.Run("GTA SA vec4 packer (mfc1 x4 + PEXEW x2 + PPACW, 0x38E478) yields RGBA, not R,stale,B,VIFcode", [](TestCase &t) {
+            // SLUS-20946 0x38E478..0x38E4D4 builds the material-colour qword sent to VU1 (UNPACK V4-32 @1019):
+            //   mfc1 v0,A ; mfc1 v1,G ; pexew v0,v0 ; pexew v1,v1 ; mfc1 v0,B ; mfc1 v1,R ; ppacw v0,v0,v1 ; sq v0
+            // v0's upper doubleword still holds the previous DMA qword {STCYCL 0x01000404, UNPACK 0x6C0103FB}.
+            // The VU1 capture of the airport scene (vu1cap_airport) shows VU mem[1019] = {0.50235, stale, 0.50235,
+            // 0x6C0103FB}: exactly what PEXEW-as-adjacent-swap produces. The G lane is lost -> magenta frame.
+            CodeGenerator gen({}, {});
+            Instruction pexew{};
+            pexew.isMMI = true;
+            pexew.opcode = OPCODE_MMI;
+            pexew.function = MMI_MMI2;
+            pexew.sa = MMI2_PEXEW;
+            pexew.rd = 2;
+            pexew.rt = 2;
+            std::vector<std::array<int, 4>> sh;
+            t.IsTrue(parseShuffles(gen.translateInstruction(pexew), sh) && sh.size() == 1, "PEXEW emits one shuffle");
+            if (sh.size() != 1)
+                return;
+
+            const uint32_t R = 0x3F009A35u, G = 0x3F009A36u, B = 0x3F009A37u, A = 0x43000000u, stale = 0x00000412u;
+            auto run = [&](const std::array<int, 4> &pexewShuffle, uint32_t out[4]) {
+                uint32_t v0[4] = {0u, 0u, 0x01000404u, 0x6C0103FBu};
+                uint32_t v1[4] = {0u, 0u, 0x3F801063u, stale};
+                auto mfc1 = [](uint32_t *r, uint32_t f) { r[0] = f; r[1] = (f & 0x80000000u) ? 0xFFFFFFFFu : 0u; };
+                mfc1(v0, A);
+                mfc1(v1, G);
+                applyShuffle4(v0, pexewShuffle);
+                applyShuffle4(v1, pexewShuffle);
+                mfc1(v0, B);
+                mfc1(v1, R);
+                // PPACW rd, rs=v0, rt=v1: rd = {rt.w0, rt.w2, rs.w0, rs.w2}
+                out[0] = v1[0];
+                out[1] = v1[2];
+                out[2] = v0[0];
+                out[3] = v0[2];
+            };
+            uint32_t fixed[4], legacy[4];
+            run(sh[0], fixed);
+            run({2, 3, 0, 1}, legacy); // the old PS2_PEXEW: _MM_SHUFFLE(2,3,0,1)
+            t.Equals(fixed[0], R, "x = R");
+            t.Equals(fixed[1], G, "y = G");
+            t.Equals(fixed[2], B, "z = B");
+            t.Equals(fixed[3], A, "w = A");
+            // Reproduces the corrupted VU memory seen in the port's capture.
+            t.Equals(legacy[1], stale, "legacy y = stale word 3 of v1");
+            t.Equals(legacy[3], 0x6C0103FBu, "legacy w = the UNPACK VIFcode left in v0");
         });
 
         tc.Run("VU0 macro mappings cover all S1/S2 enums", [](TestCase &t) {

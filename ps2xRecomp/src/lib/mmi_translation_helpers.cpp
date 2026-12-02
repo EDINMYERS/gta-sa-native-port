@@ -145,7 +145,8 @@ namespace ps2recomp
         case MMI2_PMFLO:
             return fmt::format("SET_GPR_U64(ctx, {}, ctx->lo);", rd);
         case MMI2_PINTH:
-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PINTH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+            // PINTH: rd.h[2i] = rt.h[i], rd.h[2i+1] = rs.h[4+i] (upper half of rs interleaved with lower half of rt).
+            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_unpacklo_epi16(GPR_VEC(ctx, {}), _mm_srli_si128(GPR_VEC(ctx, {}), 8)));", rd, rt, rs);
         case MMI2_PMULTW:
             return translatePMULTW(inst);
         case MMI2_PDIVW:
@@ -199,7 +200,8 @@ namespace ps2recomp
         case MMI3_PMTLO:
             return translatePMTLO(inst);
         case MMI3_PINTEH:
-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PINTEH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+            // PINTEH: rd.h[2i] = rt.h[2i], rd.h[2i+1] = rs.h[2i] (even halfwords of both, interleaved).
+            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_or_si128(_mm_and_si128(GPR_VEC(ctx, {}), _mm_set1_epi32(0xFFFF)), _mm_slli_epi32(GPR_VEC(ctx, {}), 16)));", rd, rt, rs);
         case MMI3_PMULTUW:
             return translatePMULTUW(inst);
         case MMI3_PDIVUW:
@@ -454,17 +456,16 @@ namespace ps2recomp
 
     std::string CodeGenerator::translatePEXEH(const Instruction &inst)
     {
-        // Swaps halfwords 1<->3 and 5<->7 within the 128-bit register
-        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shufflelo_epi16(_mm_shufflehi_epi16(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,3,0,1)), _MM_SHUFFLE(2,3,0,1)));",
+        // PEXEH: in each doubleword, rd.h0 = rt.h2, rd.h2 = rt.h0 (h1, h3 unchanged).
+        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shufflelo_epi16(_mm_shufflehi_epi16(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,0,1,2)), _MM_SHUFFLE(3,0,1,2)));",
                            inst.rd, inst.rt);
     }
 
 
     std::string CodeGenerator::translatePREVH(const Instruction &inst)
     {
-        // Reverses the order of the 8 halfwords
-        return fmt::format("{{ __m128i mask = _mm_setr_epi8(14,15, 12,13, 10,11, 8,9, 6,7, 4,5, 2,3, 0,1); "
-                           "SET_GPR_VEC(ctx, {}, PS2_SHUFFLE_EPI8(GPR_VEC(ctx, {}), mask)); }}",
+        // PREVH: reverses the four halfwords within each doubleword (rd.h0 = rt.h3 ... rd.h4 = rt.h7 ...).
+        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shufflelo_epi16(_mm_shufflehi_epi16(GPR_VEC(ctx, {}), _MM_SHUFFLE(0,1,2,3)), _MM_SHUFFLE(0,1,2,3)));",
                            inst.rd, inst.rt);
     }
 
@@ -513,15 +514,16 @@ namespace ps2recomp
 
     std::string CodeGenerator::translatePEXEW(const Instruction &inst)
     {
-        return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PEXEW(GPR_VEC(ctx, {})));",
+        // PEXEW: rd.w0 = rt.w2, rd.w2 = rt.w0 (w1, w3 unchanged). Not PS2_PEXEW, which swaps adjacent words.
+        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,0,1,2)));",
                            inst.rd, inst.rt);
     }
 
 
     std::string CodeGenerator::translatePROT3W(const Instruction &inst)
     {
-        // Rotates words left by 3: [d,c,b,a] -> [a,d,c,b]
-        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(0,3,2,1)));",
+        // PROT3W: rotates the low three words, w3 unchanged: rd = [w1, w2, w0, w3] (w0 first).
+        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,0,2,1)));",
                            inst.rd, inst.rt);
     }
 
@@ -560,8 +562,8 @@ namespace ps2recomp
 
     std::string CodeGenerator::translatePEXCH(const Instruction &inst)
     {
-        // Parallel Exchange Center Halfword (same as MMI2 PEXEH)
-        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shufflelo_epi16(_mm_shufflehi_epi16(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,3,0,1)), _MM_SHUFFLE(2,3,0,1)));",
+        // PEXCH: in each doubleword, rd.h1 = rt.h2, rd.h2 = rt.h1 (h0, h3 unchanged).
+        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shufflelo_epi16(_mm_shufflehi_epi16(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,1,2,0)), _MM_SHUFFLE(3,1,2,0)));",
                            inst.rd, inst.rt);
     }
 
@@ -577,8 +579,8 @@ namespace ps2recomp
 
     std::string CodeGenerator::translatePEXCW(const Instruction &inst)
     {
-        // Parallel Exchange Center Word (Swaps words 0<>2, 1<>3)
-        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(1,0,3,2)));",
+        // PEXCW: rd.w1 = rt.w2, rd.w2 = rt.w1 (w0, w3 unchanged).
+        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,1,2,0)));",
                            inst.rd, inst.rt);
     }
 
