@@ -425,7 +425,9 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
     try
     {
         m_ipu.advance(eeCycles);
-        serviceIpuDma();
+        // Only output can move fromIPU here; skip the register-map lookups on the common idle path.
+        if (m_ipu.outputBytes() >= 16u)
+            serviceIpuDma();
     }
     catch (...)
     {
@@ -1991,6 +1993,8 @@ bool PS2Memory::tryStartIpuDma(uint32_t channelBase, uint32_t chcr)
     if (channelBase == kFromIpu)
     {
         // Real IPU output trails the CPU, so games re-arm fromIPU before any data moves; drain lazily.
+        // Service once now so released output (or a QWC=0 start) is handled without waiting for a poll.
+        serviceIpuDma();
         return true;
     }
     if (channelBase != kToIpu)
@@ -2110,6 +2114,14 @@ size_t PS2Memory::pullToIpu(uint8_t *destination, size_t maxQuadwords)
         ++moved;
         madr += 16u;
         qwc = (qwc & 0xFFFF0000u) | ((qwc & 0xFFFFu) - 1u);
+    }
+    // The DMAC is done once its last quadword is in the FIFO; don't wait for the IPU to ask for more,
+    // or a full FIFO keeps STR set and a game syncing on toIPU before its next command stalls.
+    {
+        uint32_t &chcr = m_ioRegisters[kToIpu];
+        const bool chain = ((chcr >> 2u) & 0x3u) == 1u;
+        if ((chcr & 0x100u) != 0u && (m_ioRegisters[kToIpu + 0x20u] & 0xFFFFu) == 0u && (!chain || m_toIpuLastTag))
+            completeDmacChannel(kToIpu, 4u);
     }
     return moved;
 }
