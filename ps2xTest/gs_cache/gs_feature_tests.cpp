@@ -213,12 +213,70 @@ namespace
     }
 }
 
+namespace
+{
+    uint32_t selfCopyPattern(uint32_t x, uint32_t y)
+    {
+        return 0x80000000u | ((x >> 8) << 16) | ((y >> 8) << 20) | ((y & 0xFFu) << 8) | (x & 0xFFu);
+    }
+
+    // GTA SA's far-pixel pass (street_port.gs packets 2244-2254): two STQ triangle fans cover 1025x513
+    // and sample the 640x448 frame they draw into (TEX0 = FRAME, 1024x512, CLAMP) where Z >= 0xCCC.
+    // S/Q and T/Q run 0..1, so every pixel must copy itself, rows past 255 included.
+    void selfCopyFan()
+    {
+        FrontendFixture f;
+        constexpr uint32_t fbp = 0x46u, fbw = 10u;
+        for (uint32_t y = 0; y < 448u; ++y)
+            for (uint32_t x = 0; x < 640u; ++x)
+                f.gs.WriteVram(GS_PSM_CT32, fbp * 32u, fbw, x, y, selfCopyPattern(x, y));
+        f.gs.writeRegister(GS_REG_XYOFFSET_1, 0x0000720000006c00ull);
+        f.gs.writeRegister(GS_REG_SCISSOR_1, 0x01bf0000027f0000ull);
+        f.gs.writeRegister(GS_REG_FRAME_1, 0x00000000000a0046ull);
+        f.gs.writeRegister(GS_REG_ZBUF_1, 0x00000001010000d2ull);
+        f.gs.writeRegister(GS_REG_TEST_1, 0x000000000005140bull);
+        f.gs.writeRegister(GS_REG_ALPHA_1, 0x44ull);
+        f.gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+        f.gs.writeRegister(GS_REG_TEX1_1, 0ull);
+        f.gs.writeRegister(GS_REG_TEX0_1, 0x00011802680288c0ull);
+        const uint64_t q = 0x3e2aaaabull; // 1/6
+        struct Vtx { uint64_t s, t, x, y; };
+        const Vtx fans[2][3] = {{{0, 0, 0x6c00, 0x7200}, {q, 0, 0xac10, 0x7200}, {0, q, 0x6c00, 0x9210}},
+                                {{q, 0, 0xac10, 0x7200}, {q, q, 0xac10, 0x9210}, {0, q, 0x6c00, 0x9210}}};
+        for (const auto& fan : fans)
+        {
+            f.gs.writeRegister(GS_REG_PRIM, 0x5d);
+            for (const Vtx& v : fan)
+            {
+                f.gs.writeRegister(GS_REG_ST, v.s | (v.t << 32));
+                f.gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (q << 32));
+                f.gs.writeRegister(GS_REG_XYZF2, v.x | (v.y << 16) | (0xcccull << 32) | (0xffull << 56));
+            }
+        }
+        // u = x * 1024/1025 and v = y * 512/513: a texel can lag its pixel by one. A pixel that read the
+        // already drawn row or column instead would smear (vertical streaks below row 255).
+        // Equal vertex colours (0x80) must stay exact, or MODULATE darkens the copy by one step.
+        for (uint32_t y : {0u, 100u, 255u, 256u, 300u, 447u})
+            for (uint32_t x : {0u, 100u, 300u, 639u})
+            {
+                const uint32_t got = f.gs.ReadVram(GS_PSM_CT32, fbp * 32u, fbw, x, y);
+                bool ok = false;
+                for (uint32_t dy = 0; dy <= std::min(y, 1u); ++dy)
+                    for (uint32_t dx = 0; dx <= std::min(x, 1u); ++dx)
+                        ok = ok || got == selfCopyPattern(x - dx, y - dy);
+                if (!ok)
+                    expectEqual(got, selfCopyPattern(x, y), "self copy at " + std::to_string(x) + "," + std::to_string(y));
+            }
+    }
+}
+
 int main(int argc, char** argv)
 {
     return run(argc, argv, {
         {"mip_nearest_fixed_lod", mipNearestFixedLod}, {"mip_lod_from_q", mipLodFromQ},
         {"mip_triangle_lod_from_q", mipTriangleLodFromQ}, {"mip_trilinear", mipTrilinear},
         {"mip_auto_base", mipAutoBase}, {"mag_min_filter_split", magMinFilterSplit},
-        {"colclamp_wrap", colclampWrap}, {"dither_ct16", ditherCt16}, {"scanmsk", scanmsk}
+        {"colclamp_wrap", colclampWrap}, {"dither_ct16", ditherCt16}, {"scanmsk", scanmsk},
+        {"self_copy_fan", selfCopyFan}
     });
 }

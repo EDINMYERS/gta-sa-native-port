@@ -2595,14 +2595,39 @@ void GSCpuBackend::PrepareTexturePageCache(const GSDrawState &state)
             m_texturePageCache.Snapshot(m_vram);
     }
 
-    // A primitive sampling pages it also writes must see each page as of its load, so copy on miss.
+    // A primitive sampling pages it also writes copies each such page on miss, from an image of those
+    // pages taken before it draws: it never samples its own writes. GTA SA's far-pixel pass is a
+    // full-screen fan that copies the frame onto itself with v = y * 512/513, so from row 256 each row
+    // samples the row above; reading the already written row smeared one row down the whole screen
+    // (vertical streaks). PCSX2 converts a draw's texture before drawing, so it sees the old frame.
+    // PS2X_GS_PREDRAW_TEXTURE=0 restores the old behaviour (pages copied from live VRAM on miss) for A/B.
+    static const bool preDrawTexture = []
+    {
+        const char *value = std::getenv("PS2X_GS_PREDRAW_TEXTURE");
+        return !(value && value[0] == '0');
+    }();
     bool copyOnMiss = false;
     if (state.prim.tme)
     {
         const PageSpan texture = texturePageSpan(state);
         copyOnMiss = spansOverlap(texture, frame) || spansOverlap(texture, depth);
+        if (copyOnMiss && preDrawTexture)
+        {
+            if (m_preDrawVram.size() != m_vramSize)
+                m_preDrawVram.assign(m_vramSize, 0u);
+            const PageSpan written[2] = {frame, depth};
+            for (const PageSpan &span : written)
+                for (uint32_t i = 0; i < span.count; ++i)
+                {
+                    const uint32_t page = (span.first + i) % kVramPageCount;
+                    const size_t offset = size_t(page) * GSMem::TexturePageCache::kPageSize;
+                    if (spanHasPage(texture, page) && offset + GSMem::TexturePageCache::kPageSize <= m_vramSize)
+                        std::memcpy(m_preDrawVram.data() + offset, m_vram + offset, GSMem::TexturePageCache::kPageSize);
+                }
+        }
     }
     m_texturePageCache.SetCopyOnMiss(copyOnMiss, frame.first, frame.count, depth.first, depth.count);
+    m_texturePageCache.SetMissSource(copyOnMiss && preDrawTexture ? m_preDrawVram.data() : nullptr);
 }
 
 void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *clut)
@@ -2719,7 +2744,11 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *
     struct CopyOnMissReset
     {
         GSMem::TexturePageCache &cache;
-        ~CopyOnMissReset() { cache.SetCopyOnMiss(false); }
+        ~CopyOnMissReset()
+        {
+            cache.SetCopyOnMiss(false);
+            cache.SetMissSource(nullptr);
+        }
     } copyOnMissReset{m_texturePageCache};
 
     RasterContext raster{};
@@ -4023,6 +4052,10 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
     const GSVertex &v0 = batch.vertices[0];
     const GSVertex &v1 = batch.vertices[1];
     const GSVertex &v2 = batch.vertices[2];
+    // Equal vertex values stay exact: interpolating 128 with float weights can give 127.99 and truncate to 127.
+    const bool smoothColor = state.prim.iip && !(v0.r == v1.r && v1.r == v2.r && v0.g == v1.g && v1.g == v2.g &&
+                                                 v0.b == v1.b && v1.b == v2.b && v0.a == v1.a && v1.a == v2.a);
+    const bool smoothFog = !(v0.fog == v1.fog && v1.fog == v2.fog);
     const auto &ctx = state.context;
 
     int ofx = ctx.xyoffset.ofx >> 4;
@@ -4264,7 +4297,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                     const float w0 = w0s[i], w1 = w1s[i], w2 = w2s[i];
                     const double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
                     uint8_t r, g, b, a;
-                    if (state.prim.iip)
+                    if (smoothColor)
                     {
                         r = clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
                         g = clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
@@ -4282,7 +4315,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                     const TextureCombineResult color = combineTexture(ctx.tex0, r, g, b, a,
                                                                       static_cast<uint8_t>(texel & 0xFF), static_cast<uint8_t>((texel >> 8) & 0xFF),
                                                                       static_cast<uint8_t>((texel >> 16) & 0xFF), static_cast<uint8_t>((texel >> 24) & 0xFF));
-                    const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
+                    const uint8_t fog = smoothFog ? clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2)) : v2.fog;
                     if constexpr (staged)
                     {
                         const int k = span.count++;
@@ -4322,7 +4355,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
             double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
 
             uint8_t r, g, b, a;
-            if (state.prim.iip)
+            if (smoothColor)
             {
                 r = clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
                 g = clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
@@ -4384,7 +4417,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                 a = color.a;
             }
 
-            const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
+            const uint8_t fog = smoothFog ? clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2)) : v2.fog;
             writtenPixels += WritePixel(pipe, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog) ? 1u : 0u;
         }
     }

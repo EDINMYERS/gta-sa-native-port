@@ -16,6 +16,7 @@
 // the end: state_size - 4 MiB - 84.
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/ps2_gs_psmct32.h"
 
 #include <algorithm>
 #include <array>
@@ -526,22 +527,39 @@ int main(int argc, char **argv)
         compare(init, ref, shotW, shotH, out + "_diff_init.png", "init (dumped memory, PCRTC only)");
     }
 
+    uint32_t packetIndex = 0; // GIF packets fed so far in this pass
     static FILE *trace = std::getenv("PS2X_REPLAY_TRACE") ? std::fopen(std::getenv("PS2X_REPLAY_TRACE"), "w") : nullptr;
     auto traceAd = [&](const uint8_t *d, uint32_t n)
     {
         // A+D (PACKED, REGS=0xE) register writes, for reading a frame's draw setup.
         if (!trace || loop != 0)
             return;
+        std::fprintf(trace, "pkt %u\n", packetIndex);
         const uint64_t lo = rd64(d), hi = rd64(d + 8);
         const uint32_t nloop = uint32_t(lo & 0x7FFF), flg = uint32_t((lo >> 58) & 3);
         uint32_t nreg = uint32_t((lo >> 60) & 0xF);
         if (nreg == 0)
             nreg = 16;
-        if (flg != 0)
+        // GIF tag: PRE (bit 46) loads PRIM from bits 47-57 before the data.
+        std::fprintf(trace, "tag flg=%u nloop=%u pre=%u prim=%03x nreg=%u regs=%016llx\n", flg, nloop, unsigned((lo >> 46) & 1),
+                     unsigned((lo >> 47) & 0x7FF), nreg, (unsigned long long)hi);
+        if (flg == 2)
         {
-            std::fprintf(trace, "tag flg=%u nloop=%u\n", flg, nloop);
-            return;
+            // IMAGE payload: FNV-1a hash, so uploads can be matched between dumps.
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (uint32_t i = 16; i < n; ++i)
+                h = (h ^ d[i]) * 0x100000001b3ull;
+            std::fprintf(trace, "img bytes=%u hash=%016llx\n", n - 16u, (unsigned long long)h);
+            // PS2X_REPLAY_IMGDIR=dir: also save each IMAGE payload as <dir>/<hash>.bin.
+            if (const char *dir = std::getenv("PS2X_REPLAY_IMGDIR"))
+            {
+                char name[64];
+                std::snprintf(name, sizeof name, "/%016llx.bin", (unsigned long long)h);
+                std::ofstream(std::string(dir) + name, std::ios::binary).write(reinterpret_cast<const char *>(d + 16), n - 16u);
+            }
         }
+        if (flg != 0)
+            return;
         for (uint32_t i = 0; i < nloop * nreg && 16 + i * 16 + 16 <= n; ++i)
         {
             const uint32_t desc = uint32_t((hi >> ((i % nreg) * 4)) & 0xF);
@@ -550,6 +568,44 @@ int main(int argc, char **argv)
                 std::fprintf(trace, "ad %02x %016llx\n", unsigned(q[8]), (unsigned long long)rd64(q));
             else
                 std::fprintf(trace, "pk %x %016llx %016llx\n", desc, (unsigned long long)rd64(q), (unsigned long long)rd64(q + 8));
+        }
+    };
+    // PS2X_REPLAY_SNAP=fbp,fbw,every[,first,last]: write the CT32 buffer at FBP (hex, in 2048-word units; 640x448)
+    // as a PNG after every `every` GIF packets of the first pass (packet counts first..last), to see a frame being built.
+    uint32_t snapFbp = 0, snapFbw = 10, snapEvery = 0, snapFirst = 0, snapLast = ~0u;
+    if (const char *snapEnv = std::getenv("PS2X_REPLAY_SNAP"))
+        std::sscanf(snapEnv, "%x,%u,%u,%u,%u", &snapFbp, &snapFbw, &snapEvery, &snapFirst, &snapLast);
+    auto snapshot = [&]()
+    {
+        if (snapEvery == 0 || !images || (packetIndex % snapEvery) != 0 || packetIndex < snapFirst || packetIndex > snapLast)
+            return;
+        backend->Flush();
+        std::vector<uint8_t> rgb(640u * 448u * 3u);
+        for (uint32_t y = 0; y < 448u; ++y)
+            for (uint32_t x = 0; x < 640u; ++x)
+            {
+                const uint32_t a = GSPSMCT32::addrPSMCT32(snapFbp * 32u, snapFbw, x, y) & (kVramSize - 1u);
+                for (int c = 0; c < 3; ++c)
+                    rgb[(size_t(y) * 640u + x) * 3u + c] = vram[a + c];
+            }
+        char name[64];
+        std::snprintf(name, sizeof name, "_snap%06u.png", packetIndex);
+        writePng(out + name, rgb, 640u, 448u);
+        if (std::getenv("PS2X_REPLAY_SNAPRAW"))
+        {
+            // Raw RGB plus the 32-bit Z buffer at PS2X_REPLAY_SNAPRAW (hex ZBP, Z24/Z32 addressing = CT32).
+            uint32_t zbp = 0;
+            std::sscanf(std::getenv("PS2X_REPLAY_SNAPRAW"), "%x", &zbp);
+            std::vector<uint32_t> z(640u * 448u);
+            for (uint32_t y = 0; y < 448u; ++y)
+                for (uint32_t x = 0; x < 640u; ++x)
+                {
+                    // Z32/Z24 use the CT32 layout with the block number inside the page XORed with 24.
+                    const uint32_t a = (GSPSMCT32::addrPSMCT32(zbp * 32u, snapFbw, x, y) ^ (24u << 8)) & (kVramSize - 1u);
+                    std::memcpy(&z[size_t(y) * 640u + x], &vram[a], 4);
+                }
+            std::ofstream(out + name + ".rgb", std::ios::binary).write(reinterpret_cast<const char *>(rgb.data()), std::streamsize(rgb.size()));
+            std::ofstream(out + name + ".z", std::ios::binary).write(reinterpret_cast<const char *>(z.data()), std::streamsize(z.size() * 4));
         }
     };
     GifSplitter paths[5];
@@ -565,7 +621,7 @@ int main(int argc, char **argv)
             const uint8_t path = b[p + 1];
             const uint32_t size = rd32(b, p + 2);
             paths[std::min<uint32_t>(path, 4u)].push(b.data() + p + 6, size, [&](const uint8_t *d, uint32_t n)
-                                                     { traceAd(d, n); gs.processGIFPacket(d, n); });
+                                                     { traceAd(d, n); gs.processGIFPacket(d, n); ++packetIndex; snapshot(); });
             ++transfers;
             p += 6u + size;
         }

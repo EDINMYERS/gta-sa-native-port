@@ -54,7 +54,7 @@ add_gs_cache_suite(ps2_gs_clut_cache_tests gs_clut_cache_tests.cpp clut
 
 add_gs_cache_suite(ps2_gs_feature_tests gs_feature_tests.cpp feature
     mip_nearest_fixed_lod mip_lod_from_q mip_triangle_lod_from_q mip_trilinear mip_auto_base
-    mag_min_filter_split colclamp_wrap dither_ct16 scanmsk)
+    mag_min_filter_split colclamp_wrap dither_ct16 scanmsk self_copy_fan)
 
 if(PS2_GS_CACHE_BUILD_MEMORY_TESTS)
     add_gs_cache_suite(ps2_gs_memory_cache_tests gs_memory_cache_tests.cpp memory
