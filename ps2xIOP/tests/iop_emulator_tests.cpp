@@ -1129,6 +1129,201 @@ namespace
             std::cerr << "FAIL: " << message << '\n';
         return value;
     }
+
+    // OI-31 model: an RPC server the EE polls, and a worker thread whose result the poll reports.
+    // The worker spins 0x20000 loop iterations (~393K IOP cycles) of scheduled IOP time, then sets
+    // marker 0x102F0 = 1 and sleeps. The handler first burns ~1.5M instructions outside the scheduler
+    // (like a handler spinning on its budget), then returns the marker. Only free-running IOP time can
+    // finish the worker, so a clock that charges the handler's time as debt never lets the poll succeed.
+    void writeEeWaitPollIrx(TestHost &host, uint32_t address, uint32_t sid, uint32_t handlerSpinHi)
+    {
+        constexpr uint32_t codeOffset = 0x100u;
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t registerRpcStub = loadAddress + 0x114u;
+        constexpr uint32_t createThreadStub = loadAddress + 0x154u;
+        constexpr uint32_t startThreadStub = loadAddress + 0x15Cu;
+        constexpr uint32_t sleepThreadStub = loadAddress + 0x164u;
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = 0x300u; program.memsz = 0x500u; program.flags = 7u; program.align = 4u;
+
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const uint32_t entry[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,                 // addiu sp, -0x20; sw ra, 0x1c(sp)
+            0x3C040001u, 0x34840480u,                 // a0 = server data
+            0x3C050000u | (sid >> 16u), 0x34A50000u | (sid & 0xFFFFu),
+            0x3C060001u, 0x34C60300u,                 // a2 = server function
+            0x3C070001u, 0x34E70400u,                 // a3 = server buffer
+            0xAFA00010u, 0xAFA00014u, 0xAFA00018u,
+            jal(registerRpcStub), 0x00000000u,
+            0x3C040001u, 0x348401A0u,                 // a0 = thread parameters
+            jal(createThreadStub), 0x00000000u,
+            0x00402021u, 0x00002821u,                 // a0 = thread id, a1 = 0
+            jal(startThreadStub), 0x00000000u,
+            0x8FBF001Cu, 0x00001021u, 0x27BD0020u, 0x03E00008u, 0x00000000u,
+        };
+        const uint32_t thread[] = {
+            0x3C0A0002u,                              // t2 = 0x20000
+            0x254AFFFFu, 0x1540FFFEu, 0x00000000u,    // spin until t2 reaches zero
+            0x3C080001u, 0x24090001u, 0xAD0902F0u,    // marker = 1
+            jal(sleepThreadStub), 0x00000000u,
+            0x1000FFFDu, 0x00000000u,                 // sleep again if woken
+        };
+        const uint32_t imports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x63666973u, 0x0000646Du, // "sifcmd"
+            0x03E00008u, 0x24000011u,                                 // sceSifRegisterRpc
+            0u, 0u,
+        };
+        const uint32_t threadImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x61626874u, 0x00006573u, // "thbase"
+            0x03E00008u, 0x24000004u,                                 // CreateThread
+            0x03E00008u, 0x24000006u,                                 // StartThread
+            0x03E00008u, 0x24000018u,                                 // SleepThread
+            0u, 0u,
+        };
+        const uint32_t threadParameters[] = {0x02000000u, 0u, loadAddress + 0x200u, 0x800u, 0x70u};
+        const uint32_t handler[] = {
+            0x3C0A0000u | (handlerSpinHi & 0xFFFFu),  // t2 = spin << 16
+            0x11400004u, 0x00000000u,                 // skip the spin when it is zero
+            0x254AFFFFu, 0x1540FFFEu, 0x00000000u,    // spin until t2 reaches zero
+            0x3C020001u, 0x8C4802F0u, 0x00000000u,    // t0 = marker
+            0xAC480400u, 0x34420400u,                 // reply word = marker; v0 = buffer
+            0x03E00008u, 0x00000000u,
+        };
+
+        std::vector<uint8_t> segment(program.filesz, 0u);
+        const auto put = [&](uint32_t offset, const void *data, size_t size)
+        { std::memcpy(segment.data() + offset, data, size); };
+        put(0x000u, entry, sizeof(entry));
+        put(0x100u, imports, sizeof(imports));
+        put(0x140u, threadImports, sizeof(threadImports));
+        put(0x1A0u, threadParameters, sizeof(threadParameters));
+        put(0x200u, thread, sizeof(thread));
+        std::memset(host.guest.data() + address, 0, codeOffset + 0x400u);
+        std::memcpy(host.guest.data() + address, &header, sizeof(header));
+        std::memcpy(host.guest.data() + address + sizeof(header), &program, sizeof(program));
+        std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+        // The server function sits past the file image, in zero-filled memory, so it is installed after load.
+        std::memcpy(host.guest.data() + 0xF00u, handler, sizeof(handler));
+    }
+
+    void setTimingEnv(const char *name, const char *value)
+    {
+#ifdef _WIN32
+        (void)_putenv_s(name, value ? value : "");
+#else
+        if (value)
+            (void)setenv(name, value, 1);
+        else
+            (void)unsetenv(name);
+#endif
+    }
+
+    struct EePollOutcome
+    {
+        bool loaded = false;
+        int polls = -1;               // poll that first saw the worker finish, -1 if none did
+        uint64_t grantedCycles = 0u;  // IOP cycles paid for by runEeCycles
+        uint64_t waitCycles = 0u;     // IOP cycles advanced inside handleRpc (the EE was blocked)
+        uint64_t totalCycles = 0u;    // IOP cycles advanced over the whole loop
+    };
+
+    // The EE side of OI-31: one sync RPC poll per "frame", then one frame of EE time, until the reply
+    // says the IOP worker is done.
+    EePollOutcome runEeWaitPoll(TestHost &host, uint32_t handlerSpinHi, uint64_t eeCyclesPerFrame, int maxPolls)
+    {
+        constexpr uint32_t sid = 0x0001234Fu;
+        EePollOutcome outcome;
+        IopSubsystem iop(host);
+        writeEeWaitPollIrx(host, 0x100u, sid, handlerSpinHi);
+        if (iop.loadModuleBuffer(0x100u).startResult != 0)
+            return outcome;
+        if (!iop.writeMemory(0x00010300u, host.guest.data() + 0xF00u, 13u * sizeof(uint32_t)))
+            return outcome;
+        outcome.loaded = true;
+        const uint64_t start = iop.debugSnapshot().emulatorCycles;
+        for (int poll = 0; poll < maxPolls; ++poll)
+        {
+            RpcRequest request{};
+            request.sid = sid;
+            request.receive = {0xA00u, sizeof(uint32_t)};
+            std::memset(host.guest.data() + 0xA00u, 0, sizeof(uint32_t));
+            const uint64_t beforeRpc = iop.debugSnapshot().emulatorCycles;
+            const RpcResult result = iop.handleRpc(request);
+            outcome.waitCycles += iop.debugSnapshot().emulatorCycles - beforeRpc;
+            uint32_t reply = 0u;
+            std::memcpy(&reply, host.guest.data() + 0xA00u, sizeof(reply));
+            if (result.handled && reply == 1u)
+            {
+                outcome.polls = poll;
+                break;
+            }
+            iop.runEeCycles(eeCyclesPerFrame);
+            outcome.grantedCycles += eeCyclesPerFrame / 8u;
+        }
+        outcome.totalCycles = iop.debugSnapshot().emulatorCycles - start;
+        return outcome;
+    }
+
+    int runEeWaitTimingTests(TestHost &host)
+    {
+        // 0x10000 IOP cycles of EE time per poll; the worker needs ~0x60000 of free-running IOP time.
+        constexpr uint64_t kEeFrame = 8u * 0x10000u;
+        constexpr int kMaxPolls = 64;
+        const char *modes[] = {nullptr, "1"};
+        for (const char *legacy : modes)
+        {
+            setTimingEnv("PS2X_IOP_TIMING_LEGACY", legacy);
+            setTimingEnv("PS2X_IOP_DEBT_CAP_MS", nullptr);
+            const char *mode = legacy ? " (legacy)" : " (ee-paced)";
+
+            // A poll whose handler burns ~1.5M IOP cycles each time must not starve the IOP thread it
+            // is waiting for: before the fix the ee-paced clock throttled every grant and this never ended.
+            const EePollOutcome slowHandler = runEeWaitPoll(host, 0x0008u, kEeFrame, kMaxPolls);
+            if (!expect(slowHandler.loaded, "EE-wait poll module did not load")) return 1;
+            if (slowHandler.polls < 0 || slowHandler.polls > 12)
+            {
+                std::cerr << "polls=" << slowHandler.polls << " granted=" << slowHandler.grantedCycles
+                          << " wait=" << slowHandler.waitCycles << " total=" << slowHandler.totalCycles << mode << '\n';
+                return expect(false, "an EE polling the IOP through a slow RPC handler starved the IOP thread it waits for"), 1;
+            }
+            // The worker gets every IOP cycle the EE paid for: what ran outside the waits is the grant.
+            const uint64_t freeRunning = slowHandler.totalCycles - slowHandler.waitCycles;
+            if (freeRunning + 0x1000u < slowHandler.grantedCycles || freeRunning > slowHandler.grantedCycles + 0x1000u)
+            {
+                std::cerr << "free=" << freeRunning << " granted=" << slowHandler.grantedCycles << mode << '\n';
+                return expect(false, "free-running IOP time drifted from the EE-paid time around EE waits"), 1;
+            }
+
+            // A cheap poll (no handler spin) is the steady state: the IOP runs exactly the EE's time.
+            const EePollOutcome cheapHandler = runEeWaitPoll(host, 0u, kEeFrame, kMaxPolls);
+            if (!expect(cheapHandler.loaded && cheapHandler.polls > 0 && cheapHandler.polls <= 12,
+                        "an EE polling the IOP through a fast RPC handler did not see the IOP thread finish")) return 1;
+            const uint64_t cheapFree = cheapHandler.totalCycles - cheapHandler.waitCycles;
+            if (cheapFree + 0x1000u < cheapHandler.grantedCycles || cheapFree > cheapHandler.grantedCycles + 0x1000u)
+            {
+                std::cerr << "free=" << cheapFree << " granted=" << cheapHandler.grantedCycles << mode << '\n';
+                return expect(false, "steady-state IOP time is not locked to EE time (iop_vs_ee != 1)"), 1;
+            }
+        }
+
+        // A debt cap of 0 must not change the outcome either.
+        setTimingEnv("PS2X_IOP_TIMING_LEGACY", nullptr);
+        setTimingEnv("PS2X_IOP_DEBT_CAP_MS", "0");
+        const EePollOutcome capZero = runEeWaitPoll(host, 0x0008u, kEeFrame, kMaxPolls);
+        setTimingEnv("PS2X_IOP_DEBT_CAP_MS", nullptr);
+        if (!expect(capZero.loaded && capZero.polls >= 0 && capZero.polls <= 12,
+                    "EE-wait poll failed with PS2X_IOP_DEBT_CAP_MS=0")) return 1;
+        return 0;
+    }
 }
 
 int main()
@@ -1495,6 +1690,9 @@ int main()
     const ModuleLoadResult argvProbe = iop.loadModuleBuffer(0x100u, probeArgs, sizeof(probeArgs));
     if (!expect(argvProbe.handled && argvProbe.startResult == static_cast<int32_t>((3u << 16) | ('a' << 8) | 'b'),
                 "IRX entry did not receive argc/argv built from the SIF arguments")) return 1;
+
+    if (runEeWaitTimingTests(host) != 0)
+        return 1;
 
     std::cout << "ps2xIOP emulator smoke tests passed\n";
     return 0;

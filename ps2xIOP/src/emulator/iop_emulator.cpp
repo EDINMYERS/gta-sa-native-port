@@ -167,6 +167,8 @@ namespace ps2x::iop::detail
             totalInstructions = 0;
             eeCycleCarry = 0;
             eeIopTarget = 0;
+            eeWaitDepth = 0u;
+            eeWaitStart = 0u;
             timing = {};
             activeCpu = nullptr;
             lastError.clear();
@@ -728,22 +730,66 @@ namespace ps2x::iop::detail
             return rpc.handleRpc(request, *this);
         }
 
+        // EE-synchronous entry points (handleRpc, SIF transfers, module load/stop) run while the EE is
+        // blocked on the IOP. Every IOP cycle they advance -- RPC handler code, the handleRpc priority
+        // wait, waitOutsideThread, module start -- is time the EE spent waiting for the IOP, so it moves
+        // the EE-paid target along with it instead of becoming debt.
+        //
+        // OI-31: f28e0c9 charged that time as debt. In GTA SA's INIT overlay the EE polls the IOP once
+        // per frame and each poll ran ~2M IOP instructions outside the scheduler (the log fits an RPC
+        // handler spinning its whole kMaxCallInstructions budget). That pinned the debt at the cap and
+        // throttled every free-running slice, so the IOP threads the poll was waiting for never ran
+        // (debt_ms=250, iop_vs_ee=4.49, audio_rate=0). Credited, a wait never throttles them.
+        struct EeWaitScope
+        {
+            explicit EeWaitScope(Impl &owner) noexcept
+                : impl(owner)
+            {
+                if (impl.eeWaitDepth++ == 0u)
+                    impl.eeWaitStart = impl.totalCycles;
+            }
+            ~EeWaitScope()
+            {
+                if (--impl.eeWaitDepth == 0u)
+                    impl.creditEeWait();
+            }
+            EeWaitScope(const EeWaitScope &) = delete;
+            EeWaitScope &operator=(const EeWaitScope &) = delete;
+            Impl &impl;
+        };
+
+        void creditEeWait() noexcept
+        {
+            const uint64_t waited = totalCycles > eeWaitStart ? totalCycles - eeWaitStart : 0u;
+            timing.windowEeWait += waited;
+            eeIopTarget += waited;
+            noteTiming();
+        }
+
         // Free-running IOP advance paid for by EE time. The IOP keeps an absolute target clock: the IOP
-        // cycle the EE has paid for so far. It runs only while it is behind that target, so IOP time
-        // spent while the EE was blocked (waitOutsideThread, the handleRpc priority wait, handler code,
-        // module start, slice overshoot) is absorbed by later EE time instead of leaking as extra IOP
-        // speed (+3% audio_rate, the boot audio burst). Only this path is throttled: synchronous waits
-        // call runCycles directly and always make progress, so the debt can never stall a wait the EE
-        // is blocked on. Timers, vblank waits, CDVD/SIF completions and SPU2 AutoDMA are all clocked
-        // from totalCycles, so they pause and resume together with it.
+        // cycle the EE has paid for so far, plus every cycle the EE spent blocked on the IOP (see
+        // EeWaitScope). It runs only while it is behind that target, so IOP time that is not needed by
+        // any EE wait (slice overshoot, interrupt handlers or guest callbacks that run past the target)
+        // is absorbed by later EE time instead of leaking as extra IOP speed. Timers, vblank waits,
+        // CDVD/SIF completions and SPU2 AutoDMA are all clocked from totalCycles, so they pause and
+        // resume together with it.
         void advanceFromEe(uint64_t iopCycles) noexcept
         {
             timing.windowGranted += iopCycles;
+            // An EE grant inside a wait scope (EE cycles accounted from a callback) pays for what it runs
+            // itself, so the scope must not credit those cycles a second time.
+            const uint64_t before = totalCycles;
+            const auto excludeFromWait = [&]()
+            {
+                if (eeWaitDepth != 0u)
+                    eeWaitStart += totalCycles - before;
+            };
             if (legacyTiming)
             {
                 eeIopTarget += iopCycles;
                 if (iopCycles)
                     runCycles(iopCycles);
+                excludeFromWait();
                 noteTiming();
                 return;
             }
@@ -769,6 +815,7 @@ namespace ps2x::iop::detail
                 timing.windowAbsorbed += iopCycles;
                 ++timing.windowThrottled;
             }
+            excludeFromWait();
             noteTiming();
         }
 
@@ -778,8 +825,8 @@ namespace ps2x::iop::detail
         }
 
         // [iop:timing] once per 5 s of host time, with PS2X_PERF_LOG (next to the [perf] line) or
-        // PS2X_IOP_TIMING_LOG. iop_vs_ee is IOP cycles run per IOP cycle the EE paid for (1.000 when
-        // locked; legacy mode shows the run-ahead leak).
+        // PS2X_IOP_TIMING_LOG. iop_vs_ee is free-running IOP cycles (everything except the ee_wait_ms
+        // the EE spent blocked on the IOP) per IOP cycle the EE paid for: 1.000 when locked.
         void noteTiming() noexcept
         {
             timing.windowMaxDebt = std::max(timing.windowMaxDebt, currentDebt());
@@ -800,17 +847,19 @@ namespace ps2x::iop::detail
             const auto ms = [](uint64_t cycles)
             { return static_cast<double>(cycles) * 1000.0 / static_cast<double>(kIopClockHz); };
             const uint64_t ran = totalCycles - timing.lastCycles;
-            char line[320];
+            const uint64_t freeRan = ran > timing.windowEeWait ? ran - timing.windowEeWait : 0u;
+            char line[360];
             std::snprintf(line, sizeof(line),
                           "[iop:timing] mode=%s debt_ms=%.1f max_debt_ms=%.1f absorbed_ms=+%.1f forgiven_ms=+%.1f "
-                          "throttled_slices=+%llu iop_vs_ee=%.4f iop_rate_mhz=%.3f cap_ms=%.0f",
+                          "ee_wait_ms=+%.1f throttled_slices=+%llu iop_vs_ee=%.4f iop_rate_mhz=%.3f cap_ms=%.0f",
                           legacyTiming ? "legacy" : "ee-paced",
                           ms(currentDebt()),
                           ms(timing.windowMaxDebt),
                           ms(timing.windowAbsorbed),
                           ms(timing.windowForgiven),
+                          ms(timing.windowEeWait),
                           static_cast<unsigned long long>(timing.windowThrottled),
-                          timing.windowGranted ? static_cast<double>(ran) / static_cast<double>(timing.windowGranted) : 0.0,
+                          timing.windowGranted ? static_cast<double>(freeRan) / static_cast<double>(timing.windowGranted) : 0.0,
                           static_cast<double>(ran) / elapsed / 1e6,
                           ms(debtCapCycles));
             try
@@ -1018,6 +1067,9 @@ namespace ps2x::iop::detail
         const uint64_t debtCapCycles = iopDebtCapCycles();
         const bool timingLog = std::getenv("PS2X_PERF_LOG") != nullptr || envFlag("PS2X_IOP_TIMING_LOG");
         uint64_t eeIopTarget = 0;
+        // Nesting depth of EeWaitScope and the cycle its outermost scope started at.
+        uint32_t eeWaitDepth = 0u;
+        uint64_t eeWaitStart = 0u;
         struct TimingWindow
         {
             bool started = false;
@@ -1026,6 +1078,7 @@ namespace ps2x::iop::detail
             uint64_t windowGranted = 0u;
             uint64_t windowAbsorbed = 0u;
             uint64_t windowForgiven = 0u;
+            uint64_t windowEeWait = 0u;
             uint64_t windowThrottled = 0u;
             uint64_t windowMaxDebt = 0u;
         } timing;
@@ -1053,16 +1106,19 @@ namespace ps2x::iop::detail
 
     ModuleLoadResult IopEmulator::loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
     {
+        const Impl::EeWaitScope wait(*m_impl);
         return m_impl->loadModule(path, arguments, argumentSize);
     }
 
     ModuleLoadResult IopEmulator::loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
     {
+        const Impl::EeWaitScope wait(*m_impl);
         return m_impl->loadModuleBuffer(guestAddress, arguments, argumentSize);
     }
 
     bool IopEmulator::stopModule(int32_t moduleId, int32_t *result)
     {
+        const Impl::EeWaitScope wait(*m_impl);
         return m_impl->stopModule(moduleId, result);
     }
 
@@ -1087,6 +1143,7 @@ namespace ps2x::iop::detail
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
     {
+        const Impl::EeWaitScope wait(*m_impl);
         return m_impl->handleRpc(request);
     }
 
@@ -1097,6 +1154,7 @@ namespace ps2x::iop::detail
 
     void IopEmulator::onSifTransfer(const SifTransfer &transfer)
     {
+        const Impl::EeWaitScope wait(*m_impl);
         m_impl->rpc.onSifTransfer(transfer);
     }
 
