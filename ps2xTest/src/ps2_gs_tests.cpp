@@ -12,6 +12,7 @@
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
+#include "ps2_runtime_macros.h" // GPR_U64, used by Support.h since 6dc4b01
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 
