@@ -397,6 +397,8 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
+    src/lib/vu/ps2_vu1_fast.cpp
+    src/lib/vu/ps2_vu1_capture.cpp
     src/lib/games_database.cpp
 )
 
@@ -511,6 +513,28 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+
+# VU micro mode: one rounding per float operation (no FMA contraction, no fast-math reassociation), so
+# the reference and fast VU engines produce the same bits and honour the round-toward-zero mode they set.
+set(PS2X_VU_STRICT_FP_SOURCES
+    src/lib/vu/ps2_vu1_core.cpp
+    src/lib/vu/ps2_vu1_upper.cpp
+    src/lib/vu/ps2_vu1_lower.cpp
+    src/lib/vu/ps2_vu1_fast.cpp)
+if(MSVC)
+    set_source_files_properties(${PS2X_VU_STRICT_FP_SOURCES} PROPERTIES COMPILE_OPTIONS "/fp:precise")
+else()
+    set_source_files_properties(${PS2X_VU_STRICT_FP_SOURCES} PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+endif()
+
+# Offline VU1 replay benchmark for PS2X_VU1_CAPTURE captures (reference vs fast: time and bit-identity).
+option(PS2X_BUILD_VU1_REPLAY "Build the ps2x_vu1_replay tool" ON)
+if(PS2X_BUILD_VU1_REPLAY AND NOT PS2X_IS_ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "Vita")
+    add_executable(ps2x_vu1_replay tools/ps2x_vu1_replay.cpp)
+    target_include_directories(ps2x_vu1_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib)
+    target_link_libraries(ps2x_vu1_replay PRIVATE ps2_runtime)
+    target_compile_features(ps2x_vu1_replay PRIVATE cxx_std_20)
+endif()
 
 # mc0 default folder below Documents (Windows; resolved with SHGetKnownFolderPath). Empty = keep <ELF dir>/mc0.
 # PS2X_MC0_DIR (absolute path) overrides it at run time.

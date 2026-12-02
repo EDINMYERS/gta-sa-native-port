@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -1748,7 +1749,13 @@ void GSCpuBackend::FinishUntracked()
 namespace
 {
     // Bounds the backlog: the producer waits rather than queueing several frames of geometry.
-    constexpr size_t kMaxQueuedCommands = 2048u;
+    // PS2X_GS_QUEUE=N raises it (the EE/VU1 thread then blocks less often on a busy GS thread).
+    const size_t kMaxQueuedCommands = []()
+    {
+        const char *value = std::getenv("PS2X_GS_QUEUE");
+        const unsigned long long n = value ? std::strtoull(value, nullptr, 0) : 0ull;
+        return n >= 64ull ? static_cast<size_t>(std::min<unsigned long long>(n, 1ull << 20)) : size_t(2048u);
+    }();
 }
 
 void GSCpuBackend::SetAsync(bool enabled)

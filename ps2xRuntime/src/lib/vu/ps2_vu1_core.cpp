@@ -17,6 +17,12 @@
 // [vu1stats] counters (kept apart from the includes above so gta-sa-dma's <atomic> merges cleanly).
 #include <atomic>
 #include <chrono>
+// Fast engine dispatch, PATH1 hook and workload capture.
+#include "ps2_vu1_capture.h"
+#include "ps2_vu1_fast.h"
+#include <memory>
+#include <mutex>
+#include <vector>
 
 namespace
 {
@@ -97,6 +103,80 @@ namespace
                      runNs * 1e-9 * perSec * 100.0, interpNs * 1e-9 * perSec * 100.0, xgkickNs * 1e-9 * perSec * 100.0,
                      calls ? runNs * 1e-3 / calls : 0.0, pairs ? static_cast<double>(interpNs) / pairs : 0.0, xgkicks * perSec,
                      xgkickBytes * perSec / 1024.0);
+    }
+
+    // One FastVu per interpreter. VU1State is the only state the header exposes, so the fast engine's
+    // pipelines live here, keyed by the interpreter (looked up once per microprogram run).
+    struct FastEntry
+    {
+        const VU1Interpreter *owner = nullptr;
+        std::unique_ptr<ps2vu::FastVu> engine;
+        uint64_t lastUse = 0;
+    };
+    std::mutex g_fastMutex;
+    std::vector<FastEntry> g_fastEngines;
+    uint64_t g_fastUse = 0;
+
+    ps2vu::FastVu *findFast(const VU1Interpreter *owner)
+    {
+        for (FastEntry &e : g_fastEngines)
+        {
+            if (e.owner == owner)
+            {
+                e.lastUse = ++g_fastUse;
+                return e.engine.get();
+            }
+        }
+        return nullptr;
+    }
+
+    ps2vu::FastVu &fastFor(const VU1Interpreter *owner, bool vu1, const VU1State &state)
+    {
+        std::lock_guard<std::mutex> lock(g_fastMutex);
+        if (ps2vu::FastVu *found = findFast(owner))
+            return *found;
+        if (g_fastEngines.size() >= 64u)
+        {
+            auto oldest = std::min_element(g_fastEngines.begin(), g_fastEngines.end(),
+                                           [](const FastEntry &a, const FastEntry &b) { return a.lastUse < b.lastUse; });
+            g_fastEngines.erase(oldest);
+        }
+        FastEntry entry;
+        entry.owner = owner;
+        entry.engine = std::make_unique<ps2vu::FastVu>(vu1);
+        entry.engine->resetAll(state);
+        entry.lastUse = ++g_fastUse;
+        g_fastEngines.push_back(std::move(entry));
+        return *g_fastEngines.back().engine;
+    }
+
+    thread_local ps2vu::GifSinkFn t_gifSink = nullptr;
+    thread_local void *t_gifSinkContext = nullptr;
+}
+
+void ps2vu::setGifSinkOverride(GifSinkFn fn, void *context)
+{
+    t_gifSink = fn;
+    t_gifSinkContext = context;
+}
+
+void ps2vu::submitPath1Packet(GS *gs, PS2Memory *memory, const uint8_t *data, uint32_t sizeBytes)
+{
+    ps2vu::capture::onPath1(data, sizeBytes);
+    const bool stats = vu1StatsEnabled();
+    const int64_t start = stats ? vu1StatsNowNs() : 0;
+    if (t_gifSink)
+        t_gifSink(t_gifSinkContext, data, sizeBytes);
+    else if (memory)
+        memory->submitGifPacket(GifPathId::Path1, data, sizeBytes);
+    else if (gs)
+        gs->processGIFPacket(data, sizeBytes);
+    if (stats)
+    {
+        Vu1StatCounters &s = vu1Stats();
+        s.xgkicks.fetch_add(1u, std::memory_order_relaxed);
+        s.xgkickBytes.fetch_add(sizeBytes, std::memory_order_relaxed);
+        s.xgkickNs.fetch_add(static_cast<uint64_t>(vu1StatsNowNs() - start), std::memory_order_relaxed);
     }
 }
 
@@ -186,6 +266,10 @@ void VU1Interpreter::reset()
     m_state.r = 0x3F800000u;
     m_cycle = 0;
     resetScheduler();
+    // A fast engine left by an earlier interpreter at this address (or by this one) starts over too.
+    std::lock_guard<std::mutex> lock(g_fastMutex);
+    if (ps2vu::FastVu *fast = findFast(this))
+        fast->resetAll(m_state);
 }
 
 float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
@@ -1014,21 +1098,8 @@ void VU1Interpreter::finishXgkick()
 {
     if (!m_xgkick.active)
         return;
-
-    const bool stats = vu1StatsEnabled();
-    const int64_t start = stats ? vu1StatsNowNs() : 0;
-    if (m_activeMemory)
-        m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
-    else if (m_activeGs)
-        m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
+    ps2vu::submitPath1Packet(m_activeGs, m_activeMemory, m_xgkick.packet.data(), m_xgkick.totalBytes);
     m_xgkick.active = false;
-    if (stats)
-    {
-        Vu1StatCounters &s = vu1Stats();
-        s.xgkicks.fetch_add(1u, std::memory_order_relaxed);
-        s.xgkickBytes.fetch_add(m_xgkick.totalBytes, std::memory_order_relaxed);
-        s.xgkickNs.fetch_add(static_cast<uint64_t>(vu1StatsNowNs() - start), std::memory_order_relaxed);
-    }
 }
 
 void VU1Interpreter::startXgkick(uint32_t qwordAddress)
@@ -1699,7 +1770,10 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
                              uint32_t startPC, uint32_t top, uint32_t itop,
                              uint32_t maxCycles)
 {
-    resetScheduler();
+    if (ps2vu::fastEngineSelected())
+        fastFor(this, m_unit == Unit::VU1, m_state).resetPipelines(m_state);
+    else
+        resetScheduler();
     m_state.pc = startPC & microAddressMask();
     m_state.ebit = false;
     m_state.haltAfterDelaySlot = false;
@@ -1716,6 +1790,20 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_state.vf[0][3] = 1.0f;
     if (m_unit == Unit::VU1 && vu1StatsEnabled())
         vu1Stats().executes.fetch_add(1u, std::memory_order_relaxed);
+    if (m_unit == Unit::VU1 && ps2vu::capture::enabled())
+    {
+        const uint64_t before = ps2vu::fastEngineSelected() ? fastFor(this, true, m_state).cycle() : m_cycle;
+        const bool recording = ps2vu::capture::begin(0u, m_state, vuCode, codeSize, vuData, dataSize, memory,
+                                                     m_state.pc, maxCycles, before, ps2vu::fastEngineSelected() ? 1u : 0u);
+        const auto t0 = std::chrono::steady_clock::now();
+        run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+        if (recording)
+            ps2vu::capture::end(m_state, vuData, dataSize, m_state.cycles - before,
+                                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                          std::chrono::steady_clock::now() - t0)
+                                                          .count()));
+        return;
+    }
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
 }
 
@@ -1733,6 +1821,22 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     m_state.stoppedByT = false;
     // A reserved instruction stops one run; without this every later MSCNT would exit at once.
     m_stopRequested = false;
+    if (ps2vu::fastEngineSelected())
+        fastFor(this, m_unit == Unit::VU1, m_state).clearStop();
+    if (m_unit == Unit::VU1 && ps2vu::capture::enabled())
+    {
+        const uint64_t before = ps2vu::fastEngineSelected() ? fastFor(this, true, m_state).cycle() : m_cycle;
+        const bool recording = ps2vu::capture::begin(1u, m_state, vuCode, codeSize, vuData, dataSize, memory,
+                                                     m_state.pc, maxCycles, before, ps2vu::fastEngineSelected() ? 1u : 0u);
+        const auto t0 = std::chrono::steady_clock::now();
+        run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+        if (recording)
+            ps2vu::capture::end(m_state, vuData, dataSize, m_state.cycles - before,
+                                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                          std::chrono::steady_clock::now() - t0)
+                                                          .count()));
+        return;
+    }
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
 }
 
@@ -1744,6 +1848,29 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_activeVuDataSize = dataSize;
     m_activeGs = &gs;
     m_activeMemory = memory;
+
+    if (ps2vu::fastEngineSelected())
+    {
+        const bool fastStats = m_unit == Unit::VU1 && vu1StatsEnabled();
+        const int64_t fastStartNs = fastStats ? vu1StatsNowNs() : 0;
+        ps2vu::RunCounters counters;
+        fastFor(this, m_unit == Unit::VU1, m_state)
+            .run(m_state, vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles, fastStats, counters);
+        if (fastStats)
+        {
+            Vu1StatCounters &s = vu1Stats();
+            const int64_t nowNs = vu1StatsNowNs();
+            s.cycles.fetch_add(counters.cycles, std::memory_order_relaxed);
+            s.stallCycles.fetch_add(counters.stallCycles, std::memory_order_relaxed);
+            s.flushCycles.fetch_add(counters.flushCycles, std::memory_order_relaxed);
+            s.pairs.fetch_add(counters.pairs, std::memory_order_relaxed);
+            s.runNs.fetch_add(static_cast<uint64_t>(nowNs - fastStartNs), std::memory_order_relaxed);
+            if (counters.budgetHit)
+                s.budgetHits.fetch_add(1u, std::memory_order_relaxed);
+            printVu1StatsIfDue(nowNs);
+        }
+        return;
+    }
 
     const bool stats = m_unit == Unit::VU1 && vu1StatsEnabled();
     const int64_t startNs = stats ? vu1StatsNowNs() : 0;

@@ -1,0 +1,285 @@
+// ps2x_vu1_replay: replays VU1 microprogram runs captured with PS2X_VU1_CAPTURE=<dir> through the
+// reference and/or fast VU1 engines, reports microseconds per program and checks that both engines
+// (and the game run that produced the capture) agree bit for bit on VU data memory, VU registers and
+// PATH1 (XGKICK) output.
+//
+//   ps2x_vu1_replay <captureDir> [--iters N] [--engine both|ref|fast] [--limit N] [--instant-kick] [--verbose]
+//
+// PATH1 packets are collected instead of being sent to a GS, so the times are interpreter-only.
+
+#include "ps2_runtime.h"
+#include "runtime/gs/gs_frontend.h"
+#include "runtime/ps2_memory.h"
+#include "runtime/ps2_vu1.h"
+#include "vu/ps2_vu1_capture.h"
+#include "vu/ps2_vu1_fast.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+// ps2_runtime expects the generated function table; the replay tool has none.
+extern const uint32_t g_ps2RecompiledFunctionTableBase = 0x00000000u;
+extern const uint32_t g_ps2RecompiledFunctionTableEnd = PS2_RAM_SIZE;
+extern const uint32_t g_ps2RecompiledFunctionTableSlotCount = (g_ps2RecompiledFunctionTableEnd - g_ps2RecompiledFunctionTableBase) >> 2;
+PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[g_ps2RecompiledFunctionTableSlotCount] = {};
+
+namespace
+{
+    struct Record
+    {
+        ps2vu::Vu1CaptureRunHeader header{};
+        std::vector<uint8_t> state;
+        std::vector<uint8_t> data;
+        ps2vu::Vu1CaptureRunTrailer trailer{};
+        std::vector<uint8_t> gif;
+    };
+
+    struct Result
+    {
+        uint64_t dataHash = 0;
+        uint64_t regsHash = 0;
+        uint64_t cycles = 0;
+        std::vector<uint8_t> gif; // [u32 size][bytes]...
+    };
+
+    void gifSink(void *context, const uint8_t *data, uint32_t size)
+    {
+        auto *out = static_cast<std::vector<uint8_t> *>(context);
+        const size_t o = out->size();
+        out->resize(o + 4u + size);
+        std::memcpy(out->data() + o, &size, 4);
+        std::memcpy(out->data() + o + 4u, data, size);
+    }
+
+    bool loadRecords(const std::filesystem::path &dir, std::vector<Record> &records, size_t limit)
+    {
+        std::ifstream in(dir / "vu1_capture.bin", std::ios::binary);
+        if (!in)
+        {
+            std::fprintf(stderr, "cannot open %s\n", (dir / "vu1_capture.bin").string().c_str());
+            return false;
+        }
+        while (records.size() < limit)
+        {
+            Record r;
+            if (!in.read(reinterpret_cast<char *>(&r.header), sizeof(r.header)))
+                break;
+            if (std::memcmp(r.header.magic, "PS2XVU1R", 8) != 0 || r.header.version != ps2vu::kVu1CaptureVersion)
+            {
+                std::fprintf(stderr, "bad record header at #%zu\n", records.size());
+                return false;
+            }
+            if (r.header.stateBytes != sizeof(VU1State))
+            {
+                std::fprintf(stderr, "VU1State size differs (capture %u, tool %zu): rebuild the tool from the same branch\n",
+                             r.header.stateBytes, sizeof(VU1State));
+                return false;
+            }
+            r.state.resize(r.header.stateBytes);
+            r.data.resize(r.header.dataSize);
+            if (!in.read(reinterpret_cast<char *>(r.state.data()), r.state.size()) ||
+                !in.read(reinterpret_cast<char *>(r.data.data()), r.data.size()) ||
+                !in.read(reinterpret_cast<char *>(&r.trailer), sizeof(r.trailer)))
+                break; // truncated last record (game closed mid-run)
+            if (std::memcmp(r.trailer.magic, "PS2XVU1E", 8) != 0)
+            {
+                std::fprintf(stderr, "bad record trailer at #%zu\n", records.size());
+                return false;
+            }
+            r.gif.resize(r.trailer.gifStoredBytes);
+            if (!r.gif.empty() && !in.read(reinterpret_cast<char *>(r.gif.data()), r.gif.size()))
+                break;
+            records.push_back(std::move(r));
+        }
+        return true;
+    }
+
+    struct Engine
+    {
+        const char *name;
+        ps2vu::Engine kind;
+        double totalNs = 0.0;
+        std::vector<Result> results;
+    };
+
+    void runPass(Engine &engine, const std::vector<Record> &records, const std::map<uint64_t, std::vector<uint8_t>> &code,
+                 PS2Memory &mem, GS &gs, bool keepResults)
+    {
+        ps2vu::setEngineOverride(engine.kind);
+        auto vu = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
+        uint64_t loadedHash = ~0ull;
+        std::vector<uint8_t> gifOut;
+        if (keepResults)
+            engine.results.assign(records.size(), {});
+        for (size_t idx = 0; idx < records.size(); ++idx)
+        {
+            const Record &r = records[idx];
+            if (r.header.codeHash != loadedHash)
+            {
+                const auto it = code.find(r.header.codeHash);
+                if (it != code.end())
+                {
+                    std::memcpy(mem.getVU1Code(), it->second.data(), std::min<size_t>(it->second.size(), PS2_VU1_CODE_SIZE));
+                    mem.markVU1CodeModified();
+                }
+                loadedHash = r.header.codeHash;
+            }
+            std::memcpy(mem.getVU1Data(), r.data.data(), std::min<size_t>(r.data.size(), PS2_VU1_DATA_SIZE));
+            std::memcpy(&vu->state(), r.state.data(), sizeof(VU1State));
+            gifOut.clear();
+            ps2vu::setGifSinkOverride(gifSink, &gifOut);
+            const uint64_t before = vu->state().cycles;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (r.header.kind == 0u)
+                vu->execute(mem.getVU1Code(), r.header.codeSize, mem.getVU1Data(), r.header.dataSize, gs, &mem,
+                            r.header.startPC, r.header.top, r.header.itop, r.header.maxCycles);
+            else
+                vu->resume(mem.getVU1Code(), r.header.codeSize, mem.getVU1Data(), r.header.dataSize, gs, &mem,
+                           r.header.top, r.header.itop, r.header.maxCycles);
+            const auto t1 = std::chrono::steady_clock::now();
+            ps2vu::setGifSinkOverride(nullptr, nullptr);
+            engine.totalNs += static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            if (keepResults)
+            {
+                Result &res = engine.results[idx];
+                res.dataHash = ps2vu::hash64(mem.getVU1Data(), r.header.dataSize);
+                res.regsHash = ps2vu::hashVuRegs(vu->state());
+                res.cycles = vu->state().cycles - before;
+                res.gif = gifOut;
+            }
+        }
+        ps2vu::setEngineOverride(ps2vu::Engine::Default);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2)
+    {
+        std::fprintf(stderr, "usage: ps2x_vu1_replay <captureDir> [--iters N] [--engine both|ref|fast] [--limit N] "
+                             "[--instant-kick] [--verbose]\n");
+        return 2;
+    }
+    const std::filesystem::path dir = argv[1];
+    int iters = 5;
+    std::string engineArg = "both";
+    size_t limit = ~size_t(0);
+    bool verbose = false;
+    for (int i = 2; i < argc; ++i)
+    {
+        const std::string a = argv[i];
+        if (a == "--iters" && i + 1 < argc)
+            iters = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--engine" && i + 1 < argc)
+            engineArg = argv[++i];
+        else if (a == "--limit" && i + 1 < argc)
+            limit = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 0));
+        else if (a == "--instant-kick")
+            ps2vu::setInstantXgkickOverride(1);
+        else if (a == "--verbose")
+            verbose = true;
+    }
+
+    std::vector<Record> records;
+    if (!loadRecords(dir, records, limit) || records.empty())
+    {
+        std::fprintf(stderr, "no records\n");
+        return 1;
+    }
+    std::map<uint64_t, std::vector<uint8_t>> code;
+    for (const Record &r : records)
+    {
+        if (code.count(r.header.codeHash))
+            continue;
+        char name[64];
+        std::snprintf(name, sizeof(name), "code_%016llx.bin", static_cast<unsigned long long>(r.header.codeHash));
+        std::ifstream in(dir / name, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (bytes.empty())
+            std::fprintf(stderr, "warning: missing %s\n", name);
+        code[r.header.codeHash] = std::move(bytes);
+    }
+
+    PS2Memory mem;
+    if (!mem.initialize())
+    {
+        std::fprintf(stderr, "PS2Memory init failed\n");
+        return 1;
+    }
+    GS gs; // never reached: PATH1 goes to the sink
+
+    std::vector<Engine> engines;
+    if (engineArg == "both" || engineArg == "ref")
+        engines.push_back({"ref", ps2vu::Engine::Reference});
+    if (engineArg == "both" || engineArg == "fast")
+        engines.push_back({"fast", ps2vu::Engine::Fast});
+
+    uint64_t captureGifBytes = 0, resumes = 0;
+    for (const Record &r : records)
+    {
+        captureGifBytes += r.trailer.gifBytes;
+        resumes += r.header.kind == 1u;
+    }
+    std::printf("records=%zu (mscnt=%llu) microcode=%zu gifKB=%.1f iters=%d\n", records.size(),
+                static_cast<unsigned long long>(resumes), code.size(), captureGifBytes / 1024.0, iters);
+
+    for (Engine &e : engines)
+    {
+        runPass(e, records, code, mem, gs, true); // warm-up + results
+        e.totalNs = 0.0;
+        for (int it = 0; it < iters; ++it)
+            runPass(e, records, code, mem, gs, false);
+        const double perProgram = e.totalNs / (static_cast<double>(iters) * records.size()) / 1000.0;
+        std::printf("%-4s  %.2f us/program  (%.1f ms per pass)\n", e.name, perProgram, e.totalNs / iters / 1e6);
+    }
+    if (engines.size() == 2u)
+        std::printf("speedup fast vs ref: %.2fx\n", engines[0].totalNs / std::max(1.0, engines[1].totalNs));
+
+    // Verification.
+    int status = 0;
+    if (engines.size() == 2u)
+    {
+        size_t mismatches = 0;
+        for (size_t i = 0; i < records.size(); ++i)
+        {
+            const Result &a = engines[0].results[i], &b = engines[1].results[i];
+            if (a.dataHash != b.dataHash || a.regsHash != b.regsHash || a.cycles != b.cycles || a.gif != b.gif)
+            {
+                if (mismatches < 10u || verbose)
+                    std::printf("  ref/fast mismatch #%zu: data %d regs %d cycles %llu/%llu gif %zu/%zu bytes%s\n", i,
+                                a.dataHash != b.dataHash, a.regsHash != b.regsHash,
+                                static_cast<unsigned long long>(a.cycles), static_cast<unsigned long long>(b.cycles),
+                                a.gif.size(), b.gif.size(), a.gif == b.gif ? "" : " (differ)");
+                ++mismatches;
+            }
+        }
+        std::printf("ref vs fast: %zu/%zu records bit-identical (data, regs, cycles, PATH1)\n", records.size() - mismatches,
+                    records.size());
+        if (mismatches)
+            status = 3;
+    }
+    for (const Engine &e : engines)
+    {
+        size_t same = 0;
+        for (size_t i = 0; i < records.size(); ++i)
+        {
+            const Result &a = e.results[i];
+            const Record &r = records[i];
+            if (a.dataHash == r.trailer.finalDataHash && a.regsHash == r.trailer.finalRegsHash && a.gif == r.gif)
+                ++same;
+            else if (verbose)
+                std::printf("  %s vs capture mismatch #%zu (kind %u)\n", e.name, i, r.header.kind);
+        }
+        std::printf("%s vs game capture: %zu/%zu records identical\n", e.name, same, records.size());
+    }
+    return status;
+}

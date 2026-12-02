@@ -1792,7 +1792,15 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_FINISH:
     {
-        if (m_backend)
+        // PS2X_GS_ASYNC_FINISH=1: raise CSR.FINISH without draining the GS queue. Everything the guest can
+        // observe after FINISH still sees completed drawing: VRAM readbacks, local->host transfers and
+        // frame captures all wait for or run in queue order. Only the EE stops waiting for the GS thread.
+        static const bool asyncFinish = []()
+        {
+            const char *value = std::getenv("PS2X_GS_ASYNC_FINISH");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        if (m_backend && !asyncFinish)
         {
             m_backend->Flush();
             m_backend->Sync(GSSyncReason::Finish);
