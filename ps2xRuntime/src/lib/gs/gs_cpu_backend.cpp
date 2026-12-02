@@ -759,7 +759,7 @@ namespace
         return static_cast<uint16_t>(((r >> 3) & 0x1Fu) |
                                      (((g >> 3) & 0x1Fu) << 5) |
                                      (((b >> 3) & 0x1Fu) << 10) |
-                                     ((a >= 0x40u) ? 0x8000u : 0u));
+                                     ((a & 0x80u) != 0u ? 0x8000u : 0u)); // the GS keeps alpha bit 7, as a 16-bit draw does
     }
 
     void decodeDisplaySize(uint64_t display64, uint32_t &outWidth, uint32_t &outHeight)
@@ -4727,7 +4727,10 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     // In interlaced field mode (SMODE2 INT=1, FFMD=0) each field reads alternate lines of the same
     // full-height buffer and a TV shows both, so the host presents the whole buffer instead of
     // line-doubling one field, which halved the vertical resolution.
-    (void)smode2;
+    // In interlaced frame mode (INT=1, FFMD=1) both fields read the same consecutive lines: DISPLAY.DH
+    // still counts the lines of both fields (libgraph sets DH = 2h-1), so the buffer holds (DH+1)/2 lines
+    // and each one is shown twice. GTA SA's intro credits use this mode with a 640x240 buffer.
+    const bool frameModeLineDouble = smode2.interlaced && smode2.frameMode;
     const GSFrameReg displayFrame1 = decodeDisplayFrame(request.dispfb1);
     const GSFrameReg displayFrame2 = decodeDisplayFrame(request.dispfb2);
     const GSDisplayReadOrigin origin1 = decodeDisplayReadOrigin(request.dispfb1);
@@ -4743,13 +4746,14 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     auto copySource = [&](const GSFrameReg &displayFrame,
                           const GSDisplayReadOrigin &origin,
                           uint32_t width,
-                          uint32_t height,
+                          uint32_t outHeight,
                           bool allowPreferred,
                           bool preserveAlpha,
                           GSFrameReg &selected,
                           std::vector<uint8_t> &pixels,
                           bool &usedPreferred) -> bool
     {
+        const uint32_t height = frameModeLineDouble ? (outHeight + 1u) / 2u : outHeight;
         selected = displayFrame;
         pixels.clear();
         usedPreferred = false;
@@ -4778,6 +4782,12 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                 pixels.swap(candidatePixels);
                 break;
             }
+        }
+        if (frameModeLineDouble)
+        {
+            const size_t rowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
+            for (uint32_t y = outHeight; y-- > 0u;)
+                std::memmove(pixels.data() + y * rowBytes, pixels.data() + (y / 2u) * rowBytes, rowBytes);
         }
         return true;
     };

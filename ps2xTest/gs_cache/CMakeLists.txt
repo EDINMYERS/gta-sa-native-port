@@ -61,3 +61,11 @@ if(PS2_GS_CACHE_BUILD_MEMORY_TESTS)
         ct32 ct24 ct16 ct16s t8 t4 t8h t4hl t4hh z32 z24 z16 z16s
         alias_lanes physical_tag_aliases)
 endif()
+
+add_gs_cache_suite(ps2_gs_colorfx_tests gs_colorfx_tests.cpp colorfx
+    frame_mode_line_double clear16_alpha_bit dump_round_trip)
+
+# Tool, not a test: replays a PCSX2 GS dump and diffs our displayed frame against the dump's screenshot.
+add_executable(ps2_gs_dump_replay gs_dump_replay.cpp)
+target_link_libraries(ps2_gs_dump_replay PRIVATE ps2_gs_cache_backend_under_test)
+set_target_properties(ps2_gs_dump_replay PROPERTIES CXX_EXTENSIONS OFF)

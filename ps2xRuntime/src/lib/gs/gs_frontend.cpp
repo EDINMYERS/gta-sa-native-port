@@ -6,9 +6,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <sstream>
+#include <string>
+#include <vector>
 
 namespace
 {
@@ -103,6 +106,294 @@ namespace
     std::atomic<uint32_t> s_debugCvFontUploadCount{0};
     std::atomic<uint32_t> s_debugLocalCopyCount{0};
 }
+
+// GS dump recorder in the PCSX2 (2.x) GS dump format, so a frame of the port can be replayed with
+// ps2xTest/gs_cache/gs_dump_replay (or opened in PCSX2's GS dump runner) and compared with a real PS2 dump.
+//   PS2X_GS_DUMP=<file.gs>      enables it
+//   PS2X_GS_DUMP_AT=<vsync>     starts at the first vblank whose tick is >= this (default 0)
+//   PS2X_GS_DUMP_FRAMES=<n>     vblanks to record (default 3)
+//   a file named <file.gs>.trigger, when it exists, also starts the recording at the next vblank
+// The freeze holds the raw values of the last A+D register writes, local memory at the vblank, and the
+// privileged registers; then every GIF packet the frontend processes, direct register writes, native image
+// uploads, framebuffer clears (as a sprite) and, per vblank, the privileged registers and a VSync packet.
+namespace
+{
+    uint64_t s_regShadow[256]{};
+
+    struct GsDumpRecorder
+    {
+        bool configured = false;
+        bool enabled = false;
+        bool active = false;
+        bool finished = false;
+        std::string path;
+        uint64_t startTick = 0u;
+        uint32_t framesLeft = 3u;
+        uint64_t lastTick = UINT64_MAX;
+        FILE *file = nullptr;
+
+        void configure()
+        {
+            if (configured)
+                return;
+            configured = true;
+            const char *p = std::getenv("PS2X_GS_DUMP");
+            if (!p || !*p)
+                return;
+            path = p;
+            enabled = true;
+            if (const char *at = std::getenv("PS2X_GS_DUMP_AT"))
+                startTick = std::strtoull(at, nullptr, 0);
+            if (const char *n = std::getenv("PS2X_GS_DUMP_FRAMES"))
+                framesLeft = std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(n, nullptr, 0)));
+        }
+
+        void raw(const void *data, size_t size)
+        {
+            if (file)
+                std::fwrite(data, 1, size, file);
+        }
+        template <typename T>
+        void value(T v) { raw(&v, sizeof(v)); }
+
+        static void privRegs(const GSRegisters *priv, uint8_t (&out)[8192])
+        {
+            std::memset(out, 0, sizeof(out));
+            if (!priv)
+                return;
+            auto put = [&](uint32_t offset, uint64_t v) { std::memcpy(out + offset, &v, sizeof(v)); };
+            put(0x000, priv->pmode);
+            put(0x010, priv->smode1);
+            put(0x020, priv->smode2);
+            put(0x030, priv->srfsh);
+            put(0x040, priv->synch1);
+            put(0x050, priv->synch2);
+            put(0x060, priv->syncv);
+            put(0x070, priv->dispfb1);
+            put(0x080, priv->display1);
+            put(0x090, priv->dispfb2);
+            put(0x0A0, priv->display2);
+            put(0x0B0, priv->extbuf);
+            put(0x0C0, priv->extdata);
+            put(0x0D0, priv->extwrite);
+            put(0x0E0, priv->bgcolor);
+            put(0x1000, priv->csr.load(std::memory_order_relaxed));
+            put(0x1010, priv->imr);
+            put(0x1040, priv->busdir);
+            put(0x1080, priv->siglblid);
+        }
+
+        void start(const uint8_t *vram, uint32_t vramSize, const GSRegisters *priv)
+        {
+            file = std::fopen(path.c_str(), "wb");
+            if (!file)
+            {
+                std::cerr << "[gs:dump] cannot open " << path << std::endl;
+                enabled = false;
+                return;
+            }
+            active = true;
+            static constexpr char kSerial[] = "PS2RECOMP";
+            const uint32_t serialSize = sizeof(kSerial) - 1u;
+            constexpr uint32_t kMemSize = 4u * 1024u * 1024u;
+            constexpr uint32_t kHeaderWords = 9u;
+            const uint32_t stateSize = 4u + 44u * 8u + 69u + kMemSize + 4u * 20u + 4u;
+            value<uint32_t>(0xFFFFFFFFu);
+            value<uint32_t>(kHeaderWords * 4u + serialSize);
+            value<uint32_t>(9u);                      // state_version
+            value<uint32_t>(stateSize);               // state_size
+            value<uint32_t>(kHeaderWords * 4u);       // serial_offset
+            value<uint32_t>(serialSize);              // serial_size
+            value<uint32_t>(0u);                      // crc
+            value<uint32_t>(0u);                      // screenshot_width
+            value<uint32_t>(0u);                      // screenshot_height
+            value<uint32_t>(kHeaderWords * 4u + serialSize); // screenshot_offset
+            value<uint32_t>(0u);                      // screenshot_size
+            raw(kSerial, serialSize);
+            // GSState freeze, version 9.
+            value<uint32_t>(9u);
+            static constexpr uint8_t kEnv[] = {GS_REG_PRIM, GS_REG_PRMODECONT, GS_REG_TEXCLUT, GS_REG_SCANMSK, GS_REG_TEXA,
+                                               GS_REG_FOGCOL, GS_REG_DIMX, GS_REG_DTHE, GS_REG_COLCLAMP, GS_REG_PABE,
+                                               GS_REG_BITBLTBUF, GS_REG_TRXDIR, GS_REG_TRXPOS, GS_REG_TRXREG, GS_REG_TRXREG};
+            for (uint8_t reg : kEnv)
+                value<uint64_t>(reg == GS_REG_TRXDIR ? 3u : s_regShadow[reg]);
+            static constexpr uint8_t kCtx[] = {GS_REG_XYOFFSET_1, GS_REG_TEX0_1, GS_REG_TEX1_1, GS_REG_CLAMP_1,
+                                               GS_REG_MIPTBP1_1, GS_REG_MIPTBP2_1, GS_REG_SCISSOR_1, GS_REG_ALPHA_1,
+                                               GS_REG_TEST_1, GS_REG_FBA_1, GS_REG_FRAME_1, GS_REG_ZBUF_1};
+            for (uint32_t c = 0; c < 2u; ++c)
+                for (uint8_t reg : kCtx)
+                    value<uint64_t>(s_regShadow[reg + c]);
+            value<uint64_t>(s_regShadow[GS_REG_RGBAQ]);
+            value<uint64_t>(s_regShadow[GS_REG_ST]);
+            value<uint64_t>(s_regShadow[GS_REG_UV]);
+            value<uint64_t>(0u); // XYZ
+            value<uint64_t>(0u); // FOG / obsolete
+            const uint8_t zeros[69]{};
+            raw(zeros, sizeof(zeros)); // transfer state
+            std::vector<uint8_t> mem(kMemSize, 0u);
+            if (vram)
+                std::memcpy(mem.data(), vram, std::min<uint32_t>(vramSize, kMemSize));
+            raw(mem.data(), mem.size());
+            for (uint32_t i = 0; i < 4u; ++i)
+            {
+                const uint64_t tag[2] = {0x1000000000008000ull, 0x0Eull}; // EOP, NREG=1, A+D
+                raw(tag, sizeof(tag));
+                value<uint32_t>(0u);
+            }
+            value<float>(1.0f);
+            uint8_t regs[8192];
+            privRegs(priv, regs);
+            raw(regs, sizeof(regs));
+            std::cerr << "[gs:dump] recording " << framesLeft << " vblank(s) to " << path << std::endl;
+        }
+
+        void stop()
+        {
+            if (file)
+                std::fclose(file);
+            file = nullptr;
+            active = false;
+            finished = true;
+            std::cerr << "[gs:dump] finished " << path << std::endl;
+        }
+
+        void transfer(const uint8_t *data, uint32_t size)
+        {
+            if (!active || size == 0u)
+                return;
+            value<uint8_t>(0u);
+            value<uint8_t>(2u); // PATH3
+            value<uint32_t>(size);
+            raw(data, size);
+        }
+
+        void registerWrite(uint8_t reg, uint64_t v)
+        {
+            if (!active)
+                return;
+            const uint64_t packet[4] = {0x1000000000008001ull, 0x0Eull, v, reg};
+            transfer(reinterpret_cast<const uint8_t *>(packet), sizeof(packet));
+        }
+
+        // Records a GIF buffer as the frontend consumes it: an IMAGE tag whose data the buffer cuts short
+        // gets the NLOOP of the data that is there, so the dump stays a well-formed GIF stream.
+        void gifBuffer(const uint8_t *data, uint32_t size)
+        {
+            if (!active)
+                return;
+            std::vector<uint8_t> copy(data, data + (size & ~15u));
+            uint32_t offset = 0u;
+            while (offset + 16u <= copy.size())
+            {
+                uint64_t lo = loadLE64(copy.data() + offset);
+                const uint64_t hi = loadLE64(copy.data() + offset + 8u);
+                (void)hi;
+                const uint32_t nloop = static_cast<uint32_t>(lo & 0x7FFFu);
+                const uint32_t flg = static_cast<uint32_t>((lo >> 58) & 3u);
+                uint32_t nreg = static_cast<uint32_t>((lo >> 60) & 0xFu);
+                if (nreg == 0u)
+                    nreg = 16u;
+                uint64_t bytes = flg == GIF_FMT_PACKED ? uint64_t(nloop) * nreg * 16u
+                                 : flg == GIF_FMT_REGLIST ? ((uint64_t(nloop) * nreg * 8u + 15u) & ~15ull)
+                                                          : uint64_t(nloop) * 16u;
+                const uint64_t avail = copy.size() - offset - 16u;
+                if (bytes > avail)
+                {
+                    if (flg == GIF_FMT_IMAGE || flg == 3u)
+                    {
+                        lo = (lo & ~0x7FFFull) | (avail / 16u);
+                        std::memcpy(copy.data() + offset, &lo, sizeof(lo));
+                        bytes = avail;
+                    }
+                    else
+                    {
+                        copy.resize(offset);
+                        break;
+                    }
+                }
+                offset += 16u + static_cast<uint32_t>(bytes);
+            }
+            transfer(copy.data(), static_cast<uint32_t>(copy.size()));
+        }
+
+        // A framebuffer clear issued by a libgraph stub, recorded as the equivalent GS sprite (Z test always, Z
+        // writes masked, no blending) followed by the registers it borrowed, restored.
+        void clear(uint32_t contextIndex, uint32_t rgba)
+        {
+            if (!active)
+                return;
+            const uint32_t c = contextIndex != 0u ? 1u : 0u;
+            const uint64_t xyoffset = s_regShadow[GS_REG_XYOFFSET_1 + c];
+            const uint64_t scissor = s_regShadow[GS_REG_SCISSOR_1 + c];
+            const uint64_t ofx = xyoffset & 0xFFFFu, ofy = (xyoffset >> 32) & 0xFFFFu;
+            const uint64_t x0 = scissor & 0x7FFu, x1 = (scissor >> 16) & 0x7FFu;
+            const uint64_t y0 = (scissor >> 32) & 0x7FFu, y1 = (scissor >> 48) & 0x7FFu;
+            auto xyz = [&](uint64_t x, uint64_t y) { return (((x << 4) + ofx) & 0xFFFFu) | ((((y << 4) + ofy) & 0xFFFFu) << 16); };
+            registerWrite(GS_REG_PRIM, GS_PRIM_SPRITE | (uint64_t(c) << 9));
+            registerWrite(uint8_t(GS_REG_TEST_1 + c), 0x30000u);
+            registerWrite(uint8_t(GS_REG_ZBUF_1 + c), s_regShadow[GS_REG_ZBUF_1 + c] | (1ull << 32));
+            registerWrite(GS_REG_RGBAQ, uint64_t(rgba) | (0x3F800000ull << 32));
+            registerWrite(GS_REG_XYZ2, xyz(x0, y0));
+            registerWrite(GS_REG_XYZ2, xyz(x1 + 1u, y1 + 1u));
+            registerWrite(GS_REG_PRIM, s_regShadow[GS_REG_PRIM]);
+            registerWrite(GS_REG_RGBAQ, s_regShadow[GS_REG_RGBAQ]);
+            registerWrite(uint8_t(GS_REG_TEST_1 + c), s_regShadow[GS_REG_TEST_1 + c]);
+            registerWrite(uint8_t(GS_REG_ZBUF_1 + c), s_regShadow[GS_REG_ZBUF_1 + c]);
+        }
+
+        // Called before each recorded item: emits per-vblank packets, starts and stops the recording.
+        template <typename SyncFn>
+        void poll(const GSRegisters *priv, const uint8_t *vram, uint32_t vramSize, SyncFn &&syncBackend)
+        {
+            if (!priv || finished)
+                return;
+            const uint64_t tick = priv->vsyncTick.load(std::memory_order_acquire);
+            if (tick == lastTick)
+                return;
+            const bool firstPoll = lastTick == UINT64_MAX;
+            lastTick = tick;
+            if (firstPoll)
+                return;
+            if (active)
+            {
+                uint8_t regs[8192];
+                privRegs(priv, regs);
+                value<uint8_t>(3u);
+                raw(regs, sizeof(regs));
+                value<uint8_t>(1u);
+                value<uint8_t>(0u);
+                if (--framesLeft == 0u)
+                    stop();
+                return;
+            }
+            bool trigger = tick >= startTick;
+            if (!trigger)
+            {
+                if (FILE *t = std::fopen((path + ".trigger").c_str(), "rb"))
+                {
+                    std::fclose(t);
+                    trigger = true;
+                }
+            }
+            if (trigger)
+            {
+                syncBackend();
+                start(vram, vramSize, priv);
+            }
+        }
+    };
+
+    GsDumpRecorder s_gsDump;
+}
+
+#define PS2_GS_DUMP_POLL()                                                                         \
+    do                                                                                             \
+    {                                                                                              \
+        s_gsDump.configure();                                                                      \
+        if (s_gsDump.enabled)                                                                      \
+            s_gsDump.poll(m_privRegs, m_localMemoryStorage, m_localMemorySize, [&]()               \
+                          { if (m_backend) { m_backend->Flush(); m_backend->Sync(GSSyncReason::DebugReadback); } }); \
+    } while (0)
 
 
 GS::GS()
@@ -646,6 +937,9 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!data || sizeBytes < 16 || !m_backend)
         return;
 
+    PS2_GS_DUMP_POLL();
+    s_gsDump.gifBuffer(data, sizeBytes);
+
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
         return;
 
@@ -748,6 +1042,9 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!validatePackedGifPacket(data, sizeBytes))
         return false;
 
+    PS2_GS_DUMP_POLL();
+    s_gsDump.gifBuffer(data, sizeBytes);
+
     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
                                                 {
         m_curQ = 1.0f;
@@ -787,6 +1084,19 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
                            uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    PS2_GS_DUMP_POLL();
+    if (s_gsDump.active && data && sizeBytes != 0u)
+    {
+        s_gsDump.registerWrite(GS_REG_BITBLTBUF, bitbltbuf);
+        s_gsDump.registerWrite(GS_REG_TRXPOS, trxpos);
+        s_gsDump.registerWrite(GS_REG_TRXREG, trxreg);
+        s_gsDump.registerWrite(GS_REG_TRXDIR, trxdir);
+        std::vector<uint8_t> image(16u + ((sizeBytes + 15u) & ~15u), 0u);
+        const uint64_t tag = 0x0800000000008000ull | ((sizeBytes + 15u) / 16u); // IMAGE, EOP
+        std::memcpy(image.data(), &tag, sizeof(tag));
+        std::memcpy(image.data() + 16u, data, sizeBytes);
+        s_gsDump.transfer(image.data(), static_cast<uint32_t>(image.size()));
+    }
     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
 }
 
@@ -1065,11 +1375,14 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    PS2_GS_DUMP_POLL();
+    s_gsDump.registerWrite(regAddr, value);
     writeRegisterUnlocked(regAddr, value);
 }
 
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
+    s_regShadow[regAddr] = value;
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||
@@ -1620,12 +1933,16 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    PS2_GS_DUMP_POLL();
+    s_gsDump.clear(contextIndex, rgba);
     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }
 
 bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    PS2_GS_DUMP_POLL();
+    s_gsDump.clear(m_prim.ctxt ? 1u : 0u, rgba);
     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
 }
 
