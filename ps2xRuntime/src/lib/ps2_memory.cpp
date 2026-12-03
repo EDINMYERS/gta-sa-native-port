@@ -2,6 +2,7 @@
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
+#include "gs/ps2_gif_path3.h"
 #include <atomic>
 #include <cstring>
 #include <limits>
@@ -2442,20 +2443,9 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
     if (m_path3Masked || m_path3MaskedFifo.empty())
         return;
 
-    auto emit = [&](const uint8_t *packetData, uint32_t packetSize)
-    {
-        if (m_gifArbiter)
-            m_gifArbiter->submit(GifPathId::Path3, packetData, packetSize, false);
-        else if (m_gifPacketCallback)
-            m_gifPacketCallback(packetData, packetSize);
-    };
-
-    for (const auto &packet : m_path3MaskedFifo)
-    {
-        if (packet.size() >= 16u)
-            emit(packet.data(), static_cast<uint32_t>(packet.size()));
-    }
-    m_path3MaskedFifo.clear();
+    // PATH3 is unmasked and the GIF is otherwise idle (VIF1 reset, end of a VIF1 transfer, GIF DMA kick):
+    // every pending packet goes, in order.
+    ps2gif::grantPackets(m_path3MaskedFifo, m_gifArbiter, m_gifPacketCallback, UINT32_MAX, ps2gif::kGrantVifIdle);
 
     if (m_gifArbiter && drainImmediately)
         m_gifArbiter->drain();
@@ -2466,11 +2456,17 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
     if (!data || sizeBytes < 16)
         return;
 
+    const bool legacy = ps2gif::legacyArbiter();
     if (pathId == GifPathId::Path3)
     {
         if (m_path3Masked)
         {
-            m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
+            // MSKPATH3: the GIF holds PATH3 at the next packet boundary. The new model keeps the held data
+            // as GIF packets so an unmask window can let them through one at a time.
+            if (legacy)
+                m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
+            else
+                ps2gif::splitPackets(data, sizeBytes, m_path3MaskedFifo);
             return;
         }
         flushMaskedPath3Packets(false);
@@ -2480,6 +2476,12 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
         m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);
     else if (m_gifPacketCallback)
         m_gifPacketCallback(data, sizeBytes);
+
+    // A PATH1/PATH2 packet that ended (EOP) frees the GIF; an unmasked PATH3 with data waiting starts its next
+    // packet before any later PATH1/PATH2 packet can.
+    if (!legacy && pathId != GifPathId::Path3 && !m_path3Masked && !m_path3MaskedFifo.empty() &&
+        ps2gif::endsAtPacketBoundary(data, sizeBytes))
+        ps2gif::grantPackets(m_path3MaskedFifo, m_gifArbiter, m_gifPacketCallback, 1u, ps2gif::kGrantAfterPath12);
 
     if (m_gifArbiter && drainImmediately)
         m_gifArbiter->drain();
@@ -2525,7 +2527,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
-    if (!m_rdram || !m_gsVRAM || m_path3Masked)
+    if (!m_rdram || !m_gsVRAM || m_path3Masked || !m_path3MaskedFifo.empty())
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
         return false;
@@ -2721,7 +2723,7 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
-    if (!m_rdram || !m_gsVRAM || m_path3Masked)
+    if (!m_rdram || !m_gsVRAM || m_path3Masked || !m_path3MaskedFifo.empty())
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
         return false;
