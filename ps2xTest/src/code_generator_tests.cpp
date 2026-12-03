@@ -1498,6 +1498,51 @@ void register_code_generator_tests()
             has(mmi(MMI_MMI2, MMI2_PHMSBH), "mmHi[0] = mmP[3] - mmP[2]; mmHi[1] = ~mmP[3];", "PHMSBH pair 1");
         });
 
+        tc.Run("LQ/SQ/LQC2/SQC2 clear address bits 0-3 (R5900 quadword access never faults)", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            for (uint32_t opcode : {static_cast<uint32_t>(OPCODE_LQ), static_cast<uint32_t>(OPCODE_SQ),
+                                    static_cast<uint32_t>(OPCODE_LDC2), static_cast<uint32_t>(OPCODE_SDC2)})
+            {
+                Instruction inst{};
+                inst.opcode = opcode;
+                inst.rs = 29;
+                inst.rt = 5;
+                inst.simmediate = 4;
+                const std::string out = gen.translateInstruction(inst);
+                t.IsTrue(out.find("((ADD32(GPR_U32(ctx, 29), 4)) & ~0xFu)") != std::string::npos,
+                         "quadword access must align its address: " + out);
+            }
+            Instruction lw{};
+            lw.opcode = OPCODE_LW;
+            lw.rs = 29;
+            lw.rt = 5;
+            lw.simmediate = 4;
+            t.IsTrue(gen.translateInstruction(lw).find("~0xFu") == std::string::npos, "LW must not be aligned");
+        });
+
+        tc.Run("VCALLMSR starts at CMSAR0; QMTC2 never writes VF0", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            Instruction vcallmsr{};
+            vcallmsr.opcode = OPCODE_COP2;
+            vcallmsr.raw = 0x4A00D839u; // vcallmsr vi27
+            vcallmsr.rs = COP2_CO;
+            vcallmsr.rd = 27;
+            vcallmsr.function = VU0_S1_VCALLMSR;
+            const std::string out = gen.translateInstruction(vcallmsr);
+            t.IsTrue(out.find("(ctx->vu0_cmsar0 & 0x1FFu) << 3") != std::string::npos, "VCALLMSR should start at CMSAR0: " + out);
+            t.IsTrue(out.find("ctx->vi[") == std::string::npos, "VCALLMSR must not index vi[] with 27: " + out);
+
+            Instruction qmtc2{};
+            qmtc2.opcode = OPCODE_COP2;
+            qmtc2.rs = COP2_QMTC2;
+            qmtc2.rt = 5;
+            qmtc2.rd = 0;
+            t.IsTrue(gen.translateInstruction(qmtc2).find("vu0_vf[0] =") == std::string::npos, "QMTC2 to VF0 must be ignored");
+            qmtc2.rd = 7;
+            t.IsTrue(gen.translateInstruction(qmtc2).find("ctx->vu0_vf[7] = _mm_castsi128_ps(GPR_VEC(ctx, 5));") != std::string::npos,
+                     "QMTC2 vf7");
+        });
+
         tc.Run("GTA SA vec4 packer (mfc1 x4 + PEXEW x2 + PPACW, 0x38E478) yields RGBA, not R,stale,B,VIFcode", [](TestCase &t) {
             // SLUS-20946 0x38E478..0x38E4D4 builds the material-colour qword sent to VU1 (UNPACK V4-32 @1019):
             //   mfc1 v0,A ; mfc1 v1,G ; pexew v0,v0 ; pexew v1,v1 ; mfc1 v0,B ; mfc1 v1,R ; ppacw v0,v0,v1 ; sq v0
