@@ -311,6 +311,17 @@ inline float ps2_frsqrt(float a, float b)
     return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
 }
 
+// CVT.W.S on the R5900 always truncates toward zero (FCR31 has no rounding-mode field), and an operand
+// with |x| >= 2^31 (exponent 255 included, there is no NaN) saturates to 0x7FFFFFFF / 0x80000000 by sign.
+// The host's cvtss2si would round to nearest and give 0x80000000 for every out-of-range value.
+inline int32_t ps2_cvt_w_s(float a)
+{
+    const uint32_t b = std::bit_cast<uint32_t>(a);
+    if ((b & PS2_FLOAT_EXP_MASK) >= 0x4F000000u)
+        return (b & PS2_FLOAT_SIGN_MASK) ? INT32_MIN : INT32_MAX;
+    return static_cast<int32_t>(a);
+}
+
 enum class Ps2VecOp
 {
     Add,
@@ -921,7 +932,7 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
 #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+#define FPU_CVT_W_S(a) ps2_cvt_w_s((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
 #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))

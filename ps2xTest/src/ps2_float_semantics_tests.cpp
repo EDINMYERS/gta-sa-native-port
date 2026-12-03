@@ -171,6 +171,21 @@ void register_ps2_float_semantics_tests()
             t.Equals(bitsOf(FPU_RSQRT_S(-2.0f, -0.0f)), kMinusMax, "-x / sqrt(-0) should be -max");
         });
 
+        tc.Run("FPU CVT.W.S truncates toward zero and saturates at |x| >= 2^31", [](TestCase &t)
+        {
+            t.Equals(FPU_CVT_W_S(63.6f), 63, "63.6 truncates to 63, not 64");
+            t.Equals(FPU_CVT_W_S(-0.6f), 0, "-0.6 truncates to 0");
+            t.Equals(FPU_CVT_W_S(-1.5f), -1, "-1.5 truncates to -1");
+            t.Equals(FPU_CVT_W_S(2.5f), 2, "2.5 truncates to 2");
+            t.Equals(FPU_CVT_W_S(-0.0f), 0, "-0 converts to 0");
+            t.Equals(FPU_CVT_W_S(floatOf(0x4EFFFFFFu)), 2147483520, "largest float below 2^31 converts exactly");
+            t.Equals(FPU_CVT_W_S(floatOf(0xCF000000u)), INT32_MIN, "-2^31 converts exactly");
+            t.Equals(FPU_CVT_W_S(floatOf(0x4F000000u)), INT32_MAX, "+2^31 saturates to 0x7FFFFFFF");
+            t.Equals(FPU_CVT_W_S(floatOf(0xCF000001u)), INT32_MIN, "below -2^31 saturates to 0x80000000");
+            t.Equals(FPU_CVT_W_S(floatOf(kTwoPow128)), INT32_MAX, "exponent 255 (+) saturates to 0x7FFFFFFF");
+            t.Equals(FPU_CVT_W_S(floatOf(0xFFFFFFFFu)), INT32_MIN, "exponent 255 (-) saturates to 0x80000000");
+        });
+
         tc.Run("FPU SQRT.S takes the square root of the magnitude", [](TestCase &t)
         {
             t.Equals(bitsOf(FPU_SQRT_S(16.0f)), bitsOf(4.0f), "sqrt(16) should be 4");
