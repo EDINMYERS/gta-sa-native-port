@@ -1,5 +1,6 @@
 #include "runtime/ps2_pad.h"
 #include "runtime/input_manager.h"
+#include "runtime/pc_keymap.h"
 #include "ps2_host_backend.h"
 
 #include <atomic>
@@ -24,6 +25,11 @@
 //   F2          : lock/unlock the mouse (runtime hotkey, not a game button). While locked the cursor is
 //                 captured, mouse motion drives the right stick, left button = Circle, right button = R1.
 // Port 1 reads as a connected pad with nothing pressed (it used to mirror port 0).
+//
+// PC key mode (pc_keymap.h; turned on by game glue, e.g. gta_sa_pcinput.inc, kill switch PS2X_GTA_PCKEYS=0):
+// the keyboard and mouse use the GTA SA PC 1.0 default bindings, mapped per game context (on foot / vehicle /
+// menu) to the PS2 button the PS2 game uses for the same action. The table above is then unused. The gamepad
+// is unchanged. Mouse buttons and the wheel still need the F2 lock.
 
 namespace
 {
@@ -96,6 +102,54 @@ namespace
     ActiveDeviceTracker g_tracker{Device::KeyboardMouse};
     MouseAccumulator g_mouse;
 
+    // PC key mode
+    std::atomic<bool> g_pcKeys{false};
+    std::atomic<uint8_t> g_gameCtx{static_cast<uint8_t>(GameContext::Unknown)};
+    std::atomic<bool> g_zoomWeapon{false};
+    std::atomic<int> g_wheelNotches{0}; // main thread adds, game thread consumes
+    pckeys::Mapper g_pcMapper;          // game thread (port 0 reads) only
+
+    struct PcKeyBinding
+    {
+        int key;
+        pckeys::Key pc;
+    };
+
+    constexpr PcKeyBinding kPcKeys[] = {
+        {KEY_W, pckeys::W}, {KEY_A, pckeys::A}, {KEY_S, pckeys::S}, {KEY_D, pckeys::D},
+        {KEY_Q, pckeys::Q}, {KEY_E, pckeys::E}, {KEY_F, pckeys::F}, {KEY_V, pckeys::V},
+        {KEY_C, pckeys::C}, {KEY_X, pckeys::X}, {KEY_Z, pckeys::Z}, {KEY_Y, pckeys::Y},
+        {KEY_N, pckeys::N}, {KEY_G, pckeys::G}, {KEY_H, pckeys::H}, {KEY_R, pckeys::R},
+        {KEY_TWO, pckeys::Num2Row}, {KEY_FOUR, pckeys::Num4Row},
+        {KEY_UP, pckeys::Up}, {KEY_DOWN, pckeys::Down}, {KEY_LEFT, pckeys::Left}, {KEY_RIGHT, pckeys::Right},
+        {KEY_SPACE, pckeys::Space}, {KEY_LEFT_SHIFT, pckeys::LShift}, {KEY_LEFT_CONTROL, pckeys::LCtrl},
+        {KEY_RIGHT_CONTROL, pckeys::RCtrl}, {KEY_LEFT_ALT, pckeys::LAlt}, {KEY_TAB, pckeys::Tab},
+        {KEY_CAPS_LOCK, pckeys::CapsLock}, {KEY_ENTER, pckeys::Enter}, {KEY_ESCAPE, pckeys::Esc},
+        {KEY_BACKSPACE, pckeys::Backspace}, {KEY_INSERT, pckeys::Insert}, {KEY_DELETE, pckeys::Delete},
+        {KEY_HOME, pckeys::Home}, {KEY_END, pckeys::End}, {KEY_PAGE_UP, pckeys::PageUp},
+        {KEY_PAGE_DOWN, pckeys::PageDown}, {KEY_LEFT_BRACKET, pckeys::LBracket},
+        {KEY_RIGHT_BRACKET, pckeys::RBracket}, {KEY_KP_0, pckeys::Kp0}, {KEY_KP_1, pckeys::Kp1},
+        {KEY_KP_2, pckeys::Kp2}, {KEY_KP_4, pckeys::Kp4}, {KEY_KP_6, pckeys::Kp6}, {KEY_KP_8, pckeys::Kp8},
+        {KEY_KP_DECIMAL, pckeys::KpDecimal}, {KEY_KP_ENTER, pckeys::KpEnter}, {KEY_KP_ADD, pckeys::KpAdd},
+    };
+
+    pckeys::KeyState readPcKeys(bool mouseLocked)
+    {
+        pckeys::KeyState ks;
+        for (const PcKeyBinding &b : kPcKeys)
+        {
+            if (IsKeyDown(b.key))
+                ks.set(b.pc);
+        }
+        if (mouseLocked)
+        {
+            ks.set(pckeys::MouseLeft, IsMouseButtonDown(MOUSE_BUTTON_LEFT));
+            ks.set(pckeys::MouseRight, IsMouseButtonDown(MOUSE_BUTTON_RIGHT));
+            ks.set(pckeys::MouseMiddle, IsMouseButtonDown(MOUSE_BUTTON_MIDDLE));
+        }
+        return ks;
+    }
+
     uint64_t nowMs()
     {
         using namespace std::chrono;
@@ -158,6 +212,28 @@ namespace
 
 namespace ps2x::input
 {
+    void setPcKeysEnabled(bool on)
+    {
+        g_pcKeys.store(on, std::memory_order_relaxed);
+        std::printf("[input] keyboard/mouse: %s\n", on ? "GTA SA PC default bindings (context-aware)" : "generic PS2 map");
+    }
+
+    bool pcKeysEnabled()
+    {
+        return g_pcKeys.load(std::memory_order_relaxed);
+    }
+
+    void publishGameContext(GameContext ctx, bool zoomWeapon)
+    {
+        g_gameCtx.store(static_cast<uint8_t>(ctx), std::memory_order_relaxed);
+        g_zoomWeapon.store(zoomWeapon, std::memory_order_relaxed);
+    }
+
+    GameContext gameContext()
+    {
+        return static_cast<GameContext>(g_gameCtx.load(std::memory_order_relaxed));
+    }
+
     Device activeDevice()
     {
         return static_cast<Device>(g_activeDevice.load(std::memory_order_relaxed));
@@ -202,6 +278,25 @@ namespace ps2x::input
         else
             g_mouse.add(delta.x, delta.y, GetFrameTime());
 
+        // PC key mode: mouse-wheel notches (only while locked, so scrolling the debug panel is safe).
+        static float s_wheelAcc = 0.0f;
+        const float wheel = GetMouseWheelMove();
+        if (locked && g_pcKeys.load(std::memory_order_relaxed))
+        {
+            s_wheelAcc += wheel;
+            const int notches = static_cast<int>(s_wheelAcc);
+            if (notches != 0)
+            {
+                s_wheelAcc -= static_cast<float>(notches);
+                g_wheelNotches.fetch_add(notches, std::memory_order_relaxed);
+                g_kbmPulse.store(true, std::memory_order_relaxed);
+            }
+        }
+        else
+        {
+            s_wheelAcc = 0.0f;
+        }
+
         if (!locked)
         {
             const bool wantHidden = (activeDevice() == Device::Pad);
@@ -230,15 +325,23 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 
     const bool padConnected = IsGamepadAvailable(kGamepad);
     const VirtualPad pad = padConnected ? readGamepad() : VirtualPad{};
-    VirtualPad kbm = readKeyboard();
+    const bool locked = g_mouseLocked.load(std::memory_order_relaxed);
+    const bool pcKeys = g_pcKeys.load(std::memory_order_relaxed);
+    const GameContext ctx = gameContext();
+    VirtualPad kbm = pcKeys ? g_pcMapper.map(readPcKeys(locked), ctx, g_zoomWeapon.load(std::memory_order_relaxed),
+                                             g_wheelNotches.exchange(0, std::memory_order_relaxed))
+                            : readKeyboard();
 
     uint8_t mouseRx = kStickCenter, mouseRy = kStickCenter;
     float mouseMoved = 0.0f;
     g_mouse.consume(cfg, mouseRx, mouseRy, mouseMoved);
-    if (g_mouseLocked.load(std::memory_order_relaxed))
+    if (locked && !(pcKeys && ctx == GameContext::Menu)) // mouse = camera (right stick), on foot and in vehicles
     {
         kbm.rx = mergeAxis(kbm.rx, mouseRx);
         kbm.ry = mergeAxis(kbm.ry, mouseRy);
+    }
+    if (locked && !pcKeys) // PC key mode maps the mouse buttons through its tables
+    {
         if (IsMouseButtonDown(MOUSE_BUTTON_LEFT))
             kbm.pressed |= btn::Circle;
         if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT))
