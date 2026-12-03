@@ -2615,6 +2615,7 @@ void GSCpuBackend::PrepareTexturePageCache(const GSDrawState &state)
         {
             if (m_preDrawVram.size() != m_vramSize)
                 m_preDrawVram.assign(m_vramSize, 0u);
+            m_preDrawCaptured.fill(0u);
             const PageSpan written[2] = {frame, depth};
             for (const PageSpan &span : written)
                 for (uint32_t i = 0; i < span.count; ++i)
@@ -2622,12 +2623,17 @@ void GSCpuBackend::PrepareTexturePageCache(const GSDrawState &state)
                     const uint32_t page = (span.first + i) % kVramPageCount;
                     const size_t offset = size_t(page) * GSMem::TexturePageCache::kPageSize;
                     if (spanHasPage(texture, page) && offset + GSMem::TexturePageCache::kPageSize <= m_vramSize)
+                    {
                         std::memcpy(m_preDrawVram.data() + offset, m_vram + offset, GSMem::TexturePageCache::kPageSize);
+                        m_preDrawCaptured[page % GSMem::TexturePageCache::kPageCount] = 1u;
+                    }
                 }
         }
     }
     m_texturePageCache.SetCopyOnMiss(copyOnMiss, frame.first, frame.count, depth.first, depth.count);
-    m_texturePageCache.SetMissSource(copyOnMiss && preDrawTexture ? m_preDrawVram.data() : nullptr);
+    // Only the imaged pages read from the image: a stale one (a page read outside the texture span, imaged for an
+    // earlier primitive) differed from what a parallel draw reads and broke serial/parallel equality.
+    m_texturePageCache.SetMissSource(copyOnMiss && preDrawTexture ? m_preDrawVram.data() : nullptr, m_preDrawCaptured.data());
 }
 
 void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *clut)
