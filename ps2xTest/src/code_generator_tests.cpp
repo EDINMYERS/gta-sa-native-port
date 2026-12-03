@@ -1383,6 +1383,24 @@ void register_code_generator_tests()
                      "PINTEH should take even halfwords of rt (low) and rs (high): " + pinteh);
         });
 
+        tc.Run("PABSW/PABSH read their source from rt (R5900: PABSW rd, rt)", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            for (uint8_t sa : {static_cast<uint8_t>(MMI1_PABSW), static_cast<uint8_t>(MMI1_PABSH)})
+            {
+                Instruction inst{};
+                inst.isMMI = true;
+                inst.opcode = OPCODE_MMI;
+                inst.function = MMI_MMI1;
+                inst.sa = sa;
+                inst.rd = 3;
+                inst.rs = 0; // rs is 0 in the real encoding; reading it would always yield zero
+                inst.rt = 5;
+                const std::string out = gen.translateInstruction(inst);
+                const char *macro = sa == MMI1_PABSW ? "PS2_PABSW(GPR_VEC(ctx, 5))" : "PS2_PABSH(GPR_VEC(ctx, 5))";
+                t.IsTrue(out.find(macro) != std::string::npos, std::string("PABS should read rt: ") + out);
+            }
+        });
+
         tc.Run("GTA SA vec4 packer (mfc1 x4 + PEXEW x2 + PPACW, 0x38E478) yields RGBA, not R,stale,B,VIFcode", [](TestCase &t) {
             // SLUS-20946 0x38E478..0x38E4D4 builds the material-colour qword sent to VU1 (UNPACK V4-32 @1019):
             //   mfc1 v0,A ; mfc1 v1,G ; pexew v0,v0 ; pexew v1,v1 ; mfc1 v0,B ; mfc1 v1,R ; ppacw v0,v0,v1 ; sq v0
