@@ -6,6 +6,7 @@
 #include "ps2_runtime_macros.h"
 #include "Stubs/DMA.h"
 #include "Stubs/GS.h"
+#include "gs/ps2_gif_path3.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -110,6 +111,40 @@ namespace
         tag |= (static_cast<uint64_t>(nreg & 0xFu) << 60);
         return tag;
     }
+
+    // GIF path tests: one A+D packet (EOP) whose first data byte is a marker.
+    std::vector<uint8_t> gifMarkerPacket(uint8_t marker)
+    {
+        std::vector<uint8_t> p;
+        appendU64(p, makeGifTag(1u, GIF_FMT_PACKED, 1u, true));
+        appendU64(p, 0x0Eull);
+        appendU64(p, marker);
+        appendU64(p, 0x7Full); // A+D to an unused register address
+        return p;
+    }
+
+    // VIF1 DIRECT with the GIF data qword aligned (NOP padding before the DIRECT code).
+    void appendVifDirect(std::vector<uint8_t> &vif, const std::vector<uint8_t> &gif)
+    {
+        while ((vif.size() % 16u) != 12u)
+            appendU32(vif, 0u);
+        appendU32(vif, makeVifCmd(0x50u, 0u, static_cast<uint16_t>(gif.size() / 16u)));
+        vif.insert(vif.end(), gif.begin(), gif.end());
+    }
+
+    struct GifPathFixture
+    {
+        PS2Memory mem;
+        std::vector<uint8_t> order; // marker (first data byte) of each packet the GS receives
+        GifArbiter arbiter;
+        GifPathFixture()
+            : arbiter([this](const uint8_t *data, uint32_t sizeBytes)
+                      { order.push_back(sizeBytes >= 32u ? data[16] : data[0]); })
+        {
+            mem.initialize();
+            mem.setGifArbiter(&arbiter);
+        }
+    };
 
     uint64_t makeGifTagPrim(uint16_t nloop, uint16_t prim, uint8_t flg, uint8_t nreg, bool eop = true, bool pre = true)
     {
@@ -985,8 +1020,9 @@ void register_ps2_memory_tests()
             t.IsTrue(secondOk, "second queued PATH3 packet should flush in-order");
         });
 
-        tc.Run("GIF arbiter prioritizes PATH1 then PATH2 then PATH3", [](TestCase &t)
+        tc.Run("GIF arbiter prioritizes PATH1 then PATH2 then PATH3 (legacy model)", [](TestCase &t)
         {
+            ps2gif::setLegacyOverride(1);
             std::vector<uint8_t> order;
             GifArbiter arbiter([&](const uint8_t *data, uint32_t sizeBytes)
             {
@@ -1007,6 +1043,184 @@ void register_ps2_memory_tests()
             t.Equals(order[0], static_cast<uint8_t>(0x11u), "PATH1 should be drained first");
             t.Equals(order[1], static_cast<uint8_t>(0x22u), "PATH2 should be drained second");
             t.Equals(order[2], static_cast<uint8_t>(0x33u), "PATH3 should be drained third");
+            ps2gif::setLegacyOverride(-1);
+        });
+
+        tc.Run("GIF path: PATH3 upload queued before a VU1 XGKICK draw reaches the GS first", [](TestCase &t)
+        {
+            for (int legacy = 0; legacy <= 1; ++legacy)
+            {
+                GifPathFixture f;
+                ps2gif::setLegacyOverride(legacy);
+                const std::vector<uint8_t> upload = gifMarkerPacket(0x31u);
+                const std::vector<uint8_t> draw = gifMarkerPacket(0xD1u);
+                // processPendingTransfers queues GIF DMA without draining; the next XGKICK drains.
+                f.mem.submitGifPacket(GifPathId::Path3, upload.data(), static_cast<uint32_t>(upload.size()), false);
+                f.mem.submitGifPacket(GifPathId::Path1, draw.data(), static_cast<uint32_t>(draw.size()));
+                const std::vector<uint8_t> expected = legacy ? std::vector<uint8_t>{0xD1u, 0x31u}
+                                                             : std::vector<uint8_t>{0x31u, 0xD1u};
+                t.IsTrue(f.order == expected, legacy ? "legacy model lets the draw overtake the upload"
+                                                     : "the upload queued first must reach the GS before the draw");
+                ps2gif::setLegacyOverride(-1);
+            }
+        });
+
+        tc.Run("GIF path: masked PATH3 goes one packet per MSKPATH3 window, FLUSHA waits for it", [](TestCase &t)
+        {
+            for (int legacy = 0; legacy <= 1; ++legacy)
+            {
+                GifPathFixture f;
+                ps2gif::setLegacyOverride(legacy);
+                // RenderWare (GTA SA 0x34D1B8 cmd 0x21): MSKPATH3 1 through VIF1_FIFO, GIF chain kick, VIF1 chain kick.
+                std::vector<uint8_t> fifo;
+                appendU32(fifo, makeVifCmd(0x06u, 0u, 0x8000u));
+                appendU32(fifo, 0u);
+                appendU32(fifo, 0u);
+                appendU32(fifo, 0u);
+                f.mem.processVIF1Data(fifo.data(), static_cast<uint32_t>(fifo.size()));
+
+                std::vector<uint8_t> textures;
+                for (uint8_t m : {0x31u, 0x32u, 0x33u})
+                {
+                    const std::vector<uint8_t> p = gifMarkerPacket(m);
+                    textures.insert(textures.end(), p.begin(), p.end());
+                }
+                f.mem.submitGifPacket(GifPathId::Path3, textures.data(), static_cast<uint32_t>(textures.size()), false);
+                t.IsTrue(f.order.empty(), "masked PATH3 chain must be held");
+
+                std::vector<uint8_t> vif;
+                for (uint8_t m : {0xD1u, 0xD2u, 0xD3u})
+                {
+                    appendU32(vif, makeVifCmd(0x06u, 0u, 0x0000u)); // MSKPATH3 0
+                    appendU32(vif, makeVifCmd(0x06u, 0u, 0x8000u)); // MSKPATH3 1
+                    appendU32(vif, makeVifCmd(0x13u, 0u, 0u));      // FLUSHA
+                    appendVifDirect(vif, gifMarkerPacket(m));
+                }
+                f.mem.processVIF1Data(vif.data(), static_cast<uint32_t>(vif.size()));
+                const std::vector<uint8_t> expected = legacy
+                                                          ? std::vector<uint8_t>{0x31u, 0xD1u, 0xD2u, 0xD3u} // whole chain in one go
+                                                          : std::vector<uint8_t>{0x31u, 0xD1u, 0x32u, 0xD2u, 0x33u, 0xD3u};
+                t.IsTrue(f.order == expected, legacy ? "legacy model releases the whole masked chain at the first unmask"
+                                                     : "each draw must follow exactly the texture uploaded in its window");
+                ps2gif::setLegacyOverride(-1);
+            }
+        });
+
+        tc.Run("GIF path: unmasked PATH3 interleaves after PATH2 packets and FLUSHA sends the rest", [](TestCase &t)
+        {
+            GifPathFixture f;
+            ps2gif::setLegacyOverride(0);
+            const uint32_t setMask = makeVifCmd(0x06u, 0u, 0x8000u);
+            f.mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&setMask), sizeof(setMask));
+            std::vector<uint8_t> textures;
+            for (uint8_t m : {0x31u, 0x32u, 0x33u, 0x34u})
+            {
+                const std::vector<uint8_t> p = gifMarkerPacket(m);
+                textures.insert(textures.end(), p.begin(), p.end());
+            }
+            f.mem.submitGifPacket(GifPathId::Path3, textures.data(), static_cast<uint32_t>(textures.size()));
+
+            std::vector<uint8_t> vif;
+            appendU32(vif, makeVifCmd(0x06u, 0u, 0x0000u)); // unmask: T1 starts
+            appendVifDirect(vif, gifMarkerPacket(0xD1u));  // D1 waits for T1, then T2 starts
+            appendU32(vif, makeVifCmd(0x13u, 0u, 0u));      // FLUSHA: T3, T4
+            appendVifDirect(vif, gifMarkerPacket(0xD2u));
+            f.mem.processVIF1Data(vif.data(), static_cast<uint32_t>(vif.size()));
+            const std::vector<uint8_t> expected{0x31u, 0xD1u, 0x32u, 0x33u, 0x34u, 0xD2u};
+            t.IsTrue(f.order == expected, "PATH3 packets interleave at PATH2 packet ends and FLUSHA drains PATH3");
+            ps2gif::setLegacyOverride(-1);
+        });
+
+        tc.Run("GIF path: DIRECT vs PATH3 (queued PATH3 first, masked PATH3 held past the transfer)", [](TestCase &t)
+        {
+            {
+                GifPathFixture f;
+                ps2gif::setLegacyOverride(0);
+                const std::vector<uint8_t> upload = gifMarkerPacket(0x31u);
+                f.mem.submitGifPacket(GifPathId::Path3, upload.data(), static_cast<uint32_t>(upload.size()), false);
+                std::vector<uint8_t> vif;
+                appendVifDirect(vif, gifMarkerPacket(0xD1u));
+                f.mem.processVIF1Data(vif.data(), static_cast<uint32_t>(vif.size()));
+                t.IsTrue(f.order == std::vector<uint8_t>({0x31u, 0xD1u}), "PATH3 queued before DIRECT goes first");
+                ps2gif::setLegacyOverride(-1);
+            }
+            {
+                GifPathFixture f;
+                ps2gif::setLegacyOverride(0);
+                const uint32_t setMask = makeVifCmd(0x06u, 0u, 0x8000u);
+                f.mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&setMask), sizeof(setMask));
+                const std::vector<uint8_t> upload = gifMarkerPacket(0x31u);
+                f.mem.submitGifPacket(GifPathId::Path3, upload.data(), static_cast<uint32_t>(upload.size()));
+                std::vector<uint8_t> vif;
+                appendVifDirect(vif, gifMarkerPacket(0xD1u));
+                f.mem.processVIF1Data(vif.data(), static_cast<uint32_t>(vif.size()));
+                t.IsTrue(f.order == std::vector<uint8_t>({0xD1u}), "masked PATH3 stays held after the VIF1 transfer");
+                const uint32_t clearMask = makeVifCmd(0x06u, 0u, 0x0000u);
+                f.mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&clearMask), sizeof(clearMask));
+                t.IsTrue(f.order == std::vector<uint8_t>({0xD1u, 0x31u}), "unmask releases the held upload");
+                ps2gif::setLegacyOverride(-1);
+            }
+        });
+
+        tc.Run("GIF path: IMAGE data is not split and a split PATH2 IMAGE is not interrupted by PATH3", [](TestCase &t)
+        {
+            // Packetizer: IMAGE qwords that look like an EOP GIFtag are data, not packet boundaries.
+            std::vector<uint8_t> stream;
+            appendU64(stream, makeGifTag(1u, GIF_FMT_PACKED, 1u, false));
+            appendU64(stream, 0x0Eull);
+            appendU64(stream, 0ull);
+            appendU64(stream, 0x50ull);
+            appendU64(stream, makeGifTag(2u, GIF_FMT_IMAGE, 0u, true));
+            appendU64(stream, 0ull);
+            appendU64(stream, makeGifTag(1u, GIF_FMT_PACKED, 1u, true)); // image data that looks like a tag
+            appendU64(stream, 0ull);
+            appendU64(stream, 0ull);
+            appendU64(stream, 0ull);
+            const std::vector<uint8_t> second = gifMarkerPacket(0x32u);
+            stream.insert(stream.end(), second.begin(), second.end());
+            std::vector<std::vector<uint8_t>> packets;
+            ps2gif::splitPackets(stream.data(), static_cast<uint32_t>(stream.size()), packets);
+            t.Equals(packets.size(), static_cast<size_t>(2u), "two EOP packets");
+            if (packets.size() == 2u)
+            {
+                t.Equals(packets[0].size(), static_cast<size_t>(80u), "A+D tag + IMAGE tag + 2 image qwords");
+                t.Equals(packets[1].size(), static_cast<size_t>(32u), "second packet");
+            }
+
+            GifPathFixture f;
+            ps2gif::setLegacyOverride(0);
+            const uint32_t setMask = makeVifCmd(0x06u, 0u, 0x8000u);
+            f.mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&setMask), sizeof(setMask));
+            std::vector<uint8_t> textures = gifMarkerPacket(0x31u);
+            textures.insert(textures.end(), second.begin(), second.end());
+            f.mem.submitGifPacket(GifPathId::Path3, textures.data(), static_cast<uint32_t>(textures.size()));
+
+            // VIF1 transfer 1: unmask (T1 starts), DIRECT of a 4-qword IMAGE with only 2 qwords present.
+            std::vector<uint8_t> vif1;
+            appendU32(vif1, makeVifCmd(0x06u, 0u, 0x0000u));
+            appendU32(vif1, 0u);
+            appendU32(vif1, 0u);
+            appendU32(vif1, makeVifCmd(0x50u, 0u, 5u));
+            appendU64(vif1, makeGifTag(4u, GIF_FMT_IMAGE, 0u, true));
+            appendU64(vif1, 0ull);
+            for (uint8_t m : {0xB1u, 0xB2u})
+            {
+                appendU64(vif1, m);
+                appendU64(vif1, 0ull);
+            }
+            f.mem.processVIF1Data(vif1.data(), static_cast<uint32_t>(vif1.size()));
+            t.IsTrue(f.order == std::vector<uint8_t>({0x31u, 0xB1u}), "PATH2 owns the GIF until its IMAGE ends");
+            // VIF1 transfer 2: the rest of the IMAGE, then the VIF1 goes idle and T2 follows.
+            std::vector<uint8_t> vif2;
+            for (uint8_t m : {0xB3u, 0xB4u})
+            {
+                appendU64(vif2, m);
+                appendU64(vif2, 0ull);
+            }
+            f.mem.processVIF1Data(vif2.data(), static_cast<uint32_t>(vif2.size()));
+            t.IsTrue(f.order == std::vector<uint8_t>({0x31u, 0xB1u, 0xB3u, 0x32u}),
+                     "PATH3 resumes only after the PATH2 IMAGE completed");
+            ps2gif::setLegacyOverride(-1);
         });
 
         tc.Run("VIF DIRECTHL stalls behind queued PATH3 IMAGE packets", [](TestCase &t)

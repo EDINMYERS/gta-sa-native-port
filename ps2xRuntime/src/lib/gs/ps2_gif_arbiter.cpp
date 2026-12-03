@@ -1,5 +1,7 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
+#include "ps2_gif_path3.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,13 +45,14 @@ void GifArbiter::drain()
     if (!m_processFn)
         return;
 
-    // Packets reach this queue in the order the emulated DMA/VIF/VU produced them; the sort below moves later
-    // PATH1/PATH2 packets ahead of earlier queued PATH3 ones (e.g. GIF DMA queued by processPendingTransfers
-    // with drain=false, then the first VIF1 XGKICK/DIRECT drains the queue). A draw can then run before the
-    // texture upload that preceded it. Diagnostics / A-B:
-    //   PS2X_GIF_ARBITER_FIFO=1   keep submission order (no priority sort)
+    // Packets reach this queue in the order the GIF grants them: PS2Memory holds PATH3 packets back while
+    // PATH3 is masked and grants them packet by packet (ps2_gif_path3.h), so the queue is forwarded in
+    // submission order. Only the legacy model (PS2X_GIF_ARBITER_LEGACY=1) sorts by path priority, which
+    // moves later PATH1/PATH2 packets ahead of earlier queued PATH3 ones. Diagnostics / A-B:
+    //   PS2X_GIF_ARBITER_FIFO=1   legacy model without the priority sort
     //   PS2X_GIF_ARBITER_STATS=1  print how many drains reordered packets
-    static const bool fifo = [] { const char *v = std::getenv("PS2X_GIF_ARBITER_FIFO"); return v && v[0] == '1'; }();
+    static const bool fifoEnv = [] { const char *v = std::getenv("PS2X_GIF_ARBITER_FIFO"); return v && v[0] == '1'; }();
+    const bool fifo = fifoEnv || !ps2gif::legacyArbiter();
     static const bool stats = std::getenv("PS2X_GIF_ARBITER_STATS") != nullptr;
     static uint64_t drains = 0u, reorderedDrains = 0u, movedPackets = 0u;
     std::vector<uint32_t> before;
@@ -110,4 +113,127 @@ void GifArbiter::drain()
 uint8_t GifArbiter::pathPriority(GifPathId id)
 {
     return static_cast<uint8_t>(id);
+}
+
+namespace
+{
+    std::atomic<int> g_legacyOverride{-1};
+
+    // Bytes taken by the GIFtag at data plus its data; *complete is false when the data runs past remaining.
+    uint32_t gifTagSpan(const uint8_t *data, uint32_t remaining, bool *eop, bool *complete)
+    {
+        uint64_t tagLo = 0;
+        std::memcpy(&tagLo, data, sizeof(tagLo));
+        const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+        const uint32_t flg = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
+        uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+        if (nreg == 0u)
+            nreg = 16u;
+        uint64_t dataQw = 0u;
+        if (flg == 0u)
+            dataQw = static_cast<uint64_t>(nloop) * nreg;
+        else if (flg == 1u)
+            dataQw = (static_cast<uint64_t>(nloop) * nreg + 1u) / 2u;
+        else
+            dataQw = nloop;
+        *eop = ((tagLo >> 15) & 1u) != 0u;
+        const uint64_t span = 16u + dataQw * 16u;
+        *complete = span <= remaining;
+        return *complete ? static_cast<uint32_t>(span) : remaining;
+    }
+}
+
+bool ps2gif::legacyArbiter()
+{
+    const int ov = g_legacyOverride.load(std::memory_order_relaxed);
+    if (ov >= 0)
+        return ov != 0;
+    static const bool env = [] { const char *v = std::getenv("PS2X_GIF_ARBITER_LEGACY"); return v && v[0] == '1'; }();
+    return env;
+}
+
+void ps2gif::setLegacyOverride(int value)
+{
+    g_legacyOverride.store(value < 0 ? -1 : (value != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+void ps2gif::splitPackets(const uint8_t *data, uint32_t sizeBytes, std::vector<std::vector<uint8_t>> &out)
+{
+    if (!data)
+        return;
+    sizeBytes &= ~15u;
+    uint32_t start = 0u;
+    uint32_t pos = 0u;
+    while (pos + 16u <= sizeBytes)
+    {
+        bool eop = false;
+        bool complete = false;
+        pos += gifTagSpan(data + pos, sizeBytes - pos, &eop, &complete);
+        if (!complete)
+            break;
+        if (eop)
+        {
+            out.emplace_back(data + start, data + pos);
+            start = pos;
+        }
+    }
+    if (start < sizeBytes)
+        out.emplace_back(data + start, data + sizeBytes);
+}
+
+bool ps2gif::endsAtPacketBoundary(const uint8_t *data, uint32_t sizeBytes)
+{
+    if (!data || sizeBytes < 16u)
+        return false;
+    sizeBytes &= ~15u;
+    uint32_t pos = 0u;
+    bool lastEop = false;
+    while (pos + 16u <= sizeBytes)
+    {
+        bool complete = false;
+        pos += gifTagSpan(data + pos, sizeBytes - pos, &lastEop, &complete);
+        if (!complete)
+            return false;
+    }
+    return lastEop;
+}
+
+void ps2gif::noteGrant(uint32_t packets, uint32_t reason)
+{
+    static const bool stats = [] { const char *v = std::getenv("PS2X_GIF_PATH3_STATS"); return v && v[0] == '1'; }();
+    if (!stats || reason >= kGrantReasonCount || packets == 0u)
+        return;
+    static uint64_t grants[kGrantReasonCount] = {};
+    static uint64_t packetCounts[kGrantReasonCount] = {};
+    static uint64_t events = 0u;
+    ++grants[reason];
+    packetCounts[reason] += packets;
+    if ((++events % 5000u) == 0u)
+        std::fprintf(stderr,
+                     "[gif:path3] grants/packets unmask=%llu/%llu afterP12=%llu/%llu flusha=%llu/%llu vifIdle=%llu/%llu kick=%llu/%llu\n",
+                     (unsigned long long)grants[0], (unsigned long long)packetCounts[0],
+                     (unsigned long long)grants[1], (unsigned long long)packetCounts[1],
+                     (unsigned long long)grants[2], (unsigned long long)packetCounts[2],
+                     (unsigned long long)grants[3], (unsigned long long)packetCounts[3],
+                     (unsigned long long)grants[4], (unsigned long long)packetCounts[4]);
+}
+
+uint32_t ps2gif::grantPackets(std::vector<std::vector<uint8_t>> &fifo, GifArbiter *arbiter,
+                              const std::function<void(const uint8_t *, uint32_t)> &callback, uint32_t maxPackets,
+                              uint32_t reason)
+{
+    const size_t count = std::min<size_t>(fifo.size(), maxPackets);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const std::vector<uint8_t> &packet = fifo[i];
+        if (packet.size() < 16u)
+            continue;
+        if (arbiter)
+            arbiter->submit(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()), false);
+        else if (callback)
+            callback(packet.data(), static_cast<uint32_t>(packet.size()));
+    }
+    fifo.erase(fifo.begin(), fifo.begin() + static_cast<std::ptrdiff_t>(count));
+    noteGrant(static_cast<uint32_t>(count), reason);
+    return static_cast<uint32_t>(count);
 }

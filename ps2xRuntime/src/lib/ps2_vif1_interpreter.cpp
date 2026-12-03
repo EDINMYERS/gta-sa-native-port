@@ -1,6 +1,7 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
 #include "ps2_log.h"
+#include "gs/ps2_gif_path3.h"
 #include <atomic>
 #include <cstring>
 
@@ -424,7 +425,21 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             const bool wasMasked = m_path3Masked;
             m_path3Masked = (imm & 0x8000u) != 0u;
             if (wasMasked && !m_path3Masked)
-                flushMaskedPath3Packets();
+            {
+                if (ps2gif::legacyArbiter())
+                {
+                    flushMaskedPath3Packets();
+                }
+                else if (!m_path3MaskedFifo.empty())
+                {
+                    // PATH3 was waiting with data: it takes the GIF at once and the next VIF1 commands run
+                    // while that packet transfers, so one packet goes now. A later MSKPATH3 1 stops PATH3 at
+                    // the end of it; PATH1/PATH2 packets, FLUSHA or the end of the transfer let more through.
+                    ps2gif::grantPackets(m_path3MaskedFifo, m_gifArbiter, m_gifPacketCallback, 1u, ps2gif::kGrantUnmask);
+                    if (m_gifArbiter)
+                        m_gifArbiter->drain();
+                }
+            }
             continue;
         }
         else if (opcode == VIF_MARK)
@@ -435,6 +450,14 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
         {
+            // FLUSHA also waits until PATH3 has nothing left to send; a masked PATH3 only finishes the
+            // packet it already started (already queued ahead of anything later).
+            if (opcode == VIF_FLUSHA && !m_path3Masked && !m_path3MaskedFifo.empty() && !ps2gif::legacyArbiter())
+            {
+                ps2gif::grantPackets(m_path3MaskedFifo, m_gifArbiter, m_gifPacketCallback, UINT32_MAX, ps2gif::kGrantFlusha);
+                if (m_gifArbiter)
+                    m_gifArbiter->drain();
+            }
             continue;
         }
         else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF)
@@ -823,4 +846,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             continue;
         }
     }
+
+    // The VIF1 transfer is done and time passes: an unmasked PATH3 sends everything it still holds.
+    // (Not while a DIRECT IMAGE still waits for the rest of its data: PATH2 keeps the GIF until its EOP.)
+    if (!ps2gif::legacyArbiter() && m_vif1PendingPath2ImageQwc == 0u)
+        flushMaskedPath3Packets();
 }
