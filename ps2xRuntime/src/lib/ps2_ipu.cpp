@@ -250,50 +250,9 @@ namespace
         return static_cast<uint8_t>(std::clamp(value, 0, 255));
     }
 
-    // The output queue is a deque of bytes (MSVC stores it in 16-byte blocks). Copy whole runs that
-    // turn out to be contiguous with memcpy instead of going through the iterator byte by byte.
-    void appendBytes(std::deque<uint8_t> &queue, const uint8_t *source, size_t count)
+    void appendBytes(std::vector<uint8_t> &queue, const uint8_t *source, size_t count)
     {
-        const size_t old = queue.size();
-        queue.resize(old + count);
-        auto it = queue.begin() + static_cast<std::ptrdiff_t>(old);
-        size_t done = 0;
-        while (done < count)
-        {
-            const size_t run = std::min<size_t>(16u, count - done);
-            uint8_t *first = &*it;
-            if (run > 1u && &*(it + static_cast<std::ptrdiff_t>(run - 1u)) == first + (run - 1u))
-            {
-                std::memcpy(first, source + done, run);
-                it += static_cast<std::ptrdiff_t>(run);
-                done += run;
-            }
-            else
-            {
-                *it++ = source[done++];
-            }
-        }
-    }
-
-    void copyBytes(const std::deque<uint8_t> &queue, uint8_t *destination, size_t count)
-    {
-        auto it = queue.begin();
-        size_t done = 0;
-        while (done < count)
-        {
-            const size_t run = std::min<size_t>(16u, count - done);
-            const uint8_t *first = &*it;
-            if (run > 1u && &*(it + static_cast<std::ptrdiff_t>(run - 1u)) == first + (run - 1u))
-            {
-                std::memcpy(destination + done, first, run);
-                it += static_cast<std::ptrdiff_t>(run);
-                done += run;
-            }
-            else
-            {
-                destination[done++] = *it++;
-            }
-        }
+        queue.insert(queue.end(), source, source + count);
     }
 
     // Integer 8x8 IDCT (Chen-Wang, as in the ISO/IEC 13818-4 reference decoder). The IPU is only
@@ -525,6 +484,7 @@ void Ps2Ipu::reset()
     m_dmaInput.clear();
     m_dmaCursor = 0;
     m_output.clear();
+    m_outputRead = 0;
     m_releasedBytes = 0;
     m_releaseCycles = 0;
     m_intraMatrix.fill(16u);
@@ -611,7 +571,7 @@ void Ps2Ipu::writeInputFifo(const uint8_t *quadword)
 
 void Ps2Ipu::advance(uint64_t eeCycles)
 {
-    if (m_releasedBytes >= m_output.size())
+    if (m_releasedBytes >= pendingOutputBytes())
     {
         m_releaseCycles = 0;
         return;
@@ -622,7 +582,7 @@ void Ps2Ipu::advance(uint64_t eeCycles)
     if (m_releaseCycles < kEeCyclesPerMacroblock)
         return;
     m_releaseCycles = 0;
-    m_releasedBytes = m_output.size();
+    m_releasedBytes = pendingOutputBytes();
 }
 
 bool Ps2Ipu::readOutputFifo(uint8_t *quadword)
@@ -662,15 +622,27 @@ void Ps2Ipu::inputAvailable()
 size_t Ps2Ipu::takeOutput(uint8_t *destination, size_t maxBytes)
 {
     const size_t count = std::min(maxBytes, outputBytes());
-    copyBytes(m_output, destination, count);
-    m_output.erase(m_output.begin(), m_output.begin() + static_cast<std::ptrdiff_t>(count));
+    if (count != 0u)
+        std::memcpy(destination, m_output.data() + m_outputRead, count);
+    m_outputRead += count;
+    if (m_outputRead == m_output.size())
+    {
+        m_output.clear();
+        m_outputRead = 0;
+    }
+    else if (m_outputRead >= 64u * 1024u && m_outputRead * 2u >= m_output.size())
+    {
+        // Drop the consumed prefix: at least half the buffer goes, so this stays amortised O(1) per byte.
+        m_output.erase(m_output.begin(), m_output.begin() + static_cast<std::ptrdiff_t>(m_outputRead));
+        m_outputRead = 0;
+    }
     m_releasedBytes -= count;
     return count;
 }
 
 Ps2Ipu::Snapshot Ps2Ipu::snapshot() const
 {
-    return Snapshot{m_bitPos, m_dcPred, m_quantizerScale, m_output.size()};
+    return Snapshot{m_bitPos, m_dcPred, m_quantizerScale, pendingOutputBytes()};
 }
 
 void Ps2Ipu::restore(const Snapshot &state)
@@ -679,8 +651,8 @@ void Ps2Ipu::restore(const Snapshot &state)
     m_bitPos = state.bitPos;
     m_dcPred = state.dcPred;
     m_quantizerScale = state.quantizerScale;
-    m_output.resize(state.outputSize);
-    m_releasedBytes = std::min(m_releasedBytes, m_output.size());
+    m_output.resize(m_outputRead + state.outputSize);
+    m_releasedBytes = std::min(m_releasedBytes, pendingOutputBytes());
 }
 
 void Ps2Ipu::runCommand()

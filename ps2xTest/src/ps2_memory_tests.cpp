@@ -1324,6 +1324,66 @@ void register_ps2_memory_tests()
             t.Equals(ipu.readRegister(Ps2Ipu::kRegCtrl) & 0x80000000u, 0u, "BUSY should clear once 8 quadwords remain");
         });
 
+        tc.Run("IPU output queue keeps order across partial drains and compaction", [](TestCase &t)
+        {
+            // The output queue is a vector plus read index that compacts after 64 KiB: drain 100 KiB of CSC
+            // output in odd-sized pieces with a second CSC queued in the middle; every byte must come back in order.
+            std::vector<std::pair<uint32_t, uint32_t>> fields;
+            for (int i = 0; i < 384; ++i)
+                fields.push_back({static_cast<uint32_t>(i & 0xFF), 8u});
+            std::vector<uint8_t> one = packIpuBits(fields);
+            one.resize(384u); // exactly one macroblock of RAW8 input (packIpuBits pads an extra quadword)
+
+            Ps2Ipu ref;
+            ref.feedDmaInput(one.data(), one.size());
+            ref.writeRegister(Ps2Ipu::kRegCmd, 0x70000001u); // CSC, one macroblock, RGB32
+            ref.advance(1u << 20);
+            std::vector<uint8_t> block(1024u);
+            t.Equals(ref.takeOutput(block.data(), block.size()), static_cast<size_t>(1024u), "reference macroblock size");
+
+            Ps2Ipu ipu;
+            auto runCsc = [&](uint32_t macroblocks)
+            {
+                for (uint32_t i = 0; i < macroblocks; ++i)
+                    ipu.feedDmaInput(one.data(), one.size());
+                ipu.writeRegister(Ps2Ipu::kRegCmd, 0x70000000u | macroblocks);
+                ipu.advance(1u << 20);
+            };
+            runCsc(100u);
+            t.Equals(ipu.outputBytes(), static_cast<size_t>(100u * 1024u), "100 macroblocks pending");
+            (void)ipu.readRegister(Ps2Ipu::kRegTop); // BSTOP snapshot/restore must not disturb the queue
+            t.Equals(ipu.outputBytes(), static_cast<size_t>(100u * 1024u), "BSTOP read keeps the output");
+
+            std::vector<uint8_t> drained;
+            std::vector<uint8_t> piece(1000u);
+            bool queuedSecond = false;
+            while (true)
+            {
+                const size_t got = ipu.takeOutput(piece.data(), piece.size());
+                if (got == 0u)
+                    break;
+                drained.insert(drained.end(), piece.begin(), piece.begin() + static_cast<std::ptrdiff_t>(got));
+                if (!queuedSecond && drained.size() >= 70000u)
+                {
+                    queuedSecond = true;
+                    runCsc(10u);
+                }
+            }
+            t.Equals(drained.size(), static_cast<size_t>(110u * 1024u), "all output should be drained");
+            size_t firstDiff = drained.size();
+            for (size_t i = 0; i < drained.size(); ++i)
+            {
+                if (drained[i] != block[i % 1024u])
+                {
+                    firstDiff = i;
+                    break;
+                }
+            }
+            t.Equals(firstDiff, drained.size(), "every macroblock should match the reference, in order; first mismatch at byte " + std::to_string(firstDiff) +
+                         (firstDiff < drained.size() ? " got " + std::to_string(drained[firstDiff]) + " want " + std::to_string(block[firstDiff % 1024u]) : std::string()));
+            t.IsFalse(ipu.busy(), "IPU idle once drained");
+        });
+
         tc.Run("IPU_CTRL.OFC counts only output that OUT_FIFO reads can return", [](TestCase &t)
         {
             // Sofdec drains CSC output with lq from OUT_FIFO after checking OFC; a count ahead of the data reads zeros.
