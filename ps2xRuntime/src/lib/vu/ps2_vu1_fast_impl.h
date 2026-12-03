@@ -39,6 +39,11 @@
 #define VU_INLINE inline __attribute__((always_inline))
 #endif
 #define VU_INLINE_FMAC inline
+#if defined(_MSC_VER)
+#define VU_NOINLINE __declspec(noinline)
+#else
+#define VU_NOINLINE __attribute__((noinline))
+#endif
 
 namespace ps2vu
 {
@@ -1792,6 +1797,14 @@ struct ps2vu::FastVu::Impl
     template <int AR = -1, int O2 = -1>
     VU_INLINE_FMAC void execFmac(const DPair &d)
     {
+        execFmacBody<AR, O2>(d);
+    }
+
+    // Inline part of execFmac (the AOT code calls it directly so it is always inlined there); the rare
+    // exact-flags path is out of line.
+    template <int AR = -1, int O2 = -1>
+    VU_INLINE void execFmacBody(const DPair &d)
+    {
         const uint8_t arith = AR >= 0 ? static_cast<uint8_t>(AR) : d.uArith;
         const uint8_t op2 = O2 >= 0 ? static_cast<uint8_t>(O2) : d.uOp2;
         const __m128 vs = normPs(_mm_load_ps(vf[d.uFs]));
@@ -1879,6 +1892,15 @@ struct ps2vu::FastVu::Impl
             }
         }
 
+        fmacExact<AR>(d, left, right, a, r);
+    }
+
+    template <int AR = -1>
+    VU_NOINLINE void fmacExact(const DPair &d, __m128 left, __m128 right, __m128 a, __m128 r)
+    {
+        const uint8_t arith = AR >= 0 ? static_cast<uint8_t>(AR) : d.uArith;
+        const bool cross = arith == AR_OPMSUB || arith == AR_OPMULA;
+        const uint32_t destC = d.uDestC;
         alignas(16) float res[4];
         _mm_store_ps(res, r);
         ExactFlags ef{};

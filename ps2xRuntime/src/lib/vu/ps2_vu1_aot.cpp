@@ -172,6 +172,8 @@ namespace
         default:
             break;
         }
+        if (uk == UK_FMAC) // execUpper's FMAC case, with the inline part forced inline
+            return fmt("im.execFmacBody<%d, %d>(%s);", ar, o2, dn.c_str());
         return fmt("im.execUpper<%d, %d, %d>(%s);", uk, ar, o2, dn.c_str());
     }
 
