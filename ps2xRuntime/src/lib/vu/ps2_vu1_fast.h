@@ -28,13 +28,18 @@ namespace ps2vu
     {
         Default = -1,
         Reference = 0,
-        Fast = 1
+        Fast = 1,
+        Trace = 2
     };
 
-    // PS2X_VU1_ENGINE=ref selects the reference interpreter; anything else (or unset) the fast one.
-    // The override (tests, replay tool) wins over the environment. Process-wide.
+    // PS2X_VU1_ENGINE=ref selects the reference interpreter, =trace the trace engine (the fast engine
+    // plus cached per-block schedules, see "trace engine" in ps2_vu1_fast.cpp), and anything else
+    // (unset, or =fast) the per-pair fast interpreter. The override (tests, replay tool) wins over the
+    // environment. Process-wide.
     void setEngineOverride(Engine engine);
+    // True for Fast and Trace (both run in FastVu).
     bool fastEngineSelected();
+    bool traceEngineSelected();
 
     // PS2X_VU1_FAST=1: cheaper XGKICK timing in the fast engine (the whole PATH1 packet is copied and
     // sent when XGKICK issues instead of one qword per two cycles). -1 restores the environment value.

@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include <utility>
 
 #if defined(USE_SSE2NEON)
 #include "sse2neon.h"
@@ -33,6 +34,7 @@
 #else
 #define VU_INLINE inline __attribute__((always_inline))
 #endif
+#define VU_INLINE_FMAC inline
 
 namespace ps2vu
 {
@@ -41,16 +43,28 @@ namespace ps2vu
         std::atomic<int> g_engineOverride{static_cast<int>(Engine::Default)};
         std::atomic<int> g_instantOverride{-1};
 
-        bool envFastEngine()
+        Engine envEngine()
         {
-            static const bool fast = []()
+            static const Engine engine = []()
             {
                 const char *v = std::getenv("PS2X_VU1_ENGINE");
                 if (!v || !*v)
-                    return true;
-                return !(v[0] == 'r' || v[0] == 'R' || v[0] == '0');
+                    return Engine::Fast;
+                if (v[0] == 'r' || v[0] == 'R' || v[0] == '0')
+                    return Engine::Reference;
+                if (v[0] == 't' || v[0] == 'T' || v[0] == '2')
+                    return Engine::Trace;
+                return Engine::Fast;
             }();
-            return fast;
+            return engine;
+        }
+
+        Engine selectedEngine()
+        {
+            const int o = g_engineOverride.load(std::memory_order_relaxed);
+            if (o >= 0)
+                return static_cast<Engine>(o);
+            return envEngine();
         }
 
         bool envInstantXgkick()
@@ -66,13 +80,9 @@ namespace ps2vu
 
     void setEngineOverride(Engine engine) { g_engineOverride.store(static_cast<int>(engine), std::memory_order_relaxed); }
 
-    bool fastEngineSelected()
-    {
-        const int o = g_engineOverride.load(std::memory_order_relaxed);
-        if (o >= 0)
-            return o == static_cast<int>(Engine::Fast);
-        return envFastEngine();
-    }
+    bool fastEngineSelected() { return selectedEngine() != Engine::Reference; }
+
+    bool traceEngineSelected() { return selectedEngine() == Engine::Trace; }
 
     void setInstantXgkickOverride(int value) { g_instantOverride.store(value, std::memory_order_relaxed); }
 
@@ -98,6 +108,13 @@ namespace
     constexpr uint64_t kNever = ~0ull;
 
     constexpr uint8_t laneBit(uint32_t c) { return static_cast<uint8_t>(8u >> c); }
+
+    // Component bit mask (bit c = component c) -> per-component all-ones mask.
+    alignas(16) constexpr uint32_t kCompMask[16][4] = {
+        {0, 0, 0, 0}, {~0u, 0, 0, 0}, {0, ~0u, 0, 0}, {~0u, ~0u, 0, 0},
+        {0, 0, ~0u, 0}, {~0u, 0, ~0u, 0}, {0, ~0u, ~0u, 0}, {~0u, ~0u, ~0u, 0},
+        {0, 0, 0, ~0u}, {~0u, 0, 0, ~0u}, {0, ~0u, 0, ~0u}, {~0u, ~0u, 0, ~0u},
+        {0, 0, ~0u, ~0u}, {~0u, 0, ~0u, ~0u}, {0, ~0u, ~0u, ~0u}, {~0u, ~0u, ~0u, ~0u}};
 
     // 4-bit reverse: lane bits (x=8..w=1) <-> component bits (x=1..w=8).
     constexpr uint8_t kRev4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
@@ -818,6 +835,145 @@ struct ps2vu::FastVu::Impl
 
     explicit Impl(bool vu1Unit) : vu1(vu1Unit), kickPacket(kKickBuffer) {}
 
+    // ---- trace engine types (see "trace engine" below) ----
+    static constexpr uint16_t kNoFlag = 0xFFFFu;
+    static constexpr uint16_t kNoSlot = 0xFFFFu;
+    static constexpr uint32_t kMaxBlockPairs = 256u;
+    static constexpr uint32_t kMaxVariants = 16u;
+    static constexpr uint32_t kMaxBlocksPerPc = 8u;
+    static constexpr uint32_t kKeyMax = 128u;
+    static constexpr uint32_t kMaxBlockCycles = 60000u;
+
+    enum TOpKind : uint8_t
+    {
+        TO_FLAG,
+        TO_Q,
+        TO_P,
+        TO_STORE,
+        TO_VF,
+        TO_VF_ALL,
+        TO_VI,
+        TO_ACC,
+        TO_KICKCHECK,
+        TO_KICKFAIL, // after an XGKICK: leave if the new transfer is predicted to fail
+        TO_PAIR,
+        TO_END
+    };
+    struct TOp
+    {
+        uint8_t kind, reg, mask, pad;
+        uint16_t slot, aux;
+    };
+    using ExecFn = void (*)(Impl &, const DPair &);
+    // Commits run before a pair (or at the block end): flags fBegin..+fN, then Q, then commits[cBegin..]
+    // as pN P, stN stores, vfN VF, viN VI, accN ACC.
+    struct TGroup
+    {
+        uint16_t fBegin;
+        uint8_t fN, pN, stN, vfN, viN, accN;
+        uint16_t qSlot;
+        uint32_t cBegin;
+    };
+    struct TCommit
+    {
+        uint16_t slot;
+        uint8_t reg, mask;
+        uint32_t aux;
+    };
+    enum : uint16_t
+    {
+        TF_CYC = 1,  // XGKICK: needs the cycle counter
+        TF_PC = 2,   // branch: needs state.pc
+        TF_EBIT = 4, // sets state.ebit
+        TF_VI_NOW = 8,   // VI write (latency 1) goes to vi[] at issue
+        TF_ACC_NOW = 16, // ACC write goes to acc at issue
+        // Committed at issue because nothing can observe the difference (see compileVariant):
+        TF_UPF_NOW = 32,  // the upper flag entry
+        TF_LOF_NOW = 64,  // the lower flag entry (FCSET)
+        TF_UPV_NOW = 128, // the upper VF write
+        TF_LOV_NOW = 256, // the lower VF write
+        TF_PRE = 512,     // pre group is not empty
+    };
+    struct TPair
+    {
+        ExecFn up, lo; // execUpper/execLower specialised for the pair (null: nothing to do)
+        TGroup pre;
+        const DPair *d;
+        float *upPtr, *loPtr; // upOut/loOut
+        uint32_t t;           // issue cycle, relative to the block entry
+        uint32_t pc;
+        uint16_t upSlot, loSlot, viSlot, stSlot, sSlot;
+        uint16_t upFlag, loFlag;
+        uint16_t fl; // TF_*
+    };
+    enum TPendCat : uint8_t
+    {
+        TP_FLAG,
+        TP_Q,
+        TP_P,
+        TP_VF,
+        TP_VI
+    };
+    struct TPend
+    {
+        uint8_t cat, reg, lanes, idx;
+        uint16_t slot;
+        uint32_t ready; // relative
+        int32_t issue;  // relative (flags)
+    };
+    struct TBlock;
+    struct TVariant;
+    struct TLink
+    {
+        uint32_t pc;
+        TBlock *block;
+        TVariant *v;
+    };
+    struct TExit
+    {
+        static constexpr uint32_t kLinks = 2u;
+        uint32_t cycle; // relative cycle the engine is left at
+        uint32_t pc;    // state.pc there
+        bool branchEnd; // after a delay slot: a taken branch overrides pc
+        uint32_t pendBegin, pendEnd;
+        uint32_t ghost, efuRes; // relative
+        uint32_t pairs, stall;
+        bool programEnd;
+        uint32_t nLinks;
+        TLink links[kLinks]; // blocks this exit continued into (TO_END exits)
+    };
+    struct TVariant
+    {
+        uint8_t key[kKeyMax];
+        uint32_t keyLen = 0;
+        std::vector<TOp> ops;
+        std::vector<TPair> pairs;
+        std::vector<TPend> pend;
+        std::vector<TExit> exits;
+        std::vector<TCommit> commits;
+        TGroup endPre{};
+        uint32_t lastIssue = 0;
+        bool kickAtStart = false;
+        bool simple = false; // ops are the pairs in order, then TO_END
+    };
+    struct TBlock
+    {
+        uint32_t pc = 0, codeSize = 0;
+        std::vector<uint32_t> examPc; // every pair the shape depends on
+        std::vector<uint64_t> examRaw;
+        std::vector<DPair> dec; // the pairs of the block
+        std::vector<uint32_t> pcs;
+        bool programEnd = false;
+        uint64_t lastUse = 0;
+        std::vector<std::unique_ptr<TVariant>> variants;
+    };
+    struct TPcSlot
+    {
+        uint32_t gen = 0;
+        TBlock *cur = nullptr;
+        std::vector<std::unique_ptr<TBlock>> all;
+    };
+
     const bool vu1;
     std::vector<DPair> decoded;
 
@@ -940,6 +1096,25 @@ struct ps2vu::FastVu::Impl
         return &e;
     }
 
+    // Flag entries of the current pair. In trace mode they go to the slots the block schedule assigned.
+    FlagEntry *upperFlag()
+    {
+        if (!compiled)
+            return pushFlag();
+        FlagEntry &e = tf[cp->upFlag];
+        e = {};
+        return &e;
+    }
+
+    FlagEntry *lowerFlag()
+    {
+        if (!compiled)
+            return pushFlag();
+        FlagEntry &e = tf[cp->loFlag];
+        e = {};
+        return &e;
+    }
+
     void queueVf(uint8_t reg, uint8_t lanes, const float value[4])
     {
         if (reg == 0u || lanes == 0u)
@@ -998,6 +1173,23 @@ struct ps2vu::FastVu::Impl
 
     void queueStore(uint32_t address, const uint32_t words[4], uint8_t lanes)
     {
+        if (compiled)
+        {
+            // Trace mode: the store reaches memory at t+1, before any later pair issues, so it is
+            // written now, after the PATH1 transfer has been advanced to t (as at the t+1 commit).
+            if (kickActive)
+                catchUpKick(cyc);
+            if (data && address + 16u <= dataSize)
+            {
+                uint32_t old[4];
+                std::memcpy(old, data + address, 16);
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (lanes & laneBit(c))
+                        old[c] = words[c];
+                std::memcpy(data + address, old, 16);
+            }
+            return;
+        }
         if (storeCount >= kStoreCap)
         {
             reportReserved(false, 0xFFFFFFFCu);
@@ -1014,6 +1206,13 @@ struct ps2vu::FastVu::Impl
 
     void queueQ(float value, uint32_t latency, uint32_t statusDi)
     {
+        if (compiled)
+        {
+            Scalar &s = ts[cp->sSlot];
+            s.value = normalizeResult(value);
+            s.statusDi = statusDi & 0x30u;
+            return;
+        }
         fdiv.valid = true;
         fdiv.ready = cyc + latency;
         fdiv.value = normalizeResult(value);
@@ -1024,6 +1223,11 @@ struct ps2vu::FastVu::Impl
     void queueP(float value, uint32_t latency)
     {
         value = normalizeResult(value);
+        if (compiled)
+        {
+            ts[cp->sSlot].value = value;
+            return;
+        }
         for (Scalar &e : efu)
         {
             if (!e.valid)
@@ -1041,13 +1245,16 @@ struct ps2vu::FastVu::Impl
 
     void queueFsset(uint32_t imm)
     {
+        // In trace mode the queue holds no entries; the only same-cycle entry is this pair's upper one.
+        if (compiled && cp->upFlag != kNoFlag)
+            tf[cp->upFlag].wStatus = false;
         for (uint32_t k = 0; k < flagCount; ++k)
         {
             FlagEntry &e = flags[(flagHead + k) % kFlagCap];
             if (e.issue == cyc)
                 e.wStatus = false;
         }
-        FlagEntry *e = pushFlag();
+        FlagEntry *e = lowerFlag();
         if (!e)
         {
             reportReserved(false, 0xFFFFFFFEu);
@@ -1060,7 +1267,7 @@ struct ps2vu::FastVu::Impl
     void queueClip(uint32_t clipFlags)
     {
         workingClip = ((workingClip << 6) | (clipFlags & 0x3Fu)) & 0xFFFFFFu;
-        FlagEntry *e = pushFlag();
+        FlagEntry *e = upperFlag();
         if (!e)
         {
             reportReserved(true, 0xFFFFFFFDu);
@@ -1073,13 +1280,15 @@ struct ps2vu::FastVu::Impl
     void queueFcset(uint32_t value)
     {
         workingClip = value & 0xFFFFFFu;
+        if (compiled && cp->upFlag != kNoFlag)
+            tf[cp->upFlag].wClip = false;
         for (uint32_t k = 0; k < flagCount; ++k)
         {
             FlagEntry &e = flags[(flagHead + k) % kFlagCap];
             if (e.issue == cyc)
                 e.wClip = false;
         }
-        FlagEntry *e = pushFlag();
+        FlagEntry *e = lowerFlag();
         if (!e)
         {
             reportReserved(false, 0xFFFFFFFAu);
@@ -1300,6 +1509,61 @@ struct ps2vu::FastVu::Impl
         }
     }
 
+    // The cycle at which progressKick will stop the unit on a malformed PATH1 packet (a tag larger
+    // than the kick buffer), assuming VU memory does not change meanwhile; kNever if it will not.
+    // `last` is the last cycle progressKick has run for. Used so a block is never entered (and is
+    // left after an XGKICK) when the stop would fall inside it: the interpreter stops right there.
+    uint64_t kickFailCycle(uint64_t last) const
+    {
+        if (!kickActive || !data || dataSize == 0u)
+            return kNever;
+        uint32_t off = kickCopied, tagEnd = kickTagEnd;
+        bool eop = kickEop;
+        uint64_t j = 0; // qwords copied from `last` on
+        for (;;)
+        {
+            if (tagEnd != 0u)
+            {
+                if (eop)
+                    return kNever;
+                j += (tagEnd - off) / 16u;
+                off = tagEnd;
+                tagEnd = 0u;
+            }
+            if (off > kKickBuffer - 16u)
+                break;
+            uint64_t tagLo = 0;
+            for (uint32_t i = 0; i < 8u; ++i)
+                tagLo |= static_cast<uint64_t>(data[(kickSource + off + i) % dataSize]) << (8u * i);
+            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+            const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
+            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+            if (nreg == 0u)
+                nreg = 16u;
+            uint64_t tagBytes = 16u;
+            if (format == 0u)
+                tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
+            else if (format == 1u)
+                tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
+            else
+                tagBytes += static_cast<uint64_t>(nloop) * 16u;
+            if (tagBytes > kKickBuffer - off)
+                break;
+            tagEnd = off + static_cast<uint32_t>(tagBytes);
+            eop = ((tagLo >> 15) & 1u) != 0u;
+            ++j; // the tag qword
+            off += 16u;
+            if (off >= tagEnd)
+            {
+                if (eop)
+                    return kNever;
+                tagEnd = 0u;
+            }
+        }
+        // qword j is copied at cycle last + (2 - credit) + 2j
+        return last + (2u - kickCredit) + 2u * j;
+    }
+
     void startKick(uint32_t qwordAddress)
     {
         if (!vu1 || !data || dataSize < 16u)
@@ -1309,6 +1573,9 @@ struct ps2vu::FastVu::Impl
         kickEop = false;
         kickActive = true;
         kickCredit = 1u;
+        kickSync = cyc;
+        if (compiled)
+            kickFailAt = kickFailCycle(cyc);
         if (instantKick)
         {
             // PS2X_VU1_FAST: transfer the whole packet now.
@@ -1436,28 +1703,33 @@ struct ps2vu::FastVu::Impl
     // Pending results of the pair, queued after the lower instruction ran on pre-pair state.
     alignas(16) float upRes[4]{};
     alignas(16) float loRes[4]{};
+    float *upOut = upRes; // where the results go (trace slots in trace mode)
+    float *loOut = loRes;
     int32_t viNew = 0;
 
+    template <int UK = -1, int AR = -1, int O2 = -1>
     VU_INLINE void execUpper(const DPair &d)
     {
-        switch (d.uKind)
+        const uint8_t arith = AR >= 0 ? static_cast<uint8_t>(AR) : d.uArith;
+        const uint8_t op2 = O2 >= 0 ? static_cast<uint8_t>(O2) : d.uOp2;
+        switch (UK >= 0 ? static_cast<uint8_t>(UK) : d.uKind)
         {
         case UK_NOP:
             return;
         case UK_FMAC:
-            execFmac(d);
+            execFmac<AR, O2>(d);
             return;
         case UK_MAXMIN:
         {
             const __m128 vs = normPs(_mm_load_ps(vf[d.uFs]));
             __m128 t;
-            if (d.uOp2 == OP2_BC)
+            if (op2 == OP2_BC)
                 t = _mm_set1_ps(normalizeOperand(vf[d.uFt][d.uBc]));
-            else if (d.uOp2 == OP2_I)
+            else if (op2 == OP2_I)
                 t = _mm_set1_ps(normalizeOperand(iReg));
             else
                 t = normPs(_mm_load_ps(vf[d.uFt]));
-            const __m128 r = d.uArith == AR_MAX ? _mm_max_ps(vs, t) : _mm_min_ps(vs, t);
+            const __m128 r = arith == AR_MAX ? _mm_max_ps(vs, t) : _mm_min_ps(vs, t);
             writeUpper(d, r);
             return;
         }
@@ -1529,17 +1801,20 @@ struct ps2vu::FastVu::Impl
                     vf[0][c] = tmp[c];
         }
         else
-            _mm_store_ps(upRes, r);
+            _mm_store_ps(upOut, r);
     }
 
     static inline __m128 shufYZXW(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)); } // [1,2,0,3]
     static inline __m128 shufZXYW(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)); } // [2,0,1,3]
 
-    void execFmac(const DPair &d)
+    template <int AR = -1, int O2 = -1>
+    VU_INLINE_FMAC void execFmac(const DPair &d)
     {
+        const uint8_t arith = AR >= 0 ? static_cast<uint8_t>(AR) : d.uArith;
+        const uint8_t op2 = O2 >= 0 ? static_cast<uint8_t>(O2) : d.uOp2;
         const __m128 vs = normPs(_mm_load_ps(vf[d.uFs]));
         __m128 t;
-        switch (d.uOp2)
+        switch (op2)
         {
         case OP2_BC: t = _mm_set1_ps(normalizeOperand(vf[d.uFt][d.uBc])); break;
         case OP2_Q: t = _mm_set1_ps(normalizeOperand(q)); break;
@@ -1547,12 +1822,12 @@ struct ps2vu::FastVu::Impl
         default: t = normPs(_mm_load_ps(vf[d.uFt])); break;
         }
         __m128 a = _mm_setzero_ps();
-        const bool usesAcc = d.uArith == AR_MADD || d.uArith == AR_MSUB || d.uArith == AR_OPMSUB;
+        const bool usesAcc = arith == AR_MADD || arith == AR_MSUB || arith == AR_OPMSUB;
         if (usesAcc)
             a = normPs(_mm_load_ps(acc));
 
         __m128 left = vs, right = t;
-        if (d.uArith == AR_OPMSUB || d.uArith == AR_OPMULA)
+        if (arith == AR_OPMSUB || arith == AR_OPMULA)
         {
             left = shufYZXW(vs);
             right = shufZXYW(t);
@@ -1560,7 +1835,7 @@ struct ps2vu::FastVu::Impl
 
         // Float result: one rounding per operation, as the scalar reference (no contraction).
         __m128 r;
-        switch (d.uArith)
+        switch (arith)
         {
         case AR_ADD: r = _mm_add_ps(vs, t); break;
         case AR_SUB: r = _mm_sub_ps(vs, t); break;
@@ -1570,7 +1845,7 @@ struct ps2vu::FastVu::Impl
         case AR_OPMSUB: r = _mm_sub_ps(a, _mm_mul_ps(left, right)); break;
         default: r = _mm_mul_ps(left, right); break; // OPMULA
         }
-        const bool cross = d.uArith == AR_OPMSUB || d.uArith == AR_OPMULA;
+        const bool cross = arith == AR_OPMSUB || arith == AR_OPMULA;
         if (cross)
             r = _mm_castsi128_ps(_mm_and_si128(_mm_castps_si128(r), _mm_set_epi32(0, -1, -1, -1)));
 
@@ -1602,7 +1877,7 @@ struct ps2vu::FastVu::Impl
                 const uint32_t sc = static_cast<uint32_t>(_mm_movemask_ps(r)) & destC;
                 if (d.uDest != 0u)
                 {
-                    FlagEntry *e = pushFlag();
+                    FlagEntry *e = upperFlag();
                     if (!e)
                         reportReserved(true, 0xFFFFFFFFu);
                     else
@@ -1615,7 +1890,7 @@ struct ps2vu::FastVu::Impl
                     }
                 }
                 if (d.uToAcc)
-                    _mm_store_ps(upRes, r);
+                    _mm_store_ps(upOut, r);
                 else
                     writeUpper(d, r);
                 return;
@@ -1632,7 +1907,7 @@ struct ps2vu::FastVu::Impl
             const __m128d slo = _mm_cvtps_pd(left), shi = _mm_cvtps_pd(_mm_movehl_ps(left, left));
             const __m128d tlo = _mm_cvtps_pd(right), thi = _mm_cvtps_pd(_mm_movehl_ps(right, right));
             __m128d elo, ehi;
-            switch (d.uArith)
+            switch (arith)
             {
             case AR_ADD: elo = _mm_add_pd(slo, tlo); ehi = _mm_add_pd(shi, thi); break;
             case AR_SUB: elo = _mm_sub_pd(slo, tlo); ehi = _mm_sub_pd(shi, thi); break;
@@ -1642,7 +1917,7 @@ struct ps2vu::FastVu::Impl
             {
                 const __m128d alo = _mm_cvtps_pd(a), ahi = _mm_cvtps_pd(_mm_movehl_ps(a, a));
                 const __m128d plo = _mm_mul_pd(slo, tlo), phi = _mm_mul_pd(shi, thi);
-                if (d.uArith == AR_MADD)
+                if (arith == AR_MADD)
                 {
                     elo = _mm_add_pd(alo, plo);
                     ehi = _mm_add_pd(ahi, phi);
@@ -1674,7 +1949,7 @@ struct ps2vu::FastVu::Impl
             {
                 long double e;
                 const long double pl = static_cast<long double>(l[c]) * static_cast<long double>(rr[c]);
-                switch (d.uArith)
+                switch (arith)
                 {
                 case AR_ADD: e = static_cast<long double>(l[c]) + static_cast<long double>(rr[c]); break;
                 case AR_SUB: e = static_cast<long double>(l[c]) - static_cast<long double>(rr[c]); break;
@@ -1725,7 +2000,7 @@ struct ps2vu::FastVu::Impl
 
         if (d.uDest != 0u)
         {
-            FlagEntry *e = pushFlag();
+            FlagEntry *e = upperFlag();
             if (!e)
                 reportReserved(true, 0xFFFFFFFFu);
             else
@@ -1740,7 +2015,7 @@ struct ps2vu::FastVu::Impl
         }
 
         if (d.uToAcc)
-            std::memcpy(upRes, res, 16);
+            std::memcpy(upOut, res, 16);
         else
             writeUpper(d, _mm_load_ps(res));
     }
@@ -1788,21 +2063,22 @@ struct ps2vu::FastVu::Impl
     void loadVf(uint32_t addr)
     {
         if (addr + 16u <= dataSize)
-            std::memcpy(loRes, data + addr, 16);
+            std::memcpy(loOut, data + addr, 16);
     }
 
     void splat(uint32_t bits)
     {
         float f;
         std::memcpy(&f, &bits, 4);
-        loRes[0] = loRes[1] = loRes[2] = loRes[3] = f;
+        loOut[0] = loOut[1] = loOut[2] = loOut[3] = f;
     }
 
+    template <int LK = -1>
     VU_INLINE void execLower(const DPair &d)
     {
         const uint32_t pc = st->pc;
         const uint32_t mask = pcMask();
-        switch (d.lKind)
+        switch (LK >= 0 ? static_cast<uint8_t>(LK) : d.lKind)
         {
         case LK_NOP: return;
         case LK_LQ: loadVf(qaddr(vi[d.lIs] + d.lImm)); return;
@@ -1873,12 +2149,12 @@ struct ps2vu::FastVu::Impl
         case LK_IADDI: viNew = static_cast<int16_t>(vi[d.lIs] + d.lImm); return;
         case LK_IAND: viNew = vi[d.lIs] & vi[d.lIt]; return;
         case LK_IOR: viNew = vi[d.lIs] | vi[d.lIt]; return;
-        case LK_MOVE: std::memcpy(loRes, vf[d.lFs], 16); return;
+        case LK_MOVE: std::memcpy(loOut, vf[d.lFs], 16); return;
         case LK_MR32:
-            loRes[0] = vf[d.lFs][1];
-            loRes[1] = vf[d.lFs][2];
-            loRes[2] = vf[d.lFs][3];
-            loRes[3] = vf[d.lFs][0];
+            loOut[0] = vf[d.lFs][1];
+            loOut[1] = vf[d.lFs][2];
+            loOut[2] = vf[d.lFs][3];
+            loOut[3] = vf[d.lFs][0];
             return;
         case LK_LQI:
             loadVf(qaddr(static_cast<uint16_t>(vi[d.lIs])));
@@ -1990,7 +2266,7 @@ struct ps2vu::FastVu::Impl
             return;
         }
         case LK_MFP:
-            loRes[0] = loRes[1] = loRes[2] = loRes[3] = p;
+            loOut[0] = loOut[1] = loOut[2] = loOut[3] = p;
             return;
         case LK_XTOP: viNew = static_cast<int32_t>(st->top & 0x3FFu); return;
         case LK_XITOP: viNew = static_cast<int32_t>(st->itop & 0x3FFu); return;
@@ -2066,6 +2342,1430 @@ struct ps2vu::FastVu::Impl
         }
     }
 
+    // ---- trace engine ------------------------------------------------------------------------
+    //
+    // The pipeline timing of a straight-line run of pairs depends only on the code and on the timing
+    // of what is still in flight when the run starts (ready cycles of queued flag/VF/VI/Q/P writes),
+    // never on data, with one exception: an XGKICK stalls while the previous PATH1 transfer is still
+    // going, and that transfer's length is read from the packet. So, per block (straight-line code up
+    // to a branch and its delay slot, or to an E-bit and the pair after it) and per "key" (the in-flight
+    // timing at entry, relative to the current cycle), the trace engine runs the interpreter's timing
+    // model once at compile time and records the result as a flat op list:
+    //   - TO_PAIR: execute one pair (the same execUpper/execLower as the interpreter), its results go
+    //     to per-block slots instead of the pipeline queues;
+    //   - TO_FLAG/Q/P/STORE/VF/VI/ACC: commit one slot, at the place in the sequence where the
+    //     interpreter's commitReadyPipelines would (same cycle, same order, VF lanes already filtered
+    //     by "latest write wins");
+    //   - TO_KICKCHECK: before a pair whose XGKICK could stall on a running transfer: catch the transfer
+    //     up and, if it is still running, leave the block there and let the interpreter stall;
+    //   - TO_END: put whatever is still in flight back into the interpreter's queues.
+    // PATH1 progress (one qword per two cycles) is applied lazily, before any store reaches VU memory
+    // and whenever the block is left, so the packet reads the same memory as in the interpreter.
+    // The block is not entered when its cycle count would cross the budget, when the key has
+    // pending stores/ACC writes, on unaligned PCs, inside a delay slot, or after an E-bit; the
+    // interpreter then runs one pair. Blocks are checked against the code words they were built from
+    // once per run(), so microcode uploads need no explicit invalidation.
+
+    bool compiled = false;
+    const TPair *cp = nullptr;
+    uint64_t kickSync = 0; // last cycle the PATH1 transfer has been advanced to (trace mode)
+    uint64_t kickFailAt = kNever; // kickFailCycle() of the transfer the last XGKICK started (trace mode)
+    uint32_t runGen = 0;
+    uint64_t useCounter = 0;
+    uint32_t curCodeSize = 0;
+    const uint8_t *curCode = nullptr;
+    uint64_t curBudgetEnd = 0;
+    TExit *lastExit = nullptr; // the TO_END exit the engine just left through (links the next block)
+    std::vector<TPcSlot> tcache;
+
+    static constexpr uint32_t kVSlots = kMaxBlockPairs * 2u + kVfCap;
+    alignas(16) float tv[kVSlots][4]{};
+    FlagEntry tf[kMaxBlockPairs * 2u + kFlagCap]{};
+    int32_t ti[kMaxBlockPairs + 16u]{};
+    StoreEntry tst[kMaxBlockPairs]{};
+    Scalar ts[kMaxBlockPairs + 3u]{};
+
+    // ---- execUpper/execLower specialised per instruction (one indirect call each per pair) ----
+
+    template <int UK, int AR, int O2>
+    static void upFn(Impl &im, const DPair &d) { im.execUpper<UK, AR, O2>(d); }
+    template <int LK>
+    static void loFn(Impl &im, const DPair &d) { im.execLower<LK>(d); }
+    static void loImm(Impl &im, const DPair &d)
+    {
+        float imm;
+        std::memcpy(&imm, &d.lower, 4);
+        im.iReg = normalizeOperand(imm);
+    }
+
+    template <int UK, int AR>
+    static ExecFn upFnOp2(uint8_t op2)
+    {
+        switch (op2)
+        {
+        case OP2_BC: return &upFn<UK, AR, OP2_BC>;
+        case OP2_Q: return &upFn<UK, AR, OP2_Q>;
+        case OP2_I: return &upFn<UK, AR, OP2_I>;
+        default: return &upFn<UK, AR, OP2_VEC>;
+        }
+    }
+
+    static ExecFn upperFnFor(const DPair &d)
+    {
+        switch (d.uKind)
+        {
+        case UK_FMAC:
+            switch (d.uArith)
+            {
+            case AR_ADD: return upFnOp2<UK_FMAC, AR_ADD>(d.uOp2);
+            case AR_SUB: return upFnOp2<UK_FMAC, AR_SUB>(d.uOp2);
+            case AR_MUL: return upFnOp2<UK_FMAC, AR_MUL>(d.uOp2);
+            case AR_MADD: return upFnOp2<UK_FMAC, AR_MADD>(d.uOp2);
+            case AR_MSUB: return upFnOp2<UK_FMAC, AR_MSUB>(d.uOp2);
+            case AR_OPMSUB: return upFnOp2<UK_FMAC, AR_OPMSUB>(d.uOp2);
+            case AR_OPMULA: return upFnOp2<UK_FMAC, AR_OPMULA>(d.uOp2);
+            default: return &upFn<-1, -1, -1>;
+            }
+        case UK_MAXMIN:
+            return d.uArith == AR_MAX ? upFnOp2<UK_MAXMIN, AR_MAX>(d.uOp2) : upFnOp2<UK_MAXMIN, AR_MIN>(d.uOp2);
+        case UK_NOP: return &upFn<UK_NOP, -1, -1>;
+        case UK_ITOF: return &upFn<UK_ITOF, -1, -1>;
+        case UK_FTOI: return &upFn<UK_FTOI, -1, -1>;
+        case UK_ABS: return &upFn<UK_ABS, -1, -1>;
+        case UK_CLIP: return &upFn<UK_CLIP, -1, -1>;
+        default: return &upFn<-1, -1, -1>;
+        }
+    }
+
+    template <size_t... I>
+    static ExecFn lowerFnFor(uint8_t kind, std::index_sequence<I...>)
+    {
+        static const ExecFn table[] = {&loFn<static_cast<int>(I)>...};
+        return kind < sizeof...(I) ? table[kind] : &loFn<-1>;
+    }
+
+    VU_INLINE void applyFlag(const FlagEntry &e)
+    {
+        if (e.wMac)
+            mac = e.mac;
+        if (e.wStatus)
+        {
+            const uint32_t current = e.status & 0xFu;
+            status = (status & 0xFF0u) | current | ((current | e.extraSticky) << 6);
+        }
+        if (e.wSticky)
+            status = (status & 0x03Fu) | (e.status & 0xFC0u);
+        if (e.wClip)
+            clip = e.clip;
+    }
+
+    VU_INLINE void runGroup(const TVariant &v, const TGroup &g, uint64_t base)
+    {
+        for (uint32_t i = 0; i < g.fN; ++i)
+            applyFlag(tf[g.fBegin + i]);
+        if (g.qSlot != kNoSlot)
+        {
+            const Scalar &e = ts[g.qSlot];
+            q = e.value;
+            const uint32_t di = e.statusDi & 0x30u;
+            status = (status & 0xFCFu) | di | (di << 6);
+        }
+        const TCommit *c = v.commits.data() + g.cBegin;
+        for (uint32_t i = 0; i < g.pN; ++i, ++c)
+            p = ts[c->slot].value;
+        for (uint32_t i = 0; i < g.stN; ++i, ++c)
+        {
+            const StoreEntry &e = tst[c->slot];
+            if (!e.ready)
+                continue;
+            if (kickActive)
+                catchUpKick(base + c->aux - 1u);
+            if (data && e.address + 16u <= dataSize)
+            {
+                uint32_t old[4];
+                std::memcpy(old, data + e.address, 16);
+                for (uint32_t k = 0; k < 4u; ++k)
+                    if (e.lanes & laneBit(k))
+                        old[k] = e.words[k];
+                std::memcpy(data + e.address, old, 16);
+            }
+        }
+        for (uint32_t i = 0; i < g.vfN; ++i, ++c)
+        {
+            const __m128 m = _mm_load_ps(reinterpret_cast<const float *>(kCompMask[c->mask]));
+            const __m128 nv = _mm_load_ps(tv[c->slot]);
+            const __m128 ov = _mm_load_ps(vf[c->reg]);
+            _mm_store_ps(vf[c->reg], _mm_or_ps(_mm_and_ps(m, nv), _mm_andnot_ps(m, ov)));
+        }
+        for (uint32_t i = 0; i < g.viN; ++i, ++c)
+            vi[c->reg] = static_cast<int16_t>(ti[c->slot]);
+        for (uint32_t i = 0; i < g.accN; ++i, ++c)
+        {
+            const __m128 m = _mm_load_ps(reinterpret_cast<const float *>(kCompMask[c->mask]));
+            const __m128 nv = _mm_load_ps(tv[c->slot]);
+            const __m128 ov = _mm_load_ps(acc);
+            _mm_store_ps(acc, _mm_or_ps(_mm_and_ps(m, nv), _mm_andnot_ps(m, ov)));
+        }
+    }
+
+    static uint32_t nextPcOf(uint32_t pc, uint32_t codeSize)
+    {
+        const uint32_t n = pc + 8u;
+        return n >= codeSize ? 0u : n;
+    }
+
+    static bool isStoreKind(uint8_t k)
+    {
+        return k == LK_SQ || k == LK_ISW || k == LK_SQI || k == LK_SQD || k == LK_ISWR;
+    }
+
+    static uint32_t efuLatency(uint8_t k)
+    {
+        switch (k)
+        {
+        case LK_ESADD: return 11u;
+        case LK_ERSADD: return 18u;
+        case LK_ELENG: return 18u;
+        case LK_ERLENG: return 24u;
+        case LK_EATANXY:
+        case LK_EATANXZ: return 54u;
+        case LK_ESUM: return 12u;
+        case LK_ERSQRT: return 18u;
+        case LK_ESQRT: return 12u;
+        case LK_ESIN: return 29u;
+        case LK_ERCPR: return 12u;
+        case LK_EATAN: return 54u;
+        case LK_EEXP: return 44u;
+        default: return 0u;
+        }
+    }
+
+    std::unique_ptr<TBlock> buildBlock(const uint8_t *code, uint32_t codeSize, uint32_t pc)
+    {
+        auto b = std::make_unique<TBlock>();
+        b->pc = pc;
+        b->codeSize = codeSize;
+        b->dec.reserve(kMaxBlockPairs);
+        auto examine = [&](uint32_t at, DPair &d)
+        {
+            uint64_t raw;
+            std::memcpy(&raw, code + at, 8);
+            b->examPc.push_back(at);
+            b->examRaw.push_back(raw);
+            decodePair(d, raw, vu1);
+        };
+        auto usable = [](const DPair &d) { return !d.reservedUpper && !d.reservedLower && !d.dBit && !d.tBit; };
+        uint32_t at = pc;
+        while (b->dec.size() + 2u <= kMaxBlockPairs)
+        {
+            DPair d;
+            examine(at, d);
+            if (!usable(d))
+                break;
+            const bool isBranch = d.lowerPipe == PipeBranch;
+            if (isBranch || d.eBit)
+            {
+                // The block ends after the delay slot / the pair after the E-bit. That pair must be
+                // ordinary: no branch, and no E-bit in the delay slot of a branch without one (the
+                // program would then end after the branch target's first pair).
+                DPair dd;
+                examine(nextPcOf(at, codeSize), dd);
+                if (!usable(dd) || dd.lowerPipe == PipeBranch || (isBranch && !d.eBit && dd.eBit))
+                    break;
+                b->dec.push_back(d);
+                b->dec.push_back(dd);
+                b->pcs.push_back(at);
+                b->pcs.push_back(nextPcOf(at, codeSize));
+                b->programEnd = d.eBit;
+                break;
+            }
+            b->dec.push_back(d);
+            b->pcs.push_back(at);
+            at = nextPcOf(at, codeSize);
+        }
+        return b;
+    }
+
+    bool blockMatches(const TBlock &b, const uint8_t *code, uint32_t codeSize) const
+    {
+        if (b.codeSize != codeSize)
+            return false;
+        for (size_t i = 0; i < b.examPc.size(); ++i)
+        {
+            uint64_t raw;
+            std::memcpy(&raw, code + b.examPc[i], 8);
+            if (raw != b.examRaw[i])
+                return false;
+        }
+        return true;
+    }
+
+    TBlock *findBlock(const uint8_t *code, uint32_t codeSize, uint32_t pc)
+    {
+        TPcSlot &s = tcache[pc >> 3];
+        if (s.gen == runGen)
+            return s.cur;
+        s.gen = runGen;
+        TBlock *found = nullptr;
+        for (auto &b : s.all)
+        {
+            if (blockMatches(*b, code, codeSize))
+            {
+                found = b.get();
+                break;
+            }
+        }
+        if (!found)
+        {
+            // Blocks are never freed while the engine lives (exits link to them), so the number of
+            // code versions per PC is capped; past it that PC is interpreted.
+            if (s.all.size() >= kMaxBlocksPerPc)
+            {
+                s.cur = nullptr;
+                return nullptr;
+            }
+            s.all.push_back(buildBlock(code, codeSize, pc));
+            found = s.all.back().get();
+        }
+        found->lastUse = ++useCounter;
+        s.cur = found->dec.empty() ? nullptr : found;
+        return s.cur;
+    }
+
+    // The in-flight timing at the current cycle, relative to it. 0 when a block cannot be entered.
+    uint32_t traceKey(uint8_t *k) const
+    {
+        uint32_t n = 0;
+        auto rel = [this](uint64_t ready) -> uint32_t
+        {
+            if (ready <= cyc)
+                return 0u;
+            const uint64_t r = ready - cyc;
+            return r > 255u ? 256u : static_cast<uint32_t>(r);
+        };
+        k[n++] = static_cast<uint8_t>(flagCount);
+        for (uint32_t i = 0; i < flagCount; ++i)
+        {
+            const uint32_t r = rel(flags[(flagHead + i) % kFlagCap].ready);
+            if (r == 0u || r > 255u)
+                return 0u;
+            k[n++] = static_cast<uint8_t>(r);
+        }
+        if (fdiv.valid)
+        {
+            const uint32_t r = rel(fdiv.ready);
+            if (r == 0u || r > 255u)
+                return 0u;
+            k[n++] = static_cast<uint8_t>(r);
+        }
+        else
+            k[n++] = 0u;
+        for (const Scalar &e : efu)
+        {
+            if (e.valid)
+            {
+                const uint32_t r = rel(e.ready);
+                if (r == 0u || r > 255u)
+                    return 0u;
+                k[n++] = static_cast<uint8_t>(r);
+            }
+            else
+                k[n++] = 0u;
+        }
+        {
+            const uint32_t r = rel(efuResourceReady);
+            if (r > 255u)
+                return 0u;
+            k[n++] = static_cast<uint8_t>(r);
+        }
+        k[n++] = static_cast<uint8_t>(vfCount);
+        for (uint32_t i = 0; i < vfCount; ++i)
+        {
+            const VfEntry &e = vfq[(vfHead + i) % kVfCap];
+            const uint32_t r = rel(e.ready);
+            if (r == 0u || r > 255u)
+                return 0u;
+            uint8_t eff = 0u;
+            for (uint32_t c = 0; c < 4u; ++c)
+                if ((e.lanes & laneBit(c)) && vfLatest[e.reg][c] == e.seq)
+                    eff = static_cast<uint8_t>(eff | laneBit(c));
+            k[n++] = static_cast<uint8_t>(r);
+            k[n++] = e.reg;
+            k[n++] = e.lanes;
+            k[n++] = eff;
+        }
+        k[n++] = static_cast<uint8_t>(viPendMask & 0xFFu);
+        k[n++] = static_cast<uint8_t>(viPendMask >> 8);
+        for (uint32_t m = viPendMask; m; m &= m - 1u)
+        {
+            const uint32_t r = rel(viPendReady[ctz32(m)]);
+            if (r == 0u || r > 255u)
+                return 0u;
+            k[n++] = static_cast<uint8_t>(r);
+        }
+        {
+            const uint32_t r = rel(viGhostReady);
+            if (r > 255u)
+                return 0u;
+            k[n++] = static_cast<uint8_t>(r);
+        }
+        return n;
+    }
+
+    // What the first compile pass records to decide which writes can be committed at issue.
+    struct TRecEnt
+    {
+        uint32_t issue, ready;
+        uint16_t slot;
+        uint8_t reg, lanes;
+        bool noEarly;
+    };
+    struct TRec
+    {
+        std::vector<TRecEnt> f, vfe; // flag entries in FIFO order, new VF writes
+        std::vector<uint32_t> pairT; // issue cycle of each pair
+        std::vector<uint32_t> kickX; // cycles of the mid-block KICKCHECK exits
+        uint32_t endCur = 0;
+    };
+    struct TEarly
+    {
+        std::vector<uint8_t> f, v; // by flag slot, by VF slot
+    };
+
+    static bool readsFlags(const DPair &d)
+    {
+        if (d.iBit)
+            return false;
+        switch (d.lKind)
+        {
+        case LK_FCEQ: case LK_FCAND: case LK_FCOR: case LK_FCGET:
+        case LK_FSEQ: case LK_FSAND: case LK_FSOR:
+        case LK_FMEQ: case LK_FMAND: case LK_FMOR:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // Runs compilePass twice: the first pass finds the flag and VF writes nothing can observe before
+    // they commit, the second commits those at issue (TF_*_NOW) instead of through a slot. A write
+    // qualifies when it commits inside the block (not pending at the end exit), no KICKCHECK exit
+    // falls between its issue and commit, and no pair issued in between reads it:
+    //   - flags: no flag-reading lower op (FM*/FS*/FC*) in between; every earlier flag entry has
+    //     committed or also qualifies (the FIFO commits in order); not FSSET (it replaces the D/I
+    //     sticky bits the Q commit sets, so its order against Q matters);
+    //   - VF: no pair in between reads any written lane (any such read would stall to the commit;
+    //     the read sets are the stall sets, so this holds by construction). A later write to the same
+    //     lanes still wins: the interpreter commits only the newest write's lanes.
+    bool compileVariant(const TBlock &b, TVariant &v)
+    {
+        TRec rec;
+        if (!compilePass(b, v, nullptr, &rec))
+            return false;
+        TEarly early;
+        early.f.assign(kMaxBlockPairs * 2u + kFlagCap + 1u, 0u);
+        early.v.assign(kVSlots + 1u, 0u);
+        auto quiet = [&](uint32_t issue, uint32_t ready) -> bool
+        {
+            if (ready > rec.endCur)
+                return false;
+            for (uint32_t x : rec.kickX)
+                if (x > issue && x < ready)
+                    return false;
+            return true;
+        };
+        uint32_t blockedUntil = 0; // latest commit of a flag entry that does not qualify
+        for (const TRecEnt &e : rec.f)
+        {
+            bool ok = !e.noEarly && blockedUntil <= e.issue && quiet(e.issue, e.ready);
+            for (size_t k = 0; ok && k < b.dec.size(); ++k)
+                if (rec.pairT[k] > e.issue && rec.pairT[k] < e.ready && readsFlags(b.dec[k]))
+                    ok = false;
+            if (ok)
+                early.f[e.slot] = 1u;
+            else
+                blockedUntil = std::max(blockedUntil, e.ready);
+        }
+        for (const TRecEnt &e : rec.vfe)
+        {
+            bool ok = quiet(e.issue, e.ready);
+            for (size_t k = 0; ok && k < b.dec.size(); ++k)
+            {
+                if (rec.pairT[k] <= e.issue || rec.pairT[k] >= e.ready)
+                    continue;
+                const DPair &d = b.dec[k];
+                for (uint32_t r = 0; r < d.nReads; ++r)
+                    if (d.readReg[r] == e.reg && (d.readLanes[r] & e.lanes))
+                        ok = false;
+            }
+            if (ok)
+                early.v[e.slot] = 1u;
+        }
+        v.ops.clear();
+        v.pairs.clear();
+        v.pend.clear();
+        v.exits.clear();
+        v.commits.clear();
+        v.endPre = {};
+        v.lastIssue = 0;
+        v.kickAtStart = false;
+        v.simple = false;
+        return compilePass(b, v, &early, nullptr);
+    }
+
+    // Runs the interpreter's timing model over the block from the current in-flight state (which
+    // traceKey describes) and records the op list. false: the block cannot be scheduled statically.
+    bool compilePass(const TBlock &b, TVariant &v, const TEarly *early, TRec *rec)
+    {
+        struct SF { uint32_t ready; int32_t issue; uint16_t slot; };
+        struct SV { uint32_t ready; uint8_t reg, lanes; uint16_t slot; uint32_t seq; };
+        struct SS { bool valid; uint32_t ready; uint16_t slot; };
+        std::vector<SF> fq;
+        std::vector<SV> vq;
+        std::vector<std::pair<uint32_t, uint16_t>> sq;
+        size_t fh = 0, vh = 0, sh = 0;
+        SS fd{}, ef[2]{};
+        uint32_t efuRes = 0, ghost = 0, seqc = 0;
+        uint32_t latest[32][4]{};
+        uint32_t vfR[32][4]{};
+        uint16_t viMask = 0;
+        uint32_t viR[16]{}, viPR[16]{};
+        uint16_t viPS[16]{};
+        uint8_t accMask = 0; // component bits
+        uint32_t accR[4]{}, accPR[4]{};
+        uint16_t accPS[4]{};
+        uint32_t nV = 0, nF = 0, nI = 0, nSt = 0, nS = 0;
+        auto rel = [this](uint64_t ready) { return ready > cyc ? static_cast<uint32_t>(ready - cyc) : 0u; };
+
+        // Entry state, in the order runVariant moves it into the slots.
+        for (uint32_t i = 0; i < flagCount; ++i)
+        {
+            fq.push_back({rel(flags[(flagHead + i) % kFlagCap].ready), -1, static_cast<uint16_t>(nF++)});
+            if (rec)
+                rec->f.push_back({0u, fq.back().ready, fq.back().slot, 0u, 0u, true});
+        }
+        if (fdiv.valid)
+            fd = {true, rel(fdiv.ready), static_cast<uint16_t>(nS++)};
+        for (uint32_t i = 0; i < 2u; ++i)
+            if (efu[i].valid)
+                ef[i] = {true, rel(efu[i].ready), static_cast<uint16_t>(nS++)};
+        efuRes = rel(efuResourceReady);
+        for (uint32_t i = 0; i < vfCount; ++i)
+        {
+            const VfEntry &e = vfq[(vfHead + i) % kVfCap];
+            const SV s{rel(e.ready), e.reg, e.lanes, static_cast<uint16_t>(nV++), ++seqc};
+            for (uint32_t c = 0; c < 4u; ++c)
+            {
+                if (!(e.lanes & laneBit(c)))
+                    continue;
+                if (vfLatest[e.reg][c] == e.seq)
+                    latest[e.reg][c] = s.seq;
+                vfR[e.reg][c] = std::max(vfR[e.reg][c], s.ready);
+            }
+            vq.push_back(s);
+        }
+        for (uint32_t m = viPendMask; m; m &= m - 1u)
+        {
+            const uint32_t reg = static_cast<uint32_t>(ctz32(m));
+            viMask = static_cast<uint16_t>(viMask | (1u << reg));
+            viPR[reg] = viR[reg] = rel(viPendReady[reg]);
+            viPS[reg] = static_cast<uint16_t>(nI++);
+        }
+        ghost = rel(viGhostReady);
+
+        auto emit = [&v](uint8_t kind, uint8_t reg, uint8_t mask, uint32_t slot, uint32_t aux)
+        { v.ops.push_back({kind, reg, mask, 0u, static_cast<uint16_t>(slot), static_cast<uint16_t>(aux)}); };
+
+        // Commits between two pairs are collected in a window and attached to the next pair (or to the
+        // block end) as a group run in a fixed category order. Categories touch disjoint state except
+        // flags and Q (both write the status flag), so a window is merged only if no flag commit in
+        // it comes after its Q commit; otherwise it stays a sequence of single ops.
+        struct W
+        {
+            uint8_t kind, reg, mask;
+            uint32_t slot, aux, cycle;
+        };
+        std::vector<W> win;
+        auto flushWindow = [&]()
+        {
+            for (const W &w : win)
+                emit(w.kind, w.reg, w.mask, w.slot, w.aux);
+            win.clear();
+        };
+        auto attachWindow = [&](TGroup &g) -> bool
+        {
+            g = {};
+            g.qSlot = kNoSlot;
+            bool hasQ = false;
+            uint32_t qCycle = 0, nf = 0, f0 = 0;
+            for (const W &w : win)
+            {
+                if (w.kind == TO_Q)
+                {
+                    if (hasQ)
+                        return false;
+                    hasQ = true;
+                    qCycle = w.cycle;
+                    g.qSlot = static_cast<uint16_t>(w.slot);
+                }
+                else if (w.kind == TO_FLAG)
+                {
+                    if (nf == 0u)
+                        f0 = w.slot;
+                    else if (w.slot != f0 + nf)
+                        return false;
+                    ++nf;
+                }
+            }
+            if (nf > 255u || win.size() > 255u)
+                return false;
+            if (hasQ)
+                for (const W &w : win)
+                    if (w.kind == TO_FLAG && w.cycle > qCycle)
+                        return false;
+            g.fBegin = static_cast<uint16_t>(f0);
+            g.fN = static_cast<uint8_t>(nf);
+            g.cBegin = static_cast<uint32_t>(v.commits.size());
+            auto take = [&](uint8_t kind, uint8_t kind2, uint8_t &count)
+            {
+                for (const W &w : win)
+                {
+                    if (w.kind == kind || w.kind == kind2)
+                    {
+                        v.commits.push_back({static_cast<uint16_t>(w.slot), w.reg, w.mask, w.aux});
+                        ++count;
+                    }
+                }
+            };
+            take(TO_P, TO_P, g.pN);
+            take(TO_STORE, TO_STORE, g.stN);
+            take(TO_VF, TO_VF_ALL, g.vfN);
+            take(TO_VI, TO_VI, g.viN);
+            take(TO_ACC, TO_ACC, g.accN);
+            win.clear();
+            return true;
+        };
+
+        // commitReadyPipelines at cycle c.
+        auto commitAt = [&](uint32_t c)
+        {
+            while (fh < fq.size() && fq[fh].ready <= c)
+            {
+                const uint16_t s = fq[fh++].slot;
+                if (!early || !early->f[s])
+                    win.push_back({TO_FLAG, 0, 0, s, 0, c});
+            }
+            if (fd.valid && fd.ready <= c)
+            {
+                win.push_back({TO_Q, 0, 0, fd.slot, 0, c});
+                fd.valid = false;
+            }
+            for (SS &e : ef)
+            {
+                if (e.valid && e.ready <= c)
+                {
+                    win.push_back({TO_P, 0, 0, e.slot, 0, c});
+                    e.valid = false;
+                }
+            }
+            while (sh < sq.size() && sq[sh].first <= c)
+                win.push_back({TO_STORE, 0, 0, sq[sh++].second, c, c});
+            while (vh < vq.size() && vq[vh].ready <= c)
+            {
+                const SV &e = vq[vh++];
+                if (early && early->v[e.slot])
+                    continue;
+                uint8_t comps = 0u;
+                for (uint32_t k = 0; k < 4u; ++k)
+                    if ((e.lanes & laneBit(k)) && latest[e.reg][k] == e.seq)
+                        comps = static_cast<uint8_t>(comps | (1u << k));
+                if (comps == 0xFu)
+                    win.push_back({TO_VF_ALL, e.reg, comps, e.slot, 0, c});
+                else if (comps)
+                    win.push_back({TO_VF, e.reg, comps, e.slot, 0, c});
+            }
+            for (uint32_t reg = 1; reg < 16u; ++reg)
+            {
+                if ((viMask & (1u << reg)) && viPR[reg] <= c)
+                {
+                    win.push_back({TO_VI, static_cast<uint8_t>(reg), 0, viPS[reg], 0, c});
+                    viMask = static_cast<uint16_t>(viMask & ~(1u << reg));
+                }
+            }
+            for (uint32_t k = 0; k < 4u; ++k)
+            {
+                if (!(accMask & (1u << k)) || accPR[k] > c)
+                    continue;
+                // lanes of the same write commit together
+                uint8_t comps = 0u;
+                for (uint32_t j = k; j < 4u; ++j)
+                {
+                    if ((accMask & (1u << j)) && accPR[j] <= c && accPS[j] == accPS[k])
+                    {
+                        comps = static_cast<uint8_t>(comps | (1u << j));
+                        accMask = static_cast<uint8_t>(accMask & ~(1u << j));
+                    }
+                }
+                win.push_back({TO_ACC, 0, comps, accPS[k], 0, c});
+            }
+        };
+
+        auto makeExit = [&](uint32_t at, uint32_t pairsDone, uint32_t stallSoFar, bool programEnd, uint32_t exitPc,
+                            bool branchEnd) -> int
+        {
+            if (sh < sq.size() || accMask)
+                return -1; // cannot happen (both commit one cycle after issue)
+            TExit x{};
+            x.cycle = at;
+            x.pc = exitPc;
+            x.branchEnd = branchEnd;
+            x.pendBegin = static_cast<uint32_t>(v.pend.size());
+            for (size_t i = fh; i < fq.size(); ++i)
+                v.pend.push_back({TP_FLAG, 0, 0, 0, fq[i].slot, fq[i].ready, fq[i].issue});
+            if (fd.valid)
+                v.pend.push_back({TP_Q, 0, 0, 0, fd.slot, fd.ready, 0});
+            for (uint8_t i = 0; i < 2u; ++i)
+                if (ef[i].valid)
+                    v.pend.push_back({TP_P, 0, 0, i, ef[i].slot, ef[i].ready, 0});
+            for (size_t i = vh; i < vq.size(); ++i)
+                v.pend.push_back({TP_VF, vq[i].reg, vq[i].lanes, 0, vq[i].slot, vq[i].ready, 0});
+            for (uint32_t reg = 1; reg < 16u; ++reg)
+                if (viMask & (1u << reg))
+                    v.pend.push_back({TP_VI, static_cast<uint8_t>(reg), 0, 0, viPS[reg], viPR[reg], 0});
+            x.pendEnd = static_cast<uint32_t>(v.pend.size());
+            x.ghost = ghost;
+            x.efuRes = efuRes;
+            x.pairs = pairsDone;
+            x.stall = stallSoFar;
+            x.programEnd = programEnd;
+            v.exits.push_back(x);
+            return static_cast<int>(v.exits.size() - 1u);
+        };
+
+        auto isKick = [](const DPair &d) { return !d.iBit && d.lKind == LK_XGKICK; };
+
+        const size_t n = b.dec.size();
+        v.pairs.resize(n);
+        uint32_t cur = 0, stall = 0, lastIssue = 0;
+        for (size_t k = 0; k < n; ++k)
+        {
+            const DPair &d = b.dec[k];
+            const bool inDelaySlot = k > 0u && b.dec[k - 1u].lowerPipe == PipeBranch;
+            const bool kickCheck = (isKick(d) && !inDelaySlot) ||
+                                   (d.lowerPipe == PipeBranch && k + 1u < n && isKick(b.dec[k + 1u]));
+            if (kickCheck)
+            {
+                if (k == 0u)
+                    v.kickAtStart = true;
+                else
+                {
+                    const int x = makeExit(cur, static_cast<uint32_t>(k), stall, false, b.pcs[k], false);
+                    if (x < 0)
+                        return false;
+                    flushWindow();
+                    emit(TO_KICKCHECK, 0, 0, 0, static_cast<uint32_t>(x));
+                    if (rec)
+                        rec->kickX.push_back(cur);
+                }
+            }
+
+            // readyCycle
+            uint32_t ready = cur;
+            for (uint32_t r = 0; r < d.nReads; ++r)
+            {
+                const uint8_t reg = d.readReg[r];
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if ((d.readLanes[r] & laneBit(c)) && vfR[reg][c] > cur)
+                        ready = std::max(ready, vfR[reg][c]);
+            }
+            for (uint32_t reg = 1; reg < 16u; ++reg)
+                if ((d.viRead & (1u << reg)) && viR[reg] > cur)
+                    ready = std::max(ready, viR[reg]);
+            for (uint32_t c = 0; c < 4u; ++c)
+                if ((d.accRead & laneBit(c)) && accR[c] > cur)
+                    ready = std::max(ready, accR[c]);
+            if (d.lowerPipe == PipeFdiv && fd.valid)
+                ready = std::max(ready, fd.ready);
+            if (d.lowerPipe == PipeEfu)
+            {
+                ready = std::max(ready, efuRes);
+                if (d.waitP)
+                    for (const SS &e : ef)
+                        if (e.valid)
+                            ready = std::max(ready, e.ready);
+            }
+            const uint32_t t = ready;
+            if (t > kMaxBlockCycles)
+                return false;
+            for (uint32_t c = cur + 1u; c <= t; ++c)
+                commitAt(c);
+            stall += t - cur;
+
+            TPair &tp = v.pairs[k];
+            tp = {};
+            tp.d = &d;
+            tp.t = t;
+            tp.pc = b.pcs[k];
+            tp.upSlot = tp.loSlot = tp.viSlot = tp.stSlot = tp.sSlot = kNoSlot;
+            tp.upFlag = tp.loFlag = kNoFlag;
+            tp.fl = 0u;
+            if (d.eBit && k + 1u < n)
+                tp.fl |= TF_EBIT;
+            if (!d.iBit && d.lKind == LK_XGKICK)
+                tp.fl |= TF_CYC;
+            if (d.lowerPipe == PipeBranch)
+                tp.fl |= TF_PC;
+
+            auto pushFlagSim = [&](uint16_t &slot, bool noEarly) -> bool
+            {
+                if (fq.size() - fh >= kFlagCap)
+                    return false;
+                slot = static_cast<uint16_t>(nF++);
+                fq.push_back({t + kFmacLatency, static_cast<int32_t>(t), slot});
+                if (rec)
+                    rec->f.push_back({t, t + kFmacLatency, slot, 0u, 0u, noEarly});
+                return true;
+            };
+            if ((d.uKind == UK_FMAC && d.uDest != 0u) || d.uKind == UK_CLIP)
+                if (!pushFlagSim(tp.upFlag, false))
+                    return false;
+            if (!d.iBit)
+            {
+                const uint8_t lk = d.lKind;
+                if (lk == LK_FCSET || lk == LK_FSSET)
+                {
+                    if (!pushFlagSim(tp.loFlag, lk == LK_FSSET))
+                        return false;
+                }
+                else if (lk == LK_DIV || lk == LK_SQRT || lk == LK_RSQRT)
+                {
+                    tp.sSlot = static_cast<uint16_t>(nS++);
+                    fd = {true, t + (lk == LK_RSQRT ? 13u : 7u), tp.sSlot};
+                }
+                else if (d.lowerPipe == PipeEfu && !d.waitP)
+                {
+                    const uint32_t lat = efuLatency(lk);
+                    const int idx = !ef[0].valid ? 0 : !ef[1].valid ? 1 : -1;
+                    if (idx < 0 || lat == 0u)
+                        return false;
+                    tp.sSlot = static_cast<uint16_t>(nS++);
+                    ef[idx] = {true, t + lat, tp.sSlot};
+                    efuRes = t + lat - 1u;
+                }
+                else if (isStoreKind(lk))
+                    tp.fl |= TF_CYC; // stores commit at t+1, before any later pair: written at issue
+            }
+            auto pushVf = [&](uint8_t reg, uint8_t lanes, uint32_t scoreLat, uint16_t &slot) -> bool
+            {
+                if (vq.size() - vh >= kVfCap)
+                    return false;
+                slot = static_cast<uint16_t>(nV++);
+                const SV s{t + kFmacLatency, reg, lanes, slot, ++seqc};
+                for (uint32_t c = 0; c < 4u; ++c)
+                {
+                    if (lanes & laneBit(c))
+                    {
+                        latest[reg][c] = s.seq;
+                        vfR[reg][c] = t + scoreLat;
+                    }
+                }
+                vq.push_back(s);
+                if (rec)
+                    rec->vfe.push_back({t, t + kFmacLatency, slot, reg, lanes, false});
+                return true;
+            };
+            if (d.upWReg)
+            {
+                if (!pushVf(d.upWReg, d.upWLanes, kFmacLatency, tp.upSlot))
+                    return false;
+            }
+            else if (d.accWLanes)
+            {
+                // ACC commits at t+1, before any later pair issues: written at issue (TF_ACC_NOW).
+                tp.fl |= TF_ACC_NOW;
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (d.accWLanes & laneBit(c))
+                        accR[c] = t + kAccForwardLatency;
+            }
+            if (d.loWReg)
+                if (!pushVf(d.loWReg, d.loWLanes, d.loLat, tp.loSlot))
+                    return false;
+            if (d.viWReg)
+            {
+                const uint32_t reg = d.viWReg;
+                if (viMask & (1u << reg))
+                    ghost = std::max(ghost, viPR[reg]);
+                if (d.viLat == 1u)
+                {
+                    // Commits at t+1, before any later pair issues: written at issue (TF_VI_NOW).
+                    tp.fl |= TF_VI_NOW;
+                    viMask = static_cast<uint16_t>(viMask & ~(1u << reg));
+                    viR[reg] = t + 1u;
+                }
+                else
+                {
+                    tp.viSlot = static_cast<uint16_t>(nI++);
+                    viMask = static_cast<uint16_t>(viMask | (1u << reg));
+                    viPR[reg] = viR[reg] = t + d.viLat;
+                    viPS[reg] = tp.viSlot;
+                }
+            }
+            if (nV > kVSlots || nF > kMaxBlockPairs * 2u + kFlagCap || nI > kMaxBlockPairs + 16u ||
+                nSt > kMaxBlockPairs || nS > kMaxBlockPairs + 3u)
+                return false;
+
+            if (!attachWindow(tp.pre))
+            {
+                flushWindow();
+                tp.pre = {};
+                tp.pre.qSlot = kNoSlot;
+            }
+            if (tp.pre.fN || tp.pre.pN || tp.pre.stN || tp.pre.vfN || tp.pre.viN || tp.pre.accN ||
+                tp.pre.qSlot != kNoSlot)
+                tp.fl |= TF_PRE;
+            if (early)
+            {
+                if (tp.upFlag != kNoFlag && early->f[tp.upFlag])
+                    tp.fl |= TF_UPF_NOW;
+                if (tp.loFlag != kNoFlag && early->f[tp.loFlag])
+                    tp.fl |= TF_LOF_NOW;
+                if (tp.upSlot != kNoSlot && early->v[tp.upSlot])
+                    tp.fl |= TF_UPV_NOW;
+                if (tp.loSlot != kNoSlot && early->v[tp.loSlot])
+                    tp.fl |= TF_LOV_NOW;
+            }
+            if (rec)
+                rec->pairT.push_back(t);
+            tp.up = d.uKind == UK_NOP ? nullptr : upperFnFor(d);
+            tp.lo = d.iBit ? &loImm : d.lKind == LK_NOP ? nullptr : lowerFnFor(d.lKind, std::make_index_sequence<LK_EEXP + 1>{});
+            tp.upPtr = tp.upSlot != kNoSlot ? tv[tp.upSlot] : upRes;
+            tp.loPtr = tp.loSlot != kNoSlot ? tv[tp.loSlot] : loRes;
+            emit(TO_PAIR, 0, 0, static_cast<uint32_t>(k), 0);
+            lastIssue = t;
+            cur = t + 1u;
+            commitAt(cur);
+            if (isKick(d) && k + 1u < n)
+            {
+                const int x = makeExit(cur, static_cast<uint32_t>(k + 1u), stall, false, b.pcs[k + 1u], false);
+                if (x < 0)
+                    return false;
+                flushWindow();
+                emit(TO_KICKFAIL, 0, 0, 0, static_cast<uint32_t>(x));
+                if (rec)
+                    rec->kickX.push_back(cur);
+            }
+        }
+        if (rec)
+            rec->endCur = cur;
+        const bool branchEnd = n >= 2u && b.dec[n - 2u].lowerPipe == PipeBranch;
+        const int x = makeExit(cur, static_cast<uint32_t>(n), stall, b.programEnd, nextPcOf(b.pcs[n - 1u], b.codeSize), branchEnd);
+        if (x < 0)
+            return false;
+        if (!attachWindow(v.endPre))
+        {
+            flushWindow();
+            v.endPre = {};
+            v.endPre.qSlot = kNoSlot;
+        }
+        emit(TO_END, 0, 0, 0, static_cast<uint32_t>(x));
+        v.lastIssue = lastIssue;
+        v.simple = v.ops.size() == n + 1u;
+        for (size_t k = 0; v.simple && k < n; ++k)
+            v.simple = v.ops[k].kind == TO_PAIR && v.ops[k].slot == k;
+        return true;
+    }
+
+    void catchUpKick(uint64_t target)
+    {
+        while (kickActive && kickSync < target)
+        {
+            ++kickSync;
+            progressKick();
+        }
+    }
+
+    VU_INLINE void execPairTraced(const TPair &tp, VU1State &state, uint64_t base)
+    {
+        const DPair &d = *tp.d;
+        cp = &tp;
+        if (tp.fl & TF_CYC)
+            cyc = base + tp.t; // XGKICK reads the cycle
+        if (tp.fl & TF_PC)
+            state.pc = tp.pc; // branches read the PC (it is static elsewhere and set at the exits)
+        const int32_t oldVi = d.viWReg ? vi[d.viWReg] : 0;
+        viNew = oldVi;
+        upOut = tp.upPtr;
+        loOut = tp.loPtr;
+        if (d.loWReg)
+            std::memcpy(loOut, vf[d.loWReg], 16);
+        if (tp.stSlot != kNoSlot)
+            tst[tp.stSlot].ready = 0u;
+
+        if (tp.up)
+            tp.up(*this, d);
+        if (tp.lo)
+            tp.lo(*this, d);
+
+        if (tp.fl & (TF_UPF_NOW | TF_LOF_NOW | TF_UPV_NOW | TF_LOV_NOW))
+        {
+            // In FIFO order: upper before lower.
+            if (tp.fl & TF_UPF_NOW)
+                applyFlag(tf[tp.upFlag]);
+            if (tp.fl & TF_LOF_NOW)
+                applyFlag(tf[tp.loFlag]);
+            if (tp.fl & TF_UPV_NOW)
+            {
+                const __m128 m = _mm_load_ps(reinterpret_cast<const float *>(kCompMask[kRev4[d.upWLanes]]));
+                float *r = vf[d.upWReg];
+                _mm_store_ps(r, _mm_or_ps(_mm_and_ps(m, _mm_load_ps(tp.upPtr)), _mm_andnot_ps(m, _mm_load_ps(r))));
+            }
+            if (tp.fl & TF_LOV_NOW)
+            {
+                const __m128 m = _mm_load_ps(reinterpret_cast<const float *>(kCompMask[kRev4[d.loWLanes]]));
+                float *r = vf[d.loWReg];
+                _mm_store_ps(r, _mm_or_ps(_mm_and_ps(m, _mm_load_ps(tp.loPtr)), _mm_andnot_ps(m, _mm_load_ps(r))));
+            }
+        }
+        if (tp.fl & TF_ACC_NOW)
+        {
+            const __m128 m = _mm_load_ps(reinterpret_cast<const float *>(kCompMask[kRev4[d.accWLanes]]));
+            _mm_store_ps(acc, _mm_or_ps(_mm_and_ps(m, _mm_load_ps(upOut)), _mm_andnot_ps(m, _mm_load_ps(acc))));
+        }
+        viBackupValid = false;
+        if (d.viWReg)
+        {
+            if (tp.fl & TF_VI_NOW)
+                vi[d.viWReg] = static_cast<int16_t>(viNew);
+            else
+                ti[tp.viSlot] = viNew;
+            if (d.delaysBranch)
+            {
+                viBackupValue = oldVi;
+                viBackupReg = d.viWReg;
+                viBackupValid = true;
+            }
+        }
+
+        _mm_store_ps(vf[0], _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f));
+        vi[0] = 0;
+        if (tp.fl & TF_EBIT)
+            state.ebit = true;
+    }
+
+    // The PC after the pairs an exit has run (the per-pair PC logic of run(), folded).
+    void setExitPc(const TExit &x, VU1State &state)
+    {
+        state.pc = x.pc;
+        if (x.branchEnd && state.branchPending)
+        {
+            // Set by the branch two pairs back; its delay slot has run.
+            state.pc = state.branchTarget & pcMask();
+            state.branchPending = false;
+            state.branchDelay = 0;
+        }
+    }
+
+    // Puts what the exit leaves in flight back into the interpreter's queues and scoreboard.
+    void leaveTrace(const TVariant &v, const TExit &x, uint64_t base)
+    {
+        const uint64_t at = base + x.cycle;
+        uint64_t next = kNever;
+        for (uint32_t i = x.pendBegin; i < x.pendEnd; ++i)
+        {
+            const TPend &pd = v.pend[i];
+            const uint64_t r = base + pd.ready;
+            next = std::min(next, r);
+            switch (pd.cat)
+            {
+            case TP_FLAG:
+            {
+                FlagEntry &e = flags[(flagHead + flagCount) % kFlagCap];
+                ++flagCount;
+                e = tf[pd.slot];
+                e.ready = r;
+                e.issue = static_cast<uint64_t>(static_cast<int64_t>(base) + pd.issue);
+                break;
+            }
+            case TP_Q:
+                fdiv = ts[pd.slot];
+                fdiv.valid = true;
+                fdiv.ready = r;
+                break;
+            case TP_P:
+                efu[pd.idx] = ts[pd.slot];
+                efu[pd.idx].valid = true;
+                efu[pd.idx].ready = r;
+                break;
+            case TP_VF:
+            {
+                VfEntry &e = vfq[(vfHead + vfCount) % kVfCap];
+                ++vfCount;
+                e.ready = r;
+                e.seq = ++seq;
+                e.reg = pd.reg;
+                e.lanes = pd.lanes;
+                std::memcpy(e.value, tv[pd.slot], 16);
+                for (uint32_t c = 0; c < 4u; ++c)
+                {
+                    if (pd.lanes & laneBit(c))
+                    {
+                        vfLatest[pd.reg][c] = e.seq;
+                        vfReady[pd.reg][c] = r;
+                    }
+                }
+                vfBusy[pd.reg] = static_cast<uint8_t>(vfBusy[pd.reg] | pd.lanes);
+                break;
+            }
+            default: // TP_VI
+            {
+                const uint32_t bit = 1u << pd.reg;
+                viPendMask = static_cast<uint16_t>(viPendMask | bit);
+                viPendReady[pd.reg] = r;
+                viPendValue[pd.reg] = ti[pd.slot];
+                viReady[pd.reg] = r;
+                viBusy = static_cast<uint16_t>(viBusy | bit);
+                break;
+            }
+            }
+        }
+        viGhostReady = base + x.ghost;
+        if (viGhostReady > at)
+            next = std::min(next, viGhostReady);
+        efuResourceReady = base + x.efuRes;
+        cyc = at;
+        nextEvent = next;
+        catchUpKick(at);
+    }
+
+    // Moves the slots an exit leaves in flight to the entry slots of the next block (the order
+    // runVariant's entry and compileVariant use: flags FIFO, Q, P by unit, VF FIFO, VI by register).
+    // Flags and VF move down in place (a pending item's slot is never below its rank).
+    void chainSlots(const TVariant &v, const TExit &x)
+    {
+        uint32_t rf = 0, rv = 0, ni = 0, ns = 0;
+        int32_t tmpI[16];
+        Scalar tmpS[3];
+        for (uint32_t i = x.pendBegin; i < x.pendEnd; ++i)
+        {
+            const TPend &pd = v.pend[i];
+            switch (pd.cat)
+            {
+            case TP_FLAG:
+                if (pd.slot != rf)
+                    tf[rf] = tf[pd.slot];
+                ++rf;
+                break;
+            case TP_VF:
+                if (pd.slot != rv)
+                    _mm_store_ps(tv[rv], _mm_load_ps(tv[pd.slot]));
+                ++rv;
+                break;
+            case TP_VI:
+                tmpI[ni++] = ti[pd.slot];
+                break;
+            default: // TP_Q, TP_P
+                tmpS[ns++] = ts[pd.slot];
+                break;
+            }
+        }
+        for (uint32_t i = 0; i < ni; ++i)
+            ti[i] = tmpI[i];
+        for (uint32_t i = 0; i < ns; ++i)
+            ts[i] = tmpS[i];
+    }
+
+    // The block a TO_END exit continues into, if it was seen before and can run now.
+    TVariant *chainTarget(TExit &x, VU1State &state, uint64_t at)
+    {
+        const uint32_t pc = state.pc;
+        for (uint32_t i = 0; i < x.nLinks; ++i)
+        {
+            const TLink &l = x.links[i];
+            if (l.pc != pc)
+                continue;
+            TPcSlot &s = tcache[pc >> 3];
+            if (s.gen != runGen)
+                findBlock(curCode, curCodeSize, pc);
+            if (s.cur != l.block || stopRequested)
+                return nullptr;
+            if (at + l.v->lastIssue >= curBudgetEnd)
+                return nullptr;
+            if (kickActive)
+            {
+                catchUpKick(at);
+                if (stopRequested || (kickActive && (l.v->kickAtStart || kickFailCycle(at) <= at + l.v->lastIssue + 1u)))
+                    return nullptr;
+            }
+            return l.v;
+        }
+        return nullptr;
+    }
+
+    void runVariant(TVariant *v, VU1State &state, uint64_t &pairs, uint64_t &stall, bool &programEnded)
+    {
+        uint64_t base = cyc;
+        // Move the in-flight state into the slots (the order compileVariant assigned them in).
+        uint32_t n = 0;
+        while (flagCount)
+        {
+            tf[n++] = flags[flagHead];
+            flagHead = (flagHead + 1u) % kFlagCap;
+            --flagCount;
+        }
+        n = 0;
+        if (fdiv.valid)
+        {
+            ts[n++] = fdiv;
+            fdiv = {};
+        }
+        for (Scalar &e : efu)
+        {
+            if (e.valid)
+            {
+                ts[n++] = e;
+                e = {};
+            }
+        }
+        n = 0;
+        while (vfCount)
+        {
+            std::memcpy(tv[n++], vfq[vfHead].value, 16);
+            vfHead = (vfHead + 1u) % kVfCap;
+            --vfCount;
+        }
+        n = 0;
+        for (uint32_t m = viPendMask; m; m &= m - 1u)
+            ti[n++] = viPendValue[ctz32(m)];
+        viPendMask = 0;
+        kickSync = base;
+        compiled = true;
+
+        TExit *exit = nullptr;
+        bool endExit = false;
+        const TOp *op = v->ops.data();
+        while (!exit)
+        {
+            if (op == v->ops.data() && v->simple)
+            {
+                // Only pairs and the end exit: run the pairs without the op dispatch.
+                for (const TPair &tp : v->pairs)
+                {
+                    if (tp.fl & TF_PRE)
+                        runGroup(*v, tp.pre, base);
+                    execPairTraced(tp, state, base);
+                }
+                op = &v->ops.back();
+            }
+            switch (op->kind)
+            {
+            case TO_FLAG:
+            {
+                const FlagEntry &e = tf[op->slot];
+                if (e.wMac)
+                    mac = e.mac;
+                if (e.wStatus)
+                {
+                    const uint32_t current = e.status & 0xFu;
+                    status = (status & 0xFF0u) | current | ((current | e.extraSticky) << 6);
+                }
+                if (e.wSticky)
+                    status = (status & 0x03Fu) | (e.status & 0xFC0u);
+                if (e.wClip)
+                    clip = e.clip;
+                break;
+            }
+            case TO_Q:
+            {
+                const Scalar &e = ts[op->slot];
+                q = e.value;
+                const uint32_t di = e.statusDi & 0x30u;
+                status = (status & 0xFCFu) | di | (di << 6);
+                break;
+            }
+            case TO_P:
+                p = ts[op->slot].value;
+                break;
+            case TO_STORE:
+            {
+                const StoreEntry &e = tst[op->slot];
+                if (!e.ready)
+                    break;
+                if (kickActive)
+                    catchUpKick(base + op->aux - 1u);
+                if (data && e.address + 16u <= dataSize)
+                {
+                    uint32_t old[4];
+                    std::memcpy(old, data + e.address, 16);
+                    for (uint32_t c = 0; c < 4u; ++c)
+                        if (e.lanes & laneBit(c))
+                            old[c] = e.words[c];
+                    std::memcpy(data + e.address, old, 16);
+                }
+                break;
+            }
+            case TO_VF:
+            {
+                const __m128 m = _mm_load_ps(reinterpret_cast<const float *>(kCompMask[op->mask]));
+                const __m128 nv = _mm_load_ps(tv[op->slot]);
+                const __m128 ov = _mm_load_ps(vf[op->reg]);
+                _mm_store_ps(vf[op->reg], _mm_or_ps(_mm_and_ps(m, nv), _mm_andnot_ps(m, ov)));
+                break;
+            }
+            case TO_VF_ALL:
+                _mm_store_ps(vf[op->reg], _mm_load_ps(tv[op->slot]));
+                break;
+            case TO_VI:
+                vi[op->reg] = static_cast<int16_t>(ti[op->slot]);
+                break;
+            case TO_ACC:
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (op->mask & (1u << c))
+                        acc[c] = tv[op->slot][c];
+                break;
+            case TO_KICKCHECK:
+            {
+                TExit &x = v->exits[op->aux];
+                catchUpKick(base + x.cycle);
+                if (kickActive)
+                {
+                    exit = &x;
+                    setExitPc(x, state);
+                }
+                break;
+            }
+            case TO_KICKFAIL:
+                if (kickFailAt != kNever)
+                {
+                    exit = &v->exits[op->aux];
+                    setExitPc(*exit, state);
+                }
+                break;
+            case TO_PAIR:
+            {
+                const TPair &tp = v->pairs[op->slot];
+                if (tp.fl & TF_PRE)
+                    runGroup(*v, tp.pre, base);
+                execPairTraced(tp, state, base);
+                break;
+            }
+            default: // TO_END
+            {
+                runGroup(*v, v->endPre, base);
+                TExit &x = v->exits[op->aux];
+                setExitPc(x, state);
+                if (!x.programEnd)
+                {
+                    const uint64_t at = base + x.cycle;
+                    if (TVariant *next = chainTarget(x, state, at))
+                    {
+                        chainSlots(*v, x);
+                        pairs += x.pairs;
+                        stall += x.stall;
+                        base = at;
+                        cyc = at;
+                        v = next;
+                        op = v->ops.data();
+                        continue;
+                    }
+                }
+                exit = &x;
+                endExit = true;
+                break;
+            }
+            }
+            ++op;
+        }
+        compiled = false;
+        cp = nullptr;
+        upOut = upRes;
+        loOut = loRes;
+        leaveTrace(*v, *exit, base);
+        pairs += exit->pairs;
+        stall += exit->stall;
+        programEnded = exit->programEnd;
+        // A block left at its end can be linked to the block the next tryTrace finds.
+        lastExit = (exit->programEnd || !endExit) ? nullptr : exit;
+    }
+
+    // One block from state.pc. false: the caller interprets one pair instead.
+    bool tryTrace(VU1State &state, const uint8_t *code, uint32_t codeSize, uint64_t &pairs, uint64_t &stall,
+                  bool &programEnded)
+    {
+        TExit *from = lastExit;
+        lastExit = nullptr;
+        if (storeCount || accPendMask)
+            return false;
+        TBlock *b = findBlock(code, codeSize, state.pc);
+        if (!b)
+        {
+            return false;
+        }
+        uint8_t key[kKeyMax];
+        const uint32_t keyLen = traceKey(key);
+        if (!keyLen)
+        {
+            return false;
+        }
+        TVariant *v = nullptr;
+        for (auto &c : b->variants)
+        {
+            if (c->keyLen == keyLen && std::memcmp(c->key, key, keyLen) == 0)
+            {
+                v = c.get();
+                break;
+            }
+        }
+        if (!v)
+        {
+            if (b->variants.size() >= kMaxVariants)
+            {
+                return false;
+            }
+            auto nv = std::make_unique<TVariant>();
+            std::memcpy(nv->key, key, keyLen);
+            nv->keyLen = keyLen;
+            if (!compileVariant(*b, *nv))
+            {
+                nv->ops.clear(); // remembered as "not schedulable"
+                nv->pairs.clear();
+                nv->pend.clear();
+                nv->exits.clear();
+            }
+            b->variants.push_back(std::move(nv));
+            v = b->variants.back().get();
+        }
+        if (v->ops.empty())
+        {
+            return false;
+        }
+        // The exit just left put exactly this key in flight (the state an exit leaves is static), so
+        // the next time it can continue into this variant without going through the queues.
+        if (from)
+        {
+            uint32_t i = 0;
+            while (i < from->nLinks && from->links[i].pc != state.pc)
+                ++i;
+            if (i == from->nLinks)
+            {
+                if (from->nLinks < TExit::kLinks)
+                    ++from->nLinks;
+                else
+                    i = static_cast<uint32_t>(useCounter++ % TExit::kLinks);
+            }
+            from->links[i] = {state.pc, b, v};
+        }
+        if (cyc + v->lastIssue >= curBudgetEnd)
+        {
+            return false;
+        }
+        if (v->kickAtStart && kickActive)
+            return false;
+        if (kickActive && kickFailCycle(cyc) <= cyc + v->lastIssue + 1u)
+            return false; // the transfer stops the unit inside the block: interpret up to it
+        runVariant(v, state, pairs, stall, programEnded);
+        return true;
+    }
+
     // ---- run (reference: VU1Interpreter::run) ----
 
     DPair unaligned{};
@@ -2126,12 +3826,24 @@ struct ps2vu::FastVu::Impl
         if (decoded.size() < codeSize / 8u)
             decoded.resize(codeSize / 8u);
         loadState(state);
+        curCodeSize = codeSize;
+        const bool trace = traceEngineSelected();
+        if (trace)
+        {
+            if (++runGen == 0u)
+                runGen = 1u;
+            if (tcache.size() < codeSize / 8u)
+                tcache.resize(codeSize / 8u);
+        }
 
         const uint64_t startCycle = cyc;
         uint64_t pairs = 0u, stall = 0u;
         const int previousRounding = std::fegetround();
         const bool vuRounding = std::fesetround(FE_TOWARDZERO) == 0;
         const uint64_t budgetEnd = cyc + maxCycles;
+        curBudgetEnd = budgetEnd;
+        curCode = code;
+        lastExit = nullptr;
         bool programEnded = false;
 
         if (cyc < budgetEnd && !stopRequested)
@@ -2140,6 +3852,14 @@ struct ps2vu::FastVu::Impl
         {
             if (state.pc + 8u > codeSize)
                 break;
+            if (trace && (state.pc & 7u) == 0u && !state.branchPending && !state.ebit && !state.haltAfterDelaySlot &&
+                tryTrace(state, code, codeSize, pairs, stall, programEnded))
+            {
+                if (programEnded)
+                    break;
+                continue;
+            }
+            lastExit = nullptr;
             const DPair &d = fetch(code, state.pc);
             if (d.reservedUpper || d.reservedLower)
             {

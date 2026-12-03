@@ -1,6 +1,7 @@
-// Differential tests: the fast VU engine (vu/ps2_vu1_fast.cpp) against the reference VU1Interpreter
-// on random microprograms (every decodable instruction, odd operands, budget cut-offs and MSCNT
-// resumes) and on an RW-style vertex transform loop, which also reports microseconds per program.
+// Differential tests: the fast and trace VU engines (vu/ps2_vu1_fast.cpp) against the reference
+// VU1Interpreter on random microprograms (every decodable instruction, odd operands, budget cut-offs,
+// MSCNT resumes, reruns of cached blocks) and on an RW-style vertex transform loop, which also reports
+// microseconds per program.
 
 #include "MiniTest.h"
 #include "runtime/gs/gs_frontend.h"
@@ -10,6 +11,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -189,7 +191,8 @@ namespace
         return (uint32_t(op) << 25) | (uint32_t(vi()) << 16) | (uint32_t(vi()) << 11) | (static_cast<uint32_t>(off) & 0x7FFu);
     }
 
-    void runBoth(Machine &ref, Machine &fast, bool resume, uint32_t startPC, uint32_t maxCycles, GS &gs)
+    void runBoth(Machine &ref, Machine &fast, bool resume, uint32_t startPC, uint32_t maxCycles, GS &gs,
+                 ps2vu::Engine engine = ps2vu::Engine::Fast)
     {
         ps2vu::setEngineOverride(ps2vu::Engine::Reference);
         ps2vu::setGifSinkOverride(Sink::fn, &ref.sink);
@@ -197,7 +200,7 @@ namespace
             ref.vu.resume(ref.code.data(), PS2_VU1_CODE_SIZE, ref.data.data(), PS2_VU1_DATA_SIZE, gs, nullptr, 0x10, 0x20, maxCycles);
         else
             ref.vu.execute(ref.code.data(), PS2_VU1_CODE_SIZE, ref.data.data(), PS2_VU1_DATA_SIZE, gs, nullptr, startPC, 0x10, 0x20, maxCycles);
-        ps2vu::setEngineOverride(ps2vu::Engine::Fast);
+        ps2vu::setEngineOverride(engine);
         ps2vu::setGifSinkOverride(Sink::fn, &fast.sink);
         if (resume)
             fast.vu.resume(fast.code.data(), PS2_VU1_CODE_SIZE, fast.data.data(), PS2_VU1_DATA_SIZE, gs, nullptr, 0x10, 0x20, maxCycles);
@@ -256,6 +259,109 @@ namespace
         s.vi[3] = 64;
         s.vi[4] = 0xFF;
     }
+
+    // Random microprograms run on the reference and on `engine`, compared after every call. With
+    // `rerun`, each program is also run again from the start (and cut and resumed again), so the
+    // trace engine replays the blocks and links it compiled on the first run.
+    size_t fuzzPrograms(ps2vu::Engine engine, uint32_t seed, uint32_t kPrograms, bool rerun, const char *label)
+    {
+        GS gs;
+        std::mt19937 rng(seed);
+        Machine ref, fast;
+        size_t failures = 0;
+        uint64_t pairsRun = 0;
+        for (uint32_t prog = 0; prog < kPrograms && failures < 5u; ++prog)
+        {
+            const uint32_t pairs = 16u + rng() % 48u;
+            std::fill(ref.code.begin(), ref.code.end(), uint8_t(0));
+            for (uint32_t i = 0; i < pairs; ++i)
+            {
+                uint32_t up = randomUpper(rng);
+                uint32_t lo = randomLower(rng, i, pairs);
+                if (rng() % 24u == 0)
+                {
+                    up |= 0x80000000u; // I bit: lower is the immediate
+                    const float imm = randomFloat(rng);
+                    std::memcpy(&lo, &imm, 4);
+                }
+                if (rng() % 64u == 0)
+                    up |= (rng() & 1u) ? 0x10000000u : 0x08000000u; // D or T
+                if (i + 2u == pairs)
+                    up |= 0x40000000u; // E
+                std::memcpy(ref.code.data() + i * 8u, &lo, 4);
+                std::memcpy(ref.code.data() + i * 8u + 4u, &up, 4);
+            }
+            fast.code = ref.code;
+            for (size_t w = 0; w < ref.data.size(); w += 4)
+            {
+                const float f = randomFloat(rng);
+                std::memcpy(ref.data.data() + w, &f, 4);
+            }
+            // A valid GIF packet at qword 0x80 for XGKICKs that land there.
+            const uint64_t tag = 3ull | (1ull << 15) | (1ull << 60);
+            std::memcpy(ref.data.data() + 0x80u * 16u, &tag, 8);
+            fast.data = ref.data;
+
+            VU1State init{};
+            for (int r = 1; r < 32; ++r)
+                for (int c = 0; c < 4; ++c)
+                    init.vf[r][c] = randomFloat(rng);
+            init.vf[0][3] = 1.0f;
+            for (int r = 1; r < 16; ++r)
+                init.vi[r] = static_cast<int16_t>(rng() % 4u == 0 ? 0x80 : rng() % 1024u);
+            for (int c = 0; c < 4; ++c)
+                init.acc[c] = randomFloat(rng);
+            init.q = randomFloat(rng);
+            init.p = randomFloat(rng);
+            init.i = randomFloat(rng);
+            init.r = 0x3F800000u | (rng() & 0x7FFFFFu);
+            init.status = rng() & 0xFFFu;
+            init.mac = rng() & 0xFFFFu;
+            init.clip = rng() & 0xFFFFFFu;
+            init.dBitEnabled = (rng() & 1u) != 0u;
+            init.tBitEnabled = (rng() & 1u) != 0u;
+            // Fresh pipelines every program, but keep the cycle counters running.
+            const uint64_t refCycles = ref.vu.state().cycles, fastCycles = fast.vu.state().cycles;
+            ref.vu.state() = init;
+            fast.vu.state() = init;
+            ref.vu.state().cycles = refCycles;
+            fast.vu.state().cycles = fastCycles;
+            ref.sink.bytes.clear();
+            fast.sink.bytes.clear();
+
+            const uint32_t budgets[5] = {1u + rng() % 40u, 1u + rng() % 200u, 4000u, rerun ? 1u + rng() % 300u : 0u, 4000u};
+            const int calls = rerun ? 5 : 3;
+            for (int call = 0; call < calls; ++call)
+            {
+                runBoth(ref, fast, call != 0 && call != 3, 0u, budgets[call], gs, engine);
+                std::string d = diffState(ref.vu.state(), fast.vu.state());
+                if (d.empty() && ref.data != fast.data)
+                    d = "VU data memory";
+                if (d.empty() && ref.sink.bytes != fast.sink.bytes)
+                    d = "PATH1 output";
+                if (!d.empty())
+                {
+                    std::printf("[%s] program %u call %d differs: %s\n", label, prog, call, d.c_str());
+                    if (std::getenv("PS2X_VU1_FUZZ_DUMP")) // print the failing program
+                    {
+                        for (uint32_t i = 0; i < pairs; ++i)
+                        {
+                            uint32_t lo, up;
+                            std::memcpy(&lo, ref.code.data() + i * 8u, 4);
+                            std::memcpy(&up, ref.code.data() + i * 8u + 4u, 4);
+                            std::printf("  %02u: %08x %08x\n", i, up, lo);
+                        }
+                        std::printf("  budgets %u %u %u; pc ref %u fast %u\n", budgets[0], budgets[1], budgets[2], ref.vu.state().pc, fast.vu.state().pc);
+                    }
+                    ++failures;
+                    break;
+                }
+            }
+            pairsRun += pairs;
+        }
+        std::printf("[%s] %u random programs compared (%llu pairs)\n", label, kPrograms, static_cast<unsigned long long>(pairsRun));
+        return failures;
+    }
 }
 
 void register_ps2_vu1_fast_tests()
@@ -264,91 +370,18 @@ void register_ps2_vu1_fast_tests()
     {
         tc.Run("fast engine matches the reference bit for bit on random microprograms", [](TestCase &t)
         {
-            GS gs;
-            std::mt19937 rng(0x5EEDu);
-            Machine ref, fast;
-            size_t failures = 0;
-            uint64_t pairsRun = 0;
-            constexpr uint32_t kPrograms = 1500u;
-            for (uint32_t prog = 0; prog < kPrograms && failures < 5u; ++prog)
-            {
-                const uint32_t pairs = 16u + rng() % 48u;
-                std::fill(ref.code.begin(), ref.code.end(), uint8_t(0));
-                for (uint32_t i = 0; i < pairs; ++i)
-                {
-                    uint32_t up = randomUpper(rng);
-                    uint32_t lo = randomLower(rng, i, pairs);
-                    if (rng() % 24u == 0)
-                    {
-                        up |= 0x80000000u; // I bit: lower is the immediate
-                        const float imm = randomFloat(rng);
-                        std::memcpy(&lo, &imm, 4);
-                    }
-                    if (rng() % 64u == 0)
-                        up |= (rng() & 1u) ? 0x10000000u : 0x08000000u; // D or T
-                    if (i + 2u == pairs)
-                        up |= 0x40000000u; // E
-                    std::memcpy(ref.code.data() + i * 8u, &lo, 4);
-                    std::memcpy(ref.code.data() + i * 8u + 4u, &up, 4);
-                }
-                fast.code = ref.code;
-                for (size_t w = 0; w < ref.data.size(); w += 4)
-                {
-                    const float f = randomFloat(rng);
-                    std::memcpy(ref.data.data() + w, &f, 4);
-                }
-                // A valid GIF packet at qword 0x80 for XGKICKs that land there.
-                const uint64_t tag = 3ull | (1ull << 15) | (1ull << 60);
-                std::memcpy(ref.data.data() + 0x80u * 16u, &tag, 8);
-                fast.data = ref.data;
+            t.Equals(fuzzPrograms(ps2vu::Engine::Fast, 0x5EEDu, 1500u, false, "vu1fast"), size_t(0),
+                     "fast and reference engines must agree");
+        });
 
-                VU1State init{};
-                for (int r = 1; r < 32; ++r)
-                    for (int c = 0; c < 4; ++c)
-                        init.vf[r][c] = randomFloat(rng);
-                init.vf[0][3] = 1.0f;
-                for (int r = 1; r < 16; ++r)
-                    init.vi[r] = static_cast<int16_t>(rng() % 4u == 0 ? 0x80 : rng() % 1024u);
-                for (int c = 0; c < 4; ++c)
-                    init.acc[c] = randomFloat(rng);
-                init.q = randomFloat(rng);
-                init.p = randomFloat(rng);
-                init.i = randomFloat(rng);
-                init.r = 0x3F800000u | (rng() & 0x7FFFFFu);
-                init.status = rng() & 0xFFFu;
-                init.mac = rng() & 0xFFFFu;
-                init.clip = rng() & 0xFFFFFFu;
-                init.dBitEnabled = (rng() & 1u) != 0u;
-                init.tBitEnabled = (rng() & 1u) != 0u;
-                // Fresh pipelines every program, but keep the cycle counters running.
-                const uint64_t refCycles = ref.vu.state().cycles, fastCycles = fast.vu.state().cycles;
-                ref.vu.state() = init;
-                fast.vu.state() = init;
-                ref.vu.state().cycles = refCycles;
-                fast.vu.state().cycles = fastCycles;
-                ref.sink.bytes.clear();
-                fast.sink.bytes.clear();
-
-                const uint32_t budgets[3] = {1u + rng() % 40u, 1u + rng() % 200u, 4000u};
-                for (int call = 0; call < 3; ++call)
-                {
-                    runBoth(ref, fast, call != 0, 0u, budgets[call], gs);
-                    std::string d = diffState(ref.vu.state(), fast.vu.state());
-                    if (d.empty() && ref.data != fast.data)
-                        d = "VU data memory";
-                    if (d.empty() && ref.sink.bytes != fast.sink.bytes)
-                        d = "PATH1 output";
-                    if (!d.empty())
-                    {
-                        std::printf("[vu1fast] program %u call %d differs: %s\n", prog, call, d.c_str());
-                        ++failures;
-                        break;
-                    }
-                }
-                pairsRun += pairs;
-            }
-            std::printf("[vu1fast] %u random programs compared (%llu pairs)\n", kPrograms, static_cast<unsigned long long>(pairsRun));
-            t.Equals(failures, size_t(0), "fast and reference engines must agree");
+        tc.Run("trace engine matches the reference bit for bit on random microprograms", [](TestCase &t)
+        {
+            // Same programs as above, then other seeds with every program run again from its start
+            // and cut/resumed again (cached blocks, variants and block links are used the second time).
+            size_t failures = fuzzPrograms(ps2vu::Engine::Trace, 0x5EEDu, 1500u, false, "vu1trace");
+            failures += fuzzPrograms(ps2vu::Engine::Trace, 0x7EACEu, 1500u, true, "vu1trace-rerun");
+            failures += fuzzPrograms(ps2vu::Engine::Fast, 0x7EACEu, 300u, true, "vu1fast-rerun");
+            t.Equals(failures, size_t(0), "trace and reference engines must agree");
         });
 
         tc.Run("per-pair cost report", [](TestCase &t)
@@ -380,10 +413,10 @@ void register_ps2_vu1_fast_tests()
                     std::memcpy(code + i * 8u + 4u, &up, 4);
                 }
                 mem.markVU1CodeModified();
-                double ns[2] = {0, 0};
-                for (int e = 0; e < 2; ++e)
+                double ns[3] = {0, 0, 0};
+                for (int e = 0; e < 3; ++e)
                 {
-                    ps2vu::setEngineOverride(e == 0 ? ps2vu::Engine::Reference : ps2vu::Engine::Fast);
+                    ps2vu::setEngineOverride(static_cast<ps2vu::Engine>(e)); // Reference, Fast, Trace
                     VU1Interpreter vu(VU1Interpreter::Unit::VU1);
                     for (int c = 1; c < 16; ++c)
                         for (int l = 0; l < 4; ++l)
@@ -397,8 +430,8 @@ void register_ps2_vu1_fast_tests()
                     }
                 }
                 ps2vu::setEngineOverride(ps2vu::Engine::Default);
-                std::printf("[vu1bench] %-10s ref %.1f ns/pair, fast %.1f ns/pair (%.1fx)\n", k.name, ns[0] / 5 / kPairs,
-                            ns[1] / 5 / kPairs, ns[0] / ns[1]);
+                std::printf("[vu1bench] %-10s ref %.1f ns/pair, fast %.1f ns/pair (%.1fx), trace %.1f ns/pair (%.1fx)\n", k.name,
+                            ns[0] / 5 / kPairs, ns[1] / 5 / kPairs, ns[0] / ns[1], ns[2] / 5 / kPairs, ns[0] / ns[2]);
             }
         });
 
@@ -413,13 +446,13 @@ void register_ps2_vu1_fast_tests()
             mem.markVU1CodeModified();
 
             constexpr int kPrograms = 400;
-            double ns[2] = {0, 0};
-            std::vector<uint8_t> outData[2];
-            std::vector<uint8_t> outGif[2];
-            VU1State outState[2];
-            for (int e = 0; e < 2; ++e)
+            double ns[3] = {0, 0, 0};
+            std::vector<uint8_t> outData[3];
+            std::vector<uint8_t> outGif[3];
+            VU1State outState[3];
+            for (int e = 0; e < 3; ++e)
             {
-                ps2vu::setEngineOverride(e == 0 ? ps2vu::Engine::Reference : ps2vu::Engine::Fast);
+                ps2vu::setEngineOverride(static_cast<ps2vu::Engine>(e)); // Reference, Fast, Trace
                 VU1Interpreter vu(VU1Interpreter::Unit::VU1);
                 Sink sink;
                 ps2vu::setGifSinkOverride(Sink::fn, &sink);
@@ -436,12 +469,16 @@ void register_ps2_vu1_fast_tests()
                 outState[e] = vu.state();
             }
             ps2vu::setEngineOverride(ps2vu::Engine::Default);
-            const double refUs = ns[0] / kPrograms / 1000.0, fastUs = ns[1] / kPrograms / 1000.0;
-            std::printf("[vu1bench] transform 64 verts (~%llu cycles): ref %.2f us/program, fast %.2f us/program, speedup %.1fx\n",
-                        static_cast<unsigned long long>(outState[0].cycles / kPrograms), refUs, fastUs, refUs / fastUs);
-            t.IsTrue(outData[0] == outData[1], "VU data must match");
-            t.IsTrue(outGif[0] == outGif[1], "PATH1 output must match");
-            t.IsTrue(diffState(outState[0], outState[1]).empty(), "registers must match");
+            const double refUs = ns[0] / kPrograms / 1000.0, fastUs = ns[1] / kPrograms / 1000.0, traceUs = ns[2] / kPrograms / 1000.0;
+            std::printf("[vu1bench] transform 64 verts (~%llu cycles): ref %.2f us/program, fast %.2f (%.1fx), trace %.2f (%.1fx)\n",
+                        static_cast<unsigned long long>(outState[0].cycles / kPrograms), refUs, fastUs, refUs / fastUs, traceUs,
+                        refUs / traceUs);
+            for (int e = 1; e < 3; ++e)
+            {
+                t.IsTrue(outData[0] == outData[e], "VU data must match");
+                t.IsTrue(outGif[0] == outGif[e], "PATH1 output must match");
+                t.IsTrue(diffState(outState[0], outState[e]).empty(), "registers must match");
+            }
             t.IsTrue(!outGif[0].empty(), "the program kicks a packet");
         });
     });
