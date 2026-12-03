@@ -21,6 +21,7 @@ void register_ps2_sif_dma_tests();
 void register_ps2_recompiler_tests();
 void register_ps2_runtime_expansion_tests();
 void register_ps2_float_semantics_tests();
+void register_ps2_mmi_macro_tests();
 void register_ps2_audio_stream_tests();
 void reset_ps2_test_function_table();
 
@@ -59,6 +60,7 @@ int main()
     register_ps2_recompiler_tests();
     register_ps2_runtime_expansion_tests();
     register_ps2_float_semantics_tests();
+    register_ps2_mmi_macro_tests();
     register_ps2_audio_stream_tests();
     int res = MiniTest::Run();
     std::cout.flush();

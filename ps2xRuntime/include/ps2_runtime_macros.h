@@ -726,8 +726,11 @@ inline __m128i ps2_psubsw(__m128i a, __m128i b)
 #define PS2_PCEQB(a, b) _mm_cmpeq_epi8((__m128i)(a), (__m128i)(b))
 
 // Packed Absolute (PABS)
-#define PS2_PABSW(a) _mm_abs_epi32((__m128i)(a))
-#define PS2_PABSH(a) _mm_abs_epi16((__m128i)(a))
+// R5900 PABSW/PABSH saturate: |0x80000000| = 0x7FFFFFFF, |0x8000| = 0x7FFF (host abs leaves them negative).
+#define PS2_PABSW(a) ps2_pabs_sat_epi32(_mm_abs_epi32((__m128i)(a)))
+#define PS2_PABSH(a) ps2_pabs_sat_epi16(_mm_abs_epi16((__m128i)(a)))
+inline __m128i ps2_pabs_sat_epi32(__m128i abs) { return _mm_sub_epi32(abs, _mm_srli_epi32(abs, 31)); }
+inline __m128i ps2_pabs_sat_epi16(__m128i abs) { return _mm_sub_epi16(abs, _mm_srli_epi16(abs, 15)); }
 #define PS2_PABSB(a) _mm_abs_epi8((__m128i)(a))
 
 // Packed Pack (PPAC) - Packs larger elements into smaller ones
@@ -776,17 +779,42 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
 }
 #define PS2_PPACB(a, b) ps2_ppacb((__m128i)(a), (__m128i)(b))
 
-// Packed Interleave (PINT)
-#define PS2_PINTH(a, b) _mm_unpacklo_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
-#define PS2_PINTEH(a, b) _mm_unpackhi_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
+// Packed Interleave (PINT), a = rs, b = rt
+// PINTH: rd.h[2i] = rt.h[i], rd.h[2i+1] = rs.h[4+i] (upper half of rs with lower half of rt).
+#define PS2_PINTH(a, b) _mm_unpacklo_epi16((__m128i)(b), _mm_srli_si128((__m128i)(a), 8))
+// PINTEH: rd.h[2i] = rt.h[2i], rd.h[2i+1] = rs.h[2i] (even halfwords of both).
+#define PS2_PINTEH(a, b) _mm_or_si128(_mm_and_si128((__m128i)(b), _mm_set1_epi32(0xFFFF)), _mm_slli_epi32((__m128i)(a), 16))
 
 // Packed Multiply-Add (PMADD)
 #define PS2_PMADDW(a, b) _mm_add_epi32(_mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(1, 0, 3, 2)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(1, 0, 3, 2))), _mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0))))
 
-// Packed Variable Shifts
-#define PS2_PSLLVW(a, b) _mm_custom_sllv_epi32((__m128i)(a), (__m128i)(b))
-#define PS2_PSRLVW(a, b) _mm_custom_srlv_epi32((__m128i)(a), (__m128i)(b))
-#define PS2_PSRAVW(a, b) _mm_custom_srav_epi32((__m128i)(a), (__m128i)(b))
+// Packed Variable Shifts, a = rs (shift amounts), b = rt (values). Only words 0 and 2 take part: each
+// doubleword of rd is the 32-bit result for rt.w[2i] shifted by rs.w[2i] & 31, sign-extended to 64 bits.
+inline __m128i ps2_pvarshift_w(__m128i rs, __m128i rt, int kind)
+{
+    alignas(16) uint32_t s[4];
+    alignas(16) uint32_t v[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(s), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(v), rt);
+    int64_t r[2];
+    for (int i = 0; i < 2; ++i)
+    {
+        const uint32_t sa = s[i * 2] & 0x1Fu;
+        const uint32_t value = v[i * 2];
+        int32_t word;
+        if (kind == 0)
+            word = static_cast<int32_t>(value << sa);
+        else if (kind == 1)
+            word = static_cast<int32_t>(value >> sa);
+        else
+            word = static_cast<int32_t>(value) >> sa;
+        r[i] = word;
+    }
+    return _mm_set_epi64x(r[1], r[0]);
+}
+#define PS2_PSLLVW(a, b) ps2_pvarshift_w((__m128i)(a), (__m128i)(b), 0)
+#define PS2_PSRLVW(a, b) ps2_pvarshift_w((__m128i)(a), (__m128i)(b), 1)
+#define PS2_PSRAVW(a, b) ps2_pvarshift_w((__m128i)(a), (__m128i)(b), 2)
 
 inline __m128i _mm_custom_sllv_epi32(__m128i a, __m128i count)
 {
@@ -1034,9 +1062,12 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 }
 #define PS2_QFSRV(rs, rt, sa) ps2_qfsrv((__m128i)(rs), (__m128i)(rt), (uint32_t)(sa))
 #define PS2_PCPYLD(rs, rt) _mm_unpacklo_epi64(rt, rs)
-#define PS2_PEXEH(rs) _mm_shufflelo_epi16(_mm_shufflehi_epi16(rs, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1))
-#define PS2_PEXEW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(2, 3, 0, 1))
-#define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(0, 3, 2, 1))
+// PEXEH: in each doubleword h0 <-> h2 (h1, h3 unchanged).
+#define PS2_PEXEH(rt) _mm_shufflelo_epi16(_mm_shufflehi_epi16((__m128i)(rt), _MM_SHUFFLE(3, 0, 1, 2)), _MM_SHUFFLE(3, 0, 1, 2))
+// PEXEW: w0 <-> w2 (w1, w3 unchanged).
+#define PS2_PEXEW(rt) _mm_shuffle_epi32((__m128i)(rt), _MM_SHUFFLE(3, 0, 1, 2))
+// PROT3W: rotates the low three words, w3 unchanged: rd = {w1, w2, w0, w3}.
+#define PS2_PROT3W(rt) _mm_shuffle_epi32((__m128i)(rt), _MM_SHUFFLE(3, 0, 2, 1))
 
 // Additional VU0 operations
 #define PS2_VSQRT(x) sqrtf(x)
