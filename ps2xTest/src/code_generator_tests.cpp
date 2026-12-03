@@ -1401,6 +1401,29 @@ void register_code_generator_tests()
             }
         });
 
+        tc.Run("PADDUH/PSUBUH saturate unsigned; PSLLH/PSRLH/PSRAH use sa[3:0]", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            auto mmi = [&](uint8_t function, uint8_t sa) {
+                Instruction inst{};
+                inst.isMMI = true;
+                inst.opcode = OPCODE_MMI;
+                inst.function = function;
+                inst.sa = sa;
+                inst.rd = 3;
+                inst.rs = 4;
+                inst.rt = 5;
+                return gen.translateInstruction(inst);
+            };
+            t.IsTrue(mmi(MMI_MMI1, MMI1_PADDUH).find("_mm_adds_epu16(GPR_VEC(ctx, 4), GPR_VEC(ctx, 5))") != std::string::npos,
+                     "PADDUH must saturate");
+            t.IsTrue(mmi(MMI_MMI1, MMI1_PSUBUH).find("_mm_subs_epu16(GPR_VEC(ctx, 4), GPR_VEC(ctx, 5))") != std::string::npos,
+                     "PSUBUH must saturate");
+            // sa = 17: the R5900 uses sa & 15 = 1; the host intrinsic would clear (or sign-fill) every lane.
+            t.IsTrue(mmi(MMI_PSLLH, 17).find("_mm_slli_epi16(GPR_VEC(ctx, 5), 1)") != std::string::npos, "PSLLH sa & 15");
+            t.IsTrue(mmi(MMI_PSRLH, 17).find("_mm_srli_epi16(GPR_VEC(ctx, 5), 1)") != std::string::npos, "PSRLH sa & 15");
+            t.IsTrue(mmi(MMI_PSRAH, 17).find("_mm_srai_epi16(GPR_VEC(ctx, 5), 1)") != std::string::npos, "PSRAH sa & 15");
+        });
+
         tc.Run("GTA SA vec4 packer (mfc1 x4 + PEXEW x2 + PPACW, 0x38E478) yields RGBA, not R,stale,B,VIFcode", [](TestCase &t) {
             // SLUS-20946 0x38E478..0x38E4D4 builds the material-colour qword sent to VU1 (UNPACK V4-32 @1019):
             //   mfc1 v0,A ; mfc1 v1,G ; pexew v0,v0 ; pexew v1,v1 ; mfc1 v0,B ; mfc1 v1,R ; ppacw v0,v0,v1 ; sq v0
