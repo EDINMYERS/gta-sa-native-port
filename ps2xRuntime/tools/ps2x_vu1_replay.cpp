@@ -1,9 +1,9 @@
 // ps2x_vu1_replay: replays VU1 microprogram runs captured with PS2X_VU1_CAPTURE=<dir> through the
-// reference and/or fast VU1 engines, reports microseconds per program and checks that both engines
+// reference, fast and/or trace VU1 engines, reports microseconds per program and checks that the engines
 // (and the game run that produced the capture) agree bit for bit on VU data memory, VU registers and
 // PATH1 (XGKICK) output.
 //
-//   ps2x_vu1_replay <captureDir> [--iters N] [--engine both|ref|fast] [--limit N] [--instant-kick] [--verbose]
+//   ps2x_vu1_replay <captureDir> [--iters N] [--engine all|both|ref|fast|trace] [--limit N] [--instant-kick] [--verbose]
 //
 // PATH1 packets are collected instead of being sent to a GS, so the times are interpreter-only.
 
@@ -165,13 +165,13 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: ps2x_vu1_replay <captureDir> [--iters N] [--engine both|ref|fast] [--limit N] "
+        std::fprintf(stderr, "usage: ps2x_vu1_replay <captureDir> [--iters N] [--engine all|both|ref|fast|trace] [--limit N] "
                              "[--instant-kick] [--verbose]\n");
         return 2;
     }
     const std::filesystem::path dir = argv[1];
     int iters = 5;
-    std::string engineArg = "both";
+    std::string engineArg = "all";
     size_t limit = ~size_t(0);
     bool verbose = false;
     for (int i = 2; i < argc; ++i)
@@ -218,10 +218,13 @@ int main(int argc, char **argv)
     GS gs; // never reached: PATH1 goes to the sink
 
     std::vector<Engine> engines;
-    if (engineArg == "both" || engineArg == "ref")
+    const bool all = engineArg == "all";
+    if (all || engineArg == "both" || engineArg == "ref")
         engines.push_back({"ref", ps2vu::Engine::Reference});
-    if (engineArg == "both" || engineArg == "fast")
+    if (all || engineArg == "both" || engineArg == "fast")
         engines.push_back({"fast", ps2vu::Engine::Fast});
+    if (all || engineArg == "trace")
+        engines.push_back({"trace", ps2vu::Engine::Trace});
 
     uint64_t captureGifBytes = 0, resumes = 0;
     for (const Record &r : records)
@@ -232,38 +235,55 @@ int main(int argc, char **argv)
     std::printf("records=%zu (mscnt=%llu) microcode=%zu gifKB=%.1f iters=%d\n", records.size(),
                 static_cast<unsigned long long>(resumes), code.size(), captureGifBytes / 1024.0, iters);
 
+    // Warm-up + results, then timed passes interleaved across engines (the machine may be shared);
+    // the median pass is reported.
     for (Engine &e : engines)
+        runPass(e, records, code, mem, gs, true);
+    std::vector<std::vector<double>> passNs(engines.size());
+    for (int it = 0; it < iters; ++it)
     {
-        runPass(e, records, code, mem, gs, true); // warm-up + results
-        e.totalNs = 0.0;
-        for (int it = 0; it < iters; ++it)
-            runPass(e, records, code, mem, gs, false);
-        const double perProgram = e.totalNs / (static_cast<double>(iters) * records.size()) / 1000.0;
-        std::printf("%-4s  %.2f us/program  (%.1f ms per pass)\n", e.name, perProgram, e.totalNs / iters / 1e6);
+        for (size_t i = 0; i < engines.size(); ++i)
+        {
+            engines[i].totalNs = 0.0;
+            runPass(engines[i], records, code, mem, gs, false);
+            passNs[i].push_back(engines[i].totalNs);
+        }
     }
-    if (engines.size() == 2u)
-        std::printf("speedup fast vs ref: %.2fx\n", engines[0].totalNs / std::max(1.0, engines[1].totalNs));
+    std::vector<double> median(engines.size());
+    for (size_t i = 0; i < engines.size(); ++i)
+    {
+        std::vector<double> v = passNs[i];
+        std::sort(v.begin(), v.end());
+        median[i] = v[v.size() / 2u];
+        std::printf("%-5s %.2f us/program median (min %.2f max %.2f; %.1f ms per pass)\n", engines[i].name,
+                    median[i] / records.size() / 1000.0, v.front() / records.size() / 1000.0,
+                    v.back() / records.size() / 1000.0, median[i] / 1e6);
+    }
+    for (size_t i = 1; i < engines.size(); ++i)
+        std::printf("speedup %s vs %s: %.2fx\n", engines[i].name, engines[0].name, median[0] / std::max(1.0, median[i]));
+    if (engines.size() == 3u)
+        std::printf("speedup %s vs %s: %.2fx\n", engines[2].name, engines[1].name, median[1] / std::max(1.0, median[2]));
 
-    // Verification.
+    // Verification: every engine against the first one, and against the game capture.
     int status = 0;
-    if (engines.size() == 2u)
+    for (size_t e = 1; e < engines.size(); ++e)
     {
         size_t mismatches = 0;
         for (size_t i = 0; i < records.size(); ++i)
         {
-            const Result &a = engines[0].results[i], &b = engines[1].results[i];
+            const Result &a = engines[0].results[i], &b = engines[e].results[i];
             if (a.dataHash != b.dataHash || a.regsHash != b.regsHash || a.cycles != b.cycles || a.gif != b.gif)
             {
                 if (mismatches < 10u || verbose)
-                    std::printf("  ref/fast mismatch #%zu: data %d regs %d cycles %llu/%llu gif %zu/%zu bytes%s\n", i,
-                                a.dataHash != b.dataHash, a.regsHash != b.regsHash,
+                    std::printf("  %s/%s mismatch #%zu: data %d regs %d cycles %llu/%llu gif %zu/%zu bytes%s\n",
+                                engines[0].name, engines[e].name, i, a.dataHash != b.dataHash, a.regsHash != b.regsHash,
                                 static_cast<unsigned long long>(a.cycles), static_cast<unsigned long long>(b.cycles),
                                 a.gif.size(), b.gif.size(), a.gif == b.gif ? "" : " (differ)");
                 ++mismatches;
             }
         }
-        std::printf("ref vs fast: %zu/%zu records bit-identical (data, regs, cycles, PATH1)\n", records.size() - mismatches,
-                    records.size());
+        std::printf("%s vs %s: %zu/%zu records bit-identical (data, regs, cycles, PATH1)\n", engines[0].name,
+                    engines[e].name, records.size() - mismatches, records.size());
         if (mismatches)
             status = 3;
     }
