@@ -1424,6 +1424,80 @@ void register_code_generator_tests()
             t.IsTrue(mmi(MMI_PSRAH, 17).find("_mm_srai_epi16(GPR_VEC(ctx, 5), 1)") != std::string::npos, "PSRAH sa & 15");
         });
 
+        tc.Run("MMI HI/LO ops use all 128 bits of HI/LO (lo/hi = bits 0-63, lo1/hi1 = bits 64-127)", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            auto mmi = [&](uint8_t function, uint8_t sa) {
+                Instruction inst{};
+                inst.isMMI = true;
+                inst.opcode = OPCODE_MMI;
+                inst.function = function;
+                inst.sa = sa;
+                inst.rd = 3;
+                inst.rs = 4;
+                inst.rt = 5;
+                return gen.translateInstruction(inst);
+            };
+            auto has = [&](const std::string &out, const char *needle, const char *what) {
+                t.IsTrue(out.find(needle) != std::string::npos, std::string(what) + " missing '" + needle + "' in: " + out);
+            };
+
+            has(mmi(MMI_MMI2, MMI2_PMFHI), "SET_GPR_VEC(ctx, 3, _mm_set_epi64x((long long)ctx->hi1, (long long)ctx->hi))", "PMFHI");
+            has(mmi(MMI_MMI2, MMI2_PMFLO), "SET_GPR_VEC(ctx, 3, _mm_set_epi64x((long long)ctx->lo1, (long long)ctx->lo))", "PMFLO");
+            const std::string pmthi = mmi(MMI_MMI3, MMI3_PMTHI);
+            has(pmthi, "GPR_VEC(ctx, 4)", "PMTHI reads rs");
+            has(pmthi, "ctx->hi = mmD[0]; ctx->hi1 = mmD[1];", "PMTHI");
+            has(mmi(MMI_MMI3, MMI3_PMTLO), "ctx->lo = mmD[0]; ctx->lo1 = mmD[1];", "PMTLO");
+
+            // Word multiplies: words 0 and 2, each to its own pipeline, rd = two 64-bit products.
+            const std::string pmultw = mmi(MMI_MMI2, MMI2_PMULTW);
+            has(pmultw, "mmP0 = (uint64_t)((int64_t)mmS[0] * (int64_t)mmT[0])", "PMULTW signed w0");
+            has(pmultw, "mmP1 = (uint64_t)((int64_t)mmS[2] * (int64_t)mmT[2])", "PMULTW signed w2");
+            has(pmultw, "ctx->lo1 = Ps2SignExt32ToU64((uint32_t)mmP1); ctx->hi1 = Ps2SignExt32ToU64((uint32_t)(mmP1 >> 32))", "PMULTW lane 1");
+            has(pmultw, "SET_GPR_VEC(ctx, 3, _mm_set_epi64x((long long)mmP1, (long long)mmP0))", "PMULTW rd");
+            t.IsTrue(pmultw.find("Ps2HiLoToU64") == std::string::npos, "PMULTW must not accumulate");
+            has(mmi(MMI_MMI3, MMI3_PMULTUW), "mmP1 = (uint64_t)((uint64_t)(uint32_t)mmS[2] * (uint64_t)(uint32_t)mmT[2])", "PMULTUW unsigned");
+            const std::string pmaddw = mmi(MMI_MMI2, MMI2_PMADDW);
+            has(pmaddw, "(int64_t)mmS[2] * (int64_t)mmT[2]", "PMADDW signed");
+            has(pmaddw, "mmP1 = Ps2HiLoToU64(ctx->hi1, ctx->lo1) + mmP1", "PMADDW lane 1 accumulator");
+            has(mmi(MMI_MMI3, MMI3_PMADDUW), "mmP0 = Ps2HiLoToU64(ctx->hi, ctx->lo) + mmP0", "PMADDUW");
+            has(mmi(MMI_MMI3, MMI3_PMADDUW), "(uint64_t)(uint32_t)mmS[0]", "PMADDUW unsigned");
+            has(mmi(MMI_MMI2, MMI2_PMSUBW), "mmP1 = Ps2HiLoToU64(ctx->hi1, ctx->lo1) - mmP1", "PMSUBW");
+
+            // Divides: two lanes, rd untouched.
+            const std::string pdivw = mmi(MMI_MMI2, MMI2_PDIVW);
+            has(pdivw, "int32_t n = mmS[2], d = mmT[2]", "PDIVW lane 1");
+            has(pdivw, "ctx->lo1 = Ps2SignExt32ToU64((uint32_t)q); ctx->hi1 = Ps2SignExt32ToU64((uint32_t)r);", "PDIVW lane 1 result");
+            t.IsTrue(pdivw.find("SET_GPR") == std::string::npos, "PDIVW must not write rd: " + pdivw);
+            const std::string pdivuw = mmi(MMI_MMI3, MMI3_PDIVUW);
+            has(pdivuw, "uint32_t n = (uint32_t)mmS[2], d = (uint32_t)mmT[2]", "PDIVUW lane 1");
+            t.IsTrue(pdivuw.find("SET_GPR") == std::string::npos, "PDIVUW must not write rd: " + pdivuw);
+            const std::string pdivbw = mmi(MMI_MMI2, MMI2_PDIVBW);
+            has(pdivbw, "const int32_t mmD = (int16_t)mmT[0];", "PDIVBW halfword divisor");
+            has(pdivbw, "ctx->hi1 = ((uint64_t)mmHi[3] << 32) | mmHi[2];", "PDIVBW writes all four HI words");
+            t.IsTrue(pdivbw.find("SET_GPR") == std::string::npos, "PDIVBW must not write rd: " + pdivbw);
+
+            // Halfword multiplies: products 0,1->LO.w0,w1; 2,3->HI.w0,w1; 4,5->LO.w2,w3; 6,7->HI.w2,w3.
+            const char *rdHalf = "SET_GPR_VEC(ctx, 3, _mm_set_epi32((int)mmHi[2], (int)mmLo[2], (int)mmHi[0], (int)mmLo[0]))";
+            const std::string pmulth = mmi(MMI_MMI2, MMI2_PMULTH);
+            has(pmulth, "(int32_t)mmS[mmI] * (int32_t)mmT[mmI]", "PMULTH signed halfword products");
+            has(pmulth, "mmLo[1] = mmP[1];", "PMULTH p1");
+            has(pmulth, "mmHi[0] = mmP[2];", "PMULTH p2");
+            has(pmulth, "mmLo[2] = mmP[4];", "PMULTH p4");
+            has(pmulth, "mmHi[3] = mmP[7];", "PMULTH p7");
+            has(pmulth, rdHalf, "PMULTH rd");
+            has(pmulth, "ctx->lo1 = ((uint64_t)mmLo[3] << 32) | mmLo[2];", "PMULTH packs LO1");
+            const std::string pmaddh = mmi(MMI_MMI2, MMI2_PMADDH);
+            has(pmaddh, "uint32_t mmLo[4] = {(uint32_t)ctx->lo, (uint32_t)(ctx->lo >> 32), (uint32_t)ctx->lo1, (uint32_t)(ctx->lo1 >> 32)};", "PMADDH reads LO");
+            has(pmaddh, "mmHi[1] = mmHi[1] + mmP[3];", "PMADDH p3");
+            has(pmaddh, rdHalf, "PMADDH rd");
+            has(mmi(MMI_MMI2, MMI2_PMSUBH), "mmLo[3] = mmLo[3] - mmP[5];", "PMSUBH p5");
+            const std::string phmadh = mmi(MMI_MMI2, MMI2_PHMADH);
+            has(phmadh, "mmLo[0] = mmP[1] + mmP[0]; mmLo[1] = mmP[1];", "PHMADH pair 0");
+            has(phmadh, "mmHi[2] = mmP[7] + mmP[6]; mmHi[3] = mmP[7];", "PHMADH pair 3");
+            has(phmadh, rdHalf, "PHMADH rd");
+            has(mmi(MMI_MMI2, MMI2_PHMSBH), "mmHi[0] = mmP[3] - mmP[2]; mmHi[1] = ~mmP[3];", "PHMSBH pair 1");
+        });
+
         tc.Run("GTA SA vec4 packer (mfc1 x4 + PEXEW x2 + PPACW, 0x38E478) yields RGBA, not R,stale,B,VIFcode", [](TestCase &t) {
             // SLUS-20946 0x38E478..0x38E4D4 builds the material-colour qword sent to VU1 (UNPACK V4-32 @1019):
             //   mfc1 v0,A ; mfc1 v1,G ; pexew v0,v0 ; pexew v1,v1 ; mfc1 v0,B ; mfc1 v1,R ; ppacw v0,v0,v1 ; sq v0
