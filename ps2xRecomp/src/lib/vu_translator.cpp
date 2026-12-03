@@ -64,6 +64,8 @@ namespace ps2recomp
             }
         }
         case COP2_QMTC2:
+            if (rd == 0)
+                return "// QMTC2 write to VF0 ignored (VF0 is the constant (0,0,0,1))";
             return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps(GPR_VEC(ctx, {}));", rd, rt);
         case COP2_CTC2:
         {
