@@ -429,6 +429,8 @@ private:
     std::vector<uint8_t> m_pageRebuildScratch;
     // VRAM image of the pages a self-sampling primitive both reads and writes, as of its start.
     std::vector<uint8_t> m_preDrawVram;
+    // Pages imaged into m_preDrawVram for the current primitive (one flag per 8 KB page).
+    std::array<uint8_t, GSMem::TexturePageCache::kPageCount> m_preDrawCaptured{};
     std::vector<std::vector<UndoEntry>> m_undoLogs;
     // One texture page cache per band, kept between batches: each holds an 8 KB page copy.
     std::vector<GSMem::TexturePageCache> m_bandCaches;

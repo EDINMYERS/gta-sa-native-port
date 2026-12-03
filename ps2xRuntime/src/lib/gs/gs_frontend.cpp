@@ -112,10 +112,16 @@ namespace
 //   PS2X_GS_DUMP=<file.gs>      enables it
 //   PS2X_GS_DUMP_AT=<vsync>     starts at the first vblank whose tick is >= this (default 0)
 //   PS2X_GS_DUMP_FRAMES=<n>     vblanks to record (default 3)
+//   PS2X_GS_DUMP_MINBYTES=<n>   then keep recording (up to 120 more vblanks) until at least n bytes of GIF data were
+//                               recorded (default 0 = off; 4000000 catches a full GTA SA frame): a game drawing slower than the vblank count
+//                               would otherwise give a dump with only its per-vblank packets and no scene
 //   a file named <file.gs>.trigger, when it exists, also starts the recording at the next vblank
 // The freeze holds the raw values of the last A+D register writes, local memory at the vblank, and the
 // privileged registers; then every GIF packet the frontend processes, direct register writes, native image
 // uploads, framebuffer clears (as a sprite) and, per vblank, the privileged registers and a VSync packet.
+// GIF path (GifPathId, 0 = unknown) of the packet the arbiter is handing over; set in ps2_gif_arbiter.cpp.
+uint8_t g_ps2GifCurrentPath = 0u;
+
 namespace
 {
     uint64_t s_regShadow[256]{};
@@ -129,6 +135,9 @@ namespace
         std::string path;
         uint64_t startTick = 0u;
         uint32_t framesLeft = 3u;
+        uint64_t minBytes = 0u;
+        uint64_t recordedBytes = 0u;
+        uint32_t extraLeft = 120u;
         uint64_t lastTick = UINT64_MAX;
         FILE *file = nullptr;
 
@@ -146,6 +155,8 @@ namespace
                 startTick = std::strtoull(at, nullptr, 0);
             if (const char *n = std::getenv("PS2X_GS_DUMP_FRAMES"))
                 framesLeft = std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(n, nullptr, 0)));
+            if (const char *m = std::getenv("PS2X_GS_DUMP_MINBYTES"))
+                minBytes = std::strtoull(m, nullptr, 0);
         }
 
         void raw(const void *data, size_t size)
@@ -262,8 +273,10 @@ namespace
             if (!active || size == 0u)
                 return;
             value<uint8_t>(0u);
-            value<uint8_t>(2u); // PATH3
+            // PCSX2 path byte: 3 PATH1 (whole packet), 1 PATH2, 2 PATH3 (also: not from the GIF arbiter).
+            value<uint8_t>(g_ps2GifCurrentPath == 1u ? 3u : g_ps2GifCurrentPath == 2u ? 1u : 2u);
             value<uint32_t>(size);
+            recordedBytes += size;
             raw(data, size);
         }
 
@@ -362,7 +375,11 @@ namespace
                 raw(regs, sizeof(regs));
                 value<uint8_t>(1u);
                 value<uint8_t>(0u);
-                if (--framesLeft == 0u)
+                if (framesLeft > 1u)
+                    --framesLeft;
+                else if (recordedBytes < minBytes && extraLeft != 0u)
+                    --extraLeft;
+                else
                     stop();
                 return;
             }

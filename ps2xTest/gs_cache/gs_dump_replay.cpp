@@ -528,13 +528,14 @@ int main(int argc, char **argv)
     }
 
     uint32_t packetIndex = 0; // GIF packets fed so far in this pass
+    uint32_t tracePath = 2;   // dump path byte of the transfer being fed: 0/3 PATH1, 1 PATH2, 2 PATH3
     static FILE *trace = std::getenv("PS2X_REPLAY_TRACE") ? std::fopen(std::getenv("PS2X_REPLAY_TRACE"), "w") : nullptr;
     auto traceAd = [&](const uint8_t *d, uint32_t n)
     {
         // A+D (PACKED, REGS=0xE) register writes, for reading a frame's draw setup.
         if (!trace || loop != 0)
             return;
-        std::fprintf(trace, "pkt %u\n", packetIndex);
+        std::fprintf(trace, "pkt %u path %u\n", packetIndex, tracePath);
         const uint64_t lo = rd64(d), hi = rd64(d + 8);
         const uint32_t nloop = uint32_t(lo & 0x7FFF), flg = uint32_t((lo >> 58) & 3);
         uint32_t nreg = uint32_t((lo >> 60) & 0xF);
@@ -619,6 +620,7 @@ int main(int argc, char **argv)
         if (id == 0)
         {
             const uint8_t path = b[p + 1];
+            tracePath = path;
             const uint32_t size = rd32(b, p + 2);
             paths[std::min<uint32_t>(path, 4u)].push(b.data() + p + 6, size, [&](const uint8_t *d, uint32_t n)
                                                      { traceAd(d, n); gs.processGIFPacket(d, n); ++packetIndex; snapshot(); });

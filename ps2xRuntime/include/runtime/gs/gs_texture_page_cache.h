@@ -17,6 +17,7 @@ namespace GSMem
         {
             m_pageBase = UINT32_MAX;
             m_hasCopy = false;
+            m_sourcePage = nullptr;
         }
 
         // byteAddress is the wrapped, swizzled VRAM address. The returned
@@ -34,9 +35,19 @@ namespace GSMem
             {
                 m_pageBase = pageBase;
                 m_hasCopy = m_copyOnMiss && CopyRangeHas(pageBase / kPageSize);
+                m_sourcePage = nullptr;
                 if (m_hasCopy)
-                    std::memcpy(m_bytes.data(), (m_missSource ? m_missSource : vram) + pageBase, kPageSize);
+                {
+                    // The copy kept after the primitive is the page as loaded from live VRAM (what the parallel
+                    // page rebuild reproduces); the primitive itself samples the pre-draw image.
+                    std::memcpy(m_bytes.data(), vram + pageBase, kPageSize);
+                    // Only pages imaged at the primitive's start; any other page reads as loaded (live).
+                    if (m_missSource && m_missCaptured && m_missCaptured[(pageBase / kPageSize) % kPageCount])
+                        m_sourcePage = m_missSource + pageBase;
+                }
             }
+            if (m_sourcePage)
+                return m_sourcePage + (byteAddress & (kPageSize - 1u));
             return (m_hasCopy ? m_bytes.data() : vram + pageBase) + (byteAddress & (kPageSize - 1u));
         }
 
@@ -53,6 +64,7 @@ namespace GSMem
         {
             std::memcpy(m_bytes.data(), vram + m_pageBase, kPageSize);
             m_hasCopy = true;
+            m_sourcePage = nullptr;
         }
 
         bool CachedPage(uint32_t& pageBase) const noexcept
@@ -71,12 +83,14 @@ namespace GSMem
         void MakeLive() noexcept
         {
             m_hasCopy = false;
+            m_sourcePage = nullptr;
         }
 
         void SetLivePage(uint32_t pageBase) noexcept
         {
             m_pageBase = pageBase;
             m_hasCopy = false;
+            m_sourcePage = nullptr;
         }
 
         // While set, pages in the two ranges (page indices, wrapping at kPageCount) are copied when loaded
@@ -94,9 +108,12 @@ namespace GSMem
         // Where a copy-on-miss load reads from: a VRAM-sized image holding the copy-range pages as they were
         // before the primitive started (nullptr: live VRAM). A primitive then never samples its own writes,
         // as on PCSX2, which converts a draw's texture pages before drawing.
-        void SetMissSource(const uint8_t* source) noexcept
+        void SetMissSource(const uint8_t* source, const uint8_t* captured = nullptr) noexcept
         {
             m_missSource = source;
+            m_missCaptured = captured;
+            if (!source)
+                m_sourcePage = nullptr;
         }
 
 
@@ -106,6 +123,7 @@ namespace GSMem
             std::memcpy(m_bytes.data(), bytes, kPageSize);
             m_pageBase = pageBase;
             m_hasCopy = true;
+            m_sourcePage = nullptr;
         }
 
         // Read tracking for a rasterizer band: remembers the page of the latest texel read and the position of
@@ -152,6 +170,7 @@ namespace GSMem
             Invalidate();
             m_copyOnMiss = false;
             m_missSource = nullptr;
+            m_missCaptured = nullptr;
             m_tracking = tracking;
             m_track = {};
         }
@@ -209,6 +228,8 @@ namespace GSMem
         bool m_hasCopy = false;
         bool m_copyOnMiss = false;
         const uint8_t* m_missSource = nullptr;
+        const uint8_t* m_missCaptured = nullptr; // kPageCount flags: page imaged in m_missSource for this primitive
+        const uint8_t* m_sourcePage = nullptr;
         bool m_tracking = false;
         uint32_t m_tagPrimitive = 0u;
         int m_tagY = -1;
