@@ -935,6 +935,7 @@ struct ps2vu::FastVu::Impl
         // fingerprint when the variant is compiled. Returns the exit index, | kAotEnd for the end exit.
         AotFn aot = nullptr; // called with this variant as `variant`
         uint64_t pairsRun = 0; // profile for the AOT generator
+        bool aotTried = false; // looked up (in aot mode; the cache outlives engine switches)
     };
     static constexpr uint32_t kAotEnd = 0x80000000u;
     struct TBlock
@@ -2763,6 +2764,13 @@ struct ps2vu::FastVu::Impl
         return h;
     }
 
+    void bindAot(const TBlock &b, TVariant &v)
+    {
+        v.aotTried = true;
+        v.aot = aotLookup(aotFingerprint(b, v));
+        ++(v.aot ? aotBound : aotMissed);
+    }
+
     static bool readsFlags(const DPair &d)
     {
         if (d.iBit)
@@ -3519,6 +3527,8 @@ struct ps2vu::FastVu::Impl
                 findBlock(curCode, curCodeSize, pc);
             if (s.cur != l.block || stopRequested)
                 return nullptr;
+            if (aotMode && !l.v->aotTried)
+                bindAot(*l.block, *l.v);
             if (at + l.v->lastIssue >= curBudgetEnd)
                 return nullptr;
             if (kickActive)
@@ -3587,7 +3597,7 @@ struct ps2vu::FastVu::Impl
                     pairs += x.pairs;
                     stall += x.stall;
                     v->pairsRun += x.pairs;
-                    (v->aot ? aotPairs : tracePairs) += x.pairs;
+                    (v->aot && aotMode ? aotPairs : tracePairs) += x.pairs;
                     base = at;
                     cyc = at;
                     v = next;
@@ -3601,7 +3611,7 @@ struct ps2vu::FastVu::Impl
         };
         while (!exit)
         {
-            if (op == v->ops.data() && v->aot)
+            if (op == v->ops.data() && v->aot && aotMode)
             {
                 const uint32_t r = v->aot(*this, v, state, base);
                 TExit &x = v->exits[r & ~kAotEnd];
@@ -3735,7 +3745,7 @@ struct ps2vu::FastVu::Impl
         pairs += exit->pairs;
         stall += exit->stall;
         v->pairsRun += exit->pairs;
-        (v->aot ? aotPairs : tracePairs) += exit->pairs;
+        (v->aot && aotMode ? aotPairs : tracePairs) += exit->pairs;
         programEnded = exit->programEnd;
         // A block left at its end can be linked to the block the next tryTrace finds.
         lastExit = (exit->programEnd || !endExit) ? nullptr : exit;
@@ -3785,11 +3795,6 @@ struct ps2vu::FastVu::Impl
                 nv->pend.clear();
                 nv->exits.clear();
             }
-            else if (aotMode)
-            {
-                nv->aot = aotLookup(aotFingerprint(*b, *nv));
-                ++(nv->aot ? aotBound : aotMissed);
-            }
             b->variants.push_back(std::move(nv));
             v = b->variants.back().get();
         }
@@ -3797,6 +3802,8 @@ struct ps2vu::FastVu::Impl
         {
             return false;
         }
+        if (aotMode && !v->aotTried)
+            bindAot(*b, *v);
         // The exit just left put exactly this key in flight (the state an exit leaves is static), so
         // the next time it can continue into this variant without going through the queues.
         if (from)
