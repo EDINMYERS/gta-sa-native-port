@@ -49,12 +49,14 @@ namespace ps2vu
             {
                 const char *v = std::getenv("PS2X_VU1_ENGINE");
                 if (!v || !*v)
-                    return Engine::Fast;
+                    return Engine::Trace; // 12-03: default after in-game A/B (bit-identical, ~1.85x)
                 if (v[0] == 'r' || v[0] == 'R' || v[0] == '0')
                     return Engine::Reference;
                 if (v[0] == 't' || v[0] == 'T' || v[0] == '2')
                     return Engine::Trace;
-                return Engine::Fast;
+                if (v[0] == 'f' || v[0] == 'F' || v[0] == '1')
+                    return Engine::Fast;
+                return Engine::Trace;
             }();
             return engine;
         }
