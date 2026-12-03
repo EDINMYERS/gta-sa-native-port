@@ -14,6 +14,7 @@
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
 #include "runtime/input_manager.h"
+#include "runtime/host_overlay.h"
 #include "ps2_iop_host.h"
 #include "ps2_audio_stream.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -2897,6 +2898,10 @@ void PS2Runtime::run()
             dstWidth,
             dstHeight};
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        if (const ps2x::overlay::Fn overlay = ps2x::overlay::callback())
+        {
+            overlay(*this, dstRect.x, dstRect.y, dstRect.width, dstRect.height);
+        }
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
