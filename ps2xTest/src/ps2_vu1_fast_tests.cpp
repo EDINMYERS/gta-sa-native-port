@@ -384,6 +384,15 @@ void register_ps2_vu1_fast_tests()
             t.Equals(failures, size_t(0), "trace and reference engines must agree");
         });
 
+        tc.Run("aot engine falls back to trace on code it has no generated blocks for", [](TestCase &t)
+        {
+            // Random microcode never matches a generated fingerprint (with or without PS2X_VU1_AOT_DIR):
+            // every block must run on the trace engine and still match the reference.
+            size_t failures = fuzzPrograms(ps2vu::Engine::Aot, 0xA07u, 800u, false, "vu1aot");
+            failures += fuzzPrograms(ps2vu::Engine::Aot, 0xA07Eu, 400u, true, "vu1aot-rerun");
+            t.Equals(failures, size_t(0), "aot and reference engines must agree");
+        });
+
         tc.Run("per-pair cost report", [](TestCase &t)
         {
             GS gs;

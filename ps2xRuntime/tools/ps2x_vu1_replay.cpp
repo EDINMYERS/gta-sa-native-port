@@ -3,7 +3,7 @@
 // (and the game run that produced the capture) agree bit for bit on VU data memory, VU registers and
 // PATH1 (XGKICK) output.
 //
-//   ps2x_vu1_replay <captureDir> [--iters N] [--engine all|both|ref|fast|trace] [--limit N] [--instant-kick] [--verbose]
+//   ps2x_vu1_replay <captureDir> [--iters N] [--engine all|both|ref|fast|trace|aot] [--limit N] [--instant-kick] [--verbose]
 //
 // PATH1 packets are collected instead of being sent to a GS, so the times are interpreter-only.
 
@@ -11,6 +11,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
+#include "vu/ps2_vu1_aot.h"
 #include "vu/ps2_vu1_capture.h"
 #include "vu/ps2_vu1_fast.h"
 
@@ -108,6 +109,7 @@ namespace
         const char *name;
         ps2vu::Engine kind;
         double totalNs = 0.0;
+        ps2vu::AotStats aot{}; // aot engine: counters of the first (warm-up) pass
         std::vector<Result> results;
     };
 
@@ -115,6 +117,8 @@ namespace
                  PS2Memory &mem, GS &gs, bool keepResults)
     {
         ps2vu::setEngineOverride(engine.kind);
+        if (engine.kind == ps2vu::Engine::Aot)
+            ps2vu::aotResetStats();
         auto vu = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
         uint64_t loadedHash = ~0ull;
         std::vector<uint8_t> gifOut;
@@ -157,6 +161,8 @@ namespace
                 res.gif = gifOut;
             }
         }
+        if (engine.kind == ps2vu::Engine::Aot && keepResults)
+            engine.aot = ps2vu::aotStats();
         ps2vu::setEngineOverride(ps2vu::Engine::Default);
     }
 }
@@ -165,7 +171,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: ps2x_vu1_replay <captureDir> [--iters N] [--engine all|both|ref|fast|trace] [--limit N] "
+        std::fprintf(stderr, "usage: ps2x_vu1_replay <captureDir> [--iters N] [--engine all|both|ref|fast|trace|aot] [--limit N] "
                              "[--instant-kick] [--verbose]\n");
         return 2;
     }
@@ -225,6 +231,8 @@ int main(int argc, char **argv)
         engines.push_back({"fast", ps2vu::Engine::Fast});
     if (all || engineArg == "trace")
         engines.push_back({"trace", ps2vu::Engine::Trace});
+    if (all || engineArg == "aot")
+        engines.push_back({"aot", ps2vu::Engine::Aot});
 
     uint64_t captureGifBytes = 0, resumes = 0;
     for (const Record &r : records)
@@ -261,8 +269,20 @@ int main(int argc, char **argv)
     }
     for (size_t i = 1; i < engines.size(); ++i)
         std::printf("speedup %s vs %s: %.2fx\n", engines[i].name, engines[0].name, median[0] / std::max(1.0, median[i]));
-    if (engines.size() == 3u)
-        std::printf("speedup %s vs %s: %.2fx\n", engines[2].name, engines[1].name, median[1] / std::max(1.0, median[2]));
+    for (size_t i = 2; i < engines.size(); ++i)
+        std::printf("speedup %s vs %s: %.2fx\n", engines[i].name, engines[i - 1].name, median[i - 1] / std::max(1.0, median[i]));
+    for (const Engine &e : engines)
+    {
+        if (e.kind != ps2vu::Engine::Aot)
+            continue;
+        const ps2vu::AotStats &s = e.aot; // first pass (includes compiling the variants)
+        std::printf("aot: table %zu functions; pairs by AOT code %.2f%%, by trace %.2f%%, interpreted %.2f%%; "
+                    "variants bound %llu, missed %llu\n",
+                    ps2vu::aotTableSize(), 100.0 * s.aotPairs / std::max<uint64_t>(1u, s.pairs),
+                    100.0 * s.tracePairs / std::max<uint64_t>(1u, s.pairs),
+                    100.0 * (s.pairs - std::min(s.pairs, s.aotPairs + s.tracePairs)) / std::max<uint64_t>(1u, s.pairs),
+                    static_cast<unsigned long long>(s.bound), static_cast<unsigned long long>(s.missed));
+    }
 
     // Verification: every engine against the first one, and against the game capture.
     int status = 0;
