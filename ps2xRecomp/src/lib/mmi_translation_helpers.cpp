@@ -8,6 +8,138 @@
 
 namespace ps2recomp
 {
+    namespace
+    {
+        // R5900 HI and LO are 128-bit: bits 0-63 live in ctx->hi/ctx->lo, bits 64-127 in ctx->hi1/ctx->lo1
+        // (the same halves MULT1/DIV1/MFHI1 use). Word i of LO is (i < 2 ? lo : lo1) >> (32 * (i & 1)).
+        const char *const kUnpackHiLoWords =
+            "uint32_t mmLo[4] = {(uint32_t)ctx->lo, (uint32_t)(ctx->lo >> 32), (uint32_t)ctx->lo1, (uint32_t)(ctx->lo1 >> 32)}; \n"
+            "   uint32_t mmHi[4] = {(uint32_t)ctx->hi, (uint32_t)(ctx->hi >> 32), (uint32_t)ctx->hi1, (uint32_t)(ctx->hi1 >> 32)}; \n";
+        const char *const kDeclareHiLoWords = "uint32_t mmLo[4]; uint32_t mmHi[4]; \n";
+        const char *const kPackHiLoWords =
+            "   ctx->lo = ((uint64_t)mmLo[1] << 32) | mmLo[0]; ctx->lo1 = ((uint64_t)mmLo[3] << 32) | mmLo[2]; \n"
+            "   ctx->hi = ((uint64_t)mmHi[1] << 32) | mmHi[0]; ctx->hi1 = ((uint64_t)mmHi[3] << 32) | mmHi[2]; \n";
+
+        std::string loadLanes(const char *type, const char *name, int count, uint8_t reg)
+        {
+            return fmt::format("alignas(16) {} {}[{}]; _mm_store_si128((__m128i *){}, GPR_VEC(ctx, {})); \n   ",
+                               type, name, count, name, reg);
+        }
+
+        enum class WordMulKind
+        {
+            Mult,
+            Add,
+            Sub
+        };
+
+        // PMULTW/PMULTUW/PMADDW/PMADDUW/PMSUBW: words 0 and 2 of rs/rt only. Each 64-bit result (or HI:LO
+        // accumulator) goes to its own pipeline: word 0 -> LO/HI bits 0-63, word 2 -> bits 64-127, each half
+        // sign-extended from 32 bits; rd gets the two 64-bit results.
+        std::string emitWordMultiply(const Instruction &inst, bool isSigned, WordMulKind kind)
+        {
+            const char *cast = isSigned ? "(int64_t)" : "(uint64_t)(uint32_t)";
+            std::string out = "{ " + loadLanes("int32_t", "mmS", 4, inst.rs) + loadLanes("int32_t", "mmT", 4, inst.rt);
+            out += fmt::format("uint64_t mmP0 = (uint64_t)({0}mmS[0] * {0}mmT[0]); \n"
+                               "   uint64_t mmP1 = (uint64_t)({0}mmS[2] * {0}mmT[2]); \n",
+                               cast);
+            if (kind != WordMulKind::Mult)
+            {
+                const char op = kind == WordMulKind::Add ? '+' : '-';
+                out += fmt::format("   mmP0 = Ps2HiLoToU64(ctx->hi, ctx->lo) {0} mmP0; \n"
+                                   "   mmP1 = Ps2HiLoToU64(ctx->hi1, ctx->lo1) {0} mmP1; \n",
+                                   op);
+            }
+            out += fmt::format("   ctx->lo = Ps2SignExt32ToU64((uint32_t)mmP0); ctx->hi = Ps2SignExt32ToU64((uint32_t)(mmP0 >> 32)); \n"
+                               "   ctx->lo1 = Ps2SignExt32ToU64((uint32_t)mmP1); ctx->hi1 = Ps2SignExt32ToU64((uint32_t)(mmP1 >> 32)); \n"
+                               "   SET_GPR_VEC(ctx, {}, _mm_set_epi64x((long long)mmP1, (long long)mmP0)); }}",
+                               inst.rd);
+            return out;
+        }
+
+        // PDIVW/PDIVUW: rs.w0 / rt.w0 -> LO/HI bits 0-63, rs.w2 / rt.w2 -> bits 64-127 (sign-extended 32-bit
+        // quotient and remainder). rd is not written. Division by zero and INT_MIN / -1 match DIV/DIVU.
+        std::string emitWordDivide(const Instruction &inst, bool isSigned)
+        {
+            std::string out = "{ " + loadLanes("int32_t", "mmS", 4, inst.rs) + loadLanes("int32_t", "mmT", 4, inst.rt);
+            const char *const loNames[2] = {"ctx->lo", "ctx->lo1"};
+            const char *const hiNames[2] = {"ctx->hi", "ctx->hi1"};
+            for (int lane = 0; lane < 2; ++lane)
+            {
+                const int w = lane * 2;
+                if (isSigned)
+                {
+                    out += fmt::format(
+                        "{{ int32_t n = mmS[{0}], d = mmT[{0}], q, r; \n"
+                        "     if (d == 0) {{ q = (n < 0) ? 1 : -1; r = n; }} \n"
+                        "     else if (d == -1 && n == INT32_MIN) {{ q = INT32_MIN; r = 0; }} \n"
+                        "     else {{ q = n / d; r = n % d; }} \n"
+                        "     {1} = Ps2SignExt32ToU64((uint32_t)q); {2} = Ps2SignExt32ToU64((uint32_t)r); }} \n   ",
+                        w, loNames[lane], hiNames[lane]);
+                }
+                else
+                {
+                    out += fmt::format(
+                        "{{ uint32_t n = (uint32_t)mmS[{0}], d = (uint32_t)mmT[{0}], q, r; \n"
+                        "     if (d == 0) {{ q = 0xFFFFFFFFu; r = n; }} else {{ q = n / d; r = n % d; }} \n"
+                        "     {1} = Ps2SignExt32ToU64(q); {2} = Ps2SignExt32ToU64(r); }} \n   ",
+                        w, loNames[lane], hiNames[lane]);
+                }
+            }
+            out += "}";
+            return out;
+        }
+
+        enum class HalfMulKind
+        {
+            Mult,
+            Add,
+            Sub,
+            HorizontalAdd,
+            HorizontalSub
+        };
+
+        // Halfword multiplies: product i = rs.h[i] * rt.h[i] (signed 32-bit). Products 0,1 -> LO.w0,w1;
+        // 2,3 -> HI.w0,w1; 4,5 -> LO.w2,w3; 6,7 -> HI.w2,w3. rd = {LO.w0, HI.w0, LO.w2, HI.w2}.
+        // PHMADH/PHMSBH: pair k gives p[2k+1] +/- p[2k] in the even word of its LO/HI slot and rd.w[k]; the odd
+        // word gets p[2k+1] (PHMADH) or ~p[2k+1] (PHMSBH), as measured on hardware (PCSX2 MMI.cpp).
+        std::string emitHalfwordMultiply(const Instruction &inst, HalfMulKind kind)
+        {
+            std::string out = "{ " + loadLanes("int16_t", "mmS", 8, inst.rs) + loadLanes("int16_t", "mmT", 8, inst.rt);
+            out += "uint32_t mmP[8]; for (int mmI = 0; mmI < 8; ++mmI) mmP[mmI] = (uint32_t)((int32_t)mmS[mmI] * (int32_t)mmT[mmI]); \n   ";
+            const bool accumulate = kind == HalfMulKind::Add || kind == HalfMulKind::Sub;
+            out += accumulate ? kUnpackHiLoWords : kDeclareHiLoWords;
+            if (kind == HalfMulKind::HorizontalAdd || kind == HalfMulKind::HorizontalSub)
+            {
+                const bool add = kind == HalfMulKind::HorizontalAdd;
+                for (int k = 0; k < 4; ++k)
+                {
+                    const char *dest = (k & 1) ? "mmHi" : "mmLo";
+                    const int w = (k >> 1) * 2;
+                    out += fmt::format("   {0}[{1}] = mmP[{2}] {3} mmP[{4}]; {0}[{5}] = {6}mmP[{2}]; \n",
+                                       dest, w, 2 * k + 1, add ? '+' : '-', 2 * k, w + 1, add ? "" : "~");
+                }
+            }
+            else
+            {
+                for (int i = 0; i < 8; ++i)
+                {
+                    const int g = i >> 1;
+                    const char *dest = (g & 1) ? "mmHi" : "mmLo";
+                    const int w = ((g >> 1) << 1) | (i & 1);
+                    if (kind == HalfMulKind::Mult)
+                        out += fmt::format("   {}[{}] = mmP[{}]; \n", dest, w, i);
+                    else
+                        out += fmt::format("   {0}[{1}] = {0}[{1}] {2} mmP[{3}]; \n", dest, w, kind == HalfMulKind::Add ? '+' : '-', i);
+                }
+            }
+            out += kPackHiLoWords;
+            out += fmt::format("   SET_GPR_VEC(ctx, {}, _mm_set_epi32((int)mmHi[2], (int)mmLo[2], (int)mmHi[0], (int)mmLo[0])); }}",
+                               inst.rd);
+            return out;
+        }
+    }
+
     std::string CodeGenerator::translateMMI0Instruction(const Instruction &inst)
     {
         uint8_t subfunc = inst.sa;
@@ -81,7 +213,7 @@ namespace ps2recomp
         switch (subfunc)
         {
         case MMI1_PABSW:
-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PABSW(GPR_VEC(ctx, {})));", rd, rs);
+            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PABSW(GPR_VEC(ctx, {})));", rd, rt); // PABSW rd, rt
         case MMI1_PCEQW:
             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PCEQW(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
         case MMI1_PMINW:
@@ -89,7 +221,7 @@ namespace ps2recomp
         case MMI1_PADSBH:
             return translatePADSBH(inst);
         case MMI1_PABSH:
-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PABSH(GPR_VEC(ctx, {})));", rd, rs);
+            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PABSH(GPR_VEC(ctx, {})));", rd, rt); // PABSH rd, rt
         case MMI1_PCEQH:
             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PCEQH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
         case MMI1_PMINH:
@@ -105,9 +237,10 @@ namespace ps2recomp
         case MMI1_PEXTUW:
             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PEXTUW(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
         case MMI1_PADDUH:
-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_add_epi16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+            // PADDUH/PSUBUH saturate to 0..0xFFFF (unsigned), like PADDUB/PSUBUB.
+            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_adds_epu16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
         case MMI1_PSUBUH:
-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_sub_epi16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_subs_epu16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
         case MMI1_PEXTUH:
             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PEXTUH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
         case MMI1_PADDUB:
@@ -141,9 +274,9 @@ namespace ps2recomp
         case MMI2_PMSUBW:
             return translatePMSUBW(inst);
         case MMI2_PMFHI:
-            return fmt::format("SET_GPR_U64(ctx, {}, ctx->hi);", rd);
+            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_set_epi64x((long long)ctx->hi1, (long long)ctx->hi));", rd); // all 128 bits of HI
         case MMI2_PMFLO:
-            return fmt::format("SET_GPR_U64(ctx, {}, ctx->lo);", rd);
+            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_set_epi64x((long long)ctx->lo1, (long long)ctx->lo));", rd); // all 128 bits of LO
         case MMI2_PINTH:
             // PINTH: rd.h[2i] = rt.h[i], rd.h[2i+1] = rs.h[4+i] (upper half of rs interleaved with lower half of rt).
             return fmt::format("SET_GPR_VEC(ctx, {}, _mm_unpacklo_epi16(GPR_VEC(ctx, {}), _mm_srli_si128(GPR_VEC(ctx, {}), 8)));", rd, rt, rs);
@@ -305,74 +438,31 @@ namespace ps2recomp
 
     std::string CodeGenerator::translatePMADDW(const Instruction &inst)
     {
-        return fmt::format("{{ __m128i p01 = _mm_mul_epu32(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
-                           "   __m128i p23 = _mm_mul_epu32(_mm_srli_si128(GPR_VEC(ctx, {}), 8), _mm_srli_si128(GPR_VEC(ctx, {}), 8)); \n"
-                           "   uint64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
-                           "   acc += _mm_cvtsi128_si64(p01); \n"
-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p01, 8)); \n"
-                           "   acc += _mm_cvtsi128_si64(p23); \n"
-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p23, 8)); \n"
-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
-                           "   SET_GPR_U64(ctx, {}, acc); }}",
-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
+        return emitWordMultiply(inst, true, WordMulKind::Add);
     }
 
 
     std::string CodeGenerator::translatePMSUBW(const Instruction &inst)
     {
-        return fmt::format("{{ __m128i p01 = _mm_mul_epu32(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
-                           "   __m128i p23 = _mm_mul_epu32(_mm_srli_si128(GPR_VEC(ctx, {}), 8), _mm_srli_si128(GPR_VEC(ctx, {}), 8)); \n"
-                           "   uint64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
-                           "   acc -= _mm_cvtsi128_si64(p01); \n"
-                           "   acc -= _mm_cvtsi128_si64(_mm_srli_si128(p01, 8)); \n"
-                           "   acc -= _mm_cvtsi128_si64(p23); \n"
-                           "   acc -= _mm_cvtsi128_si64(_mm_srli_si128(p23, 8)); \n"
-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
-                           "   SET_GPR_U64(ctx, {}, acc); }}",
-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
+        return emitWordMultiply(inst, true, WordMulKind::Sub);
     }
 
 
     std::string CodeGenerator::translatePMULTW(const Instruction &inst)
     {
-        return fmt::format("{{ __m128i p01 = _mm_mul_epu32(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
-                           "   __m128i p23 = _mm_mul_epu32(_mm_srli_si128(GPR_VEC(ctx, {}), 8), _mm_srli_si128(GPR_VEC(ctx, {}), 8)); \n"
-                           "   uint64_t acc = 0; \n"
-                           "   acc += _mm_cvtsi128_si64(p01); \n"
-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p01, 8)); \n"
-                           "   acc += _mm_cvtsi128_si64(p23); \n"
-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p23, 8)); \n"
-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
-                           "   SET_GPR_U64(ctx, {}, acc); }}",
-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
+        return emitWordMultiply(inst, true, WordMulKind::Mult);
     }
 
 
     std::string CodeGenerator::translatePMADDUW(const Instruction &inst)
     {
-        return fmt::format("{{ __m128i p01 = _mm_mul_epu32(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
-                           "   __m128i p23 = _mm_mul_epu32(_mm_srli_si128(GPR_VEC(ctx, {}), 8), _mm_srli_si128(GPR_VEC(ctx, {}), 8)); \n"
-                           "   uint64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
-                           "   acc += _mm_cvtsi128_si64(p01); \n"
-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p01, 8)); \n"
-                           "   acc += _mm_cvtsi128_si64(p23); \n"
-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p23, 8)); \n"
-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
-                           "   SET_GPR_U64(ctx, {}, acc); }}",
-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
+        return emitWordMultiply(inst, false, WordMulKind::Add);
     }
 
 
     std::string CodeGenerator::translatePDIVW(const Instruction &inst)
     {
-        // Only divides the first word element rs[0] / rt[0]
-        return fmt::format("{{ int32_t rs0 = GPR_S32(ctx, {}); int32_t rt0 = GPR_S32(ctx, {}); \n"
-                           "   if (rt0 != 0) {{ \n"
-                           "       if (rt0 == -1 && rs0 == INT32_MIN) {{ ctx->lo = (uint32_t)INT32_MIN; ctx->hi = 0; }} \n"
-                           "       else {{ ctx->lo = (uint32_t)(rs0 / rt0); ctx->hi = (uint32_t)(rs0 % rt0); }} \n"
-                           "   }} else {{ ctx->lo = (rs0 < 0) ? 1 : -1; ctx->hi = (uint32_t)rs0; }} \n"
-                           "   SET_GPR_U32(ctx, {}, ctx->lo); }}",
-                           inst.rs, inst.rt, inst.rd);
+        return emitWordDivide(inst, true);
     }
 
 
@@ -386,71 +476,25 @@ namespace ps2recomp
 
     std::string CodeGenerator::translatePMADDH(const Instruction &inst)
     {
-        // Parallel multiply add halfword -> results to HI/LO and rd
-        return fmt::format("{{ __m128i prod = _mm_madd_epi16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n" // Packed multiply and add adjacent pairs
-                           "   int32_t p0 = _mm_cvtsi128_si32(prod); \n"
-                           "   int32_t p1 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 4)); \n"
-                           "   int32_t p2 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 8)); \n"
-                           "   int32_t p3 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 12)); \n"
-                           "   int64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
-                           "   acc += (int64_t)p0 + (int64_t)p1 + (int64_t)p2 + (int64_t)p3; \n"
-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
-                           "   SET_GPR_U64(ctx, {}, acc); }}",
-                           inst.rs, inst.rt, inst.rd);
+        return emitHalfwordMultiply(inst, HalfMulKind::Add);
     }
 
 
     std::string CodeGenerator::translatePHMADH(const Instruction &inst)
     {
-        // Parallel Horizontal Multiply Add Halfword -> results to HI/LO and rd
-        return fmt::format("{{ __m128i evens = _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,0,2,0)); \n" // Select even halfwords
-                           "   __m128i odds  = _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,1,3,1)); \n" // Select odd halfwords
-                           "   __m128i prod_ev = _mm_mullo_epi16(evens, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,0,2,0))); \n"
-                           "   __m128i prod_od = _mm_mullo_epi16(odds,  _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,1,3,1))); \n"
-                           "   __m128i sum_pairs = _mm_add_epi16(prod_ev, prod_od); \n"                            // Add rs[0]*rt[0] + rs[1]*rt[1], etc.
-                           "   int32_t h0 = _mm_extract_epi16(sum_pairs, 0) + _mm_extract_epi16(sum_pairs, 1); \n" // Horizontal add within low 32b
-                           "   int32_t h1 = _mm_extract_epi16(sum_pairs, 2) + _mm_extract_epi16(sum_pairs, 3); \n" // Horizontal add within next 32b
-                           "   int32_t h2 = _mm_extract_epi16(sum_pairs, 4) + _mm_extract_epi16(sum_pairs, 5); \n"
-                           "   int32_t h3 = _mm_extract_epi16(sum_pairs, 6) + _mm_extract_epi16(sum_pairs, 7); \n"
-                           "   int64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
-                           "   acc += (int64_t)h0 + (int64_t)h1 + (int64_t)h2 + (int64_t)h3; \n"
-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
-                           "   SET_GPR_U64(ctx, {}, acc); }}",
-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
+        return emitHalfwordMultiply(inst, HalfMulKind::HorizontalAdd);
     }
 
 
     std::string CodeGenerator::translatePMSUBH(const Instruction &inst)
     {
-        return fmt::format("{{ __m128i prod = _mm_madd_epi16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
-                           "   int32_t p0 = _mm_cvtsi128_si32(prod); \n"
-                           "   int32_t p1 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 4)); \n"
-                           "   int32_t p2 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 8)); \n"
-                           "   int32_t p3 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 12)); \n"
-                           "   int64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
-                           "   acc -= (int64_t)p0 + (int64_t)p1 + (int64_t)p2 + (int64_t)p3; \n"
-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
-                           "   SET_GPR_U64(ctx, {}, acc); }}",
-                           inst.rs, inst.rt, inst.rd);
+        return emitHalfwordMultiply(inst, HalfMulKind::Sub);
     }
 
 
     std::string CodeGenerator::translatePHMSBH(const Instruction &inst)
     {
-        return fmt::format("{{ __m128i evens = _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,0,2,0)); \n"
-                           "   __m128i odds  = _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,1,3,1)); \n"
-                           "   __m128i prod_ev = _mm_mullo_epi16(evens, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,0,2,0))); \n"
-                           "   __m128i prod_od = _mm_mullo_epi16(odds,  _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,1,3,1))); \n"
-                           "   __m128i sub_pairs = _mm_sub_epi16(prod_od, prod_ev); \n"
-                           "   int32_t h0 = _mm_extract_epi16(sub_pairs, 0) + _mm_extract_epi16(sub_pairs, 1); \n"
-                           "   int32_t h1 = _mm_extract_epi16(sub_pairs, 2) + _mm_extract_epi16(sub_pairs, 3); \n"
-                           "   int32_t h2 = _mm_extract_epi16(sub_pairs, 4) + _mm_extract_epi16(sub_pairs, 5); \n"
-                           "   int32_t h3 = _mm_extract_epi16(sub_pairs, 6) + _mm_extract_epi16(sub_pairs, 7); \n"
-                           "   int64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
-                           "   acc += (int64_t)h0 + (int64_t)h1 + (int64_t)h2 + (int64_t)h3; \n"
-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
-                           "   SET_GPR_U64(ctx, {}, acc); }}",
-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
+        return emitHalfwordMultiply(inst, HalfMulKind::HorizontalSub);
     }
 
 
@@ -472,43 +516,26 @@ namespace ps2recomp
 
     std::string CodeGenerator::translatePMULTH(const Instruction &inst)
     {
-        // Parallel multiply halfword, results sum to HI/LO and rd
-        return fmt::format("{{ __m128i prod = _mm_madd_epi16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
-                           "   int32_t p0 = _mm_cvtsi128_si32(prod); \n"
-                           "   int32_t p1 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 4)); \n"
-                           "   int32_t p2 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 8)); \n"
-                           "   int32_t p3 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 12)); \n"
-                           "   int64_t result = (int64_t)p0 + (int64_t)p1 + (int64_t)p2 + (int64_t)p3; \n"
-                           "   ctx->lo = (uint32_t)result; ctx->hi = (uint32_t)(result >> 32); \n"
-                           "   SET_GPR_U64(ctx, {}, result); }}",
-                           inst.rs, inst.rt, inst.rd);
+        return emitHalfwordMultiply(inst, HalfMulKind::Mult);
     }
 
 
     std::string CodeGenerator::translatePDIVBW(const Instruction &inst)
     {
-        return fmt::format(
-            "{{\n"
-            "    __m128i rsVec = GPR_VEC(ctx, {});\n"
-            "    __m128i rtVec = GPR_VEC(ctx, {});\n"
-            "    alignas(16) int32_t rsWords[4];\n"
-            "    alignas(16) int32_t rtWords[4];\n"
-            "    _mm_store_si128((__m128i*)rsWords, rsVec);\n"
-            "    _mm_store_si128((__m128i*)rtWords, rtVec);\n"
-            "    int32_t div = rtWords[0];\n"
-            "    int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;\n"
-            "    if (div != 0) {{\n"
-            "        q0 = rsWords[0] / div; ctx->lo = (uint32_t)q0; ctx->hi = (uint32_t)(rsWords[0] % div);\n"
-            "        q1 = rsWords[1] / div;\n"
-            "        q2 = rsWords[2] / div;\n"
-            "        q3 = rsWords[3] / div;\n"
-            "    }} else {{\n"
-            "        ctx->lo = (rsWords[0] < 0) ? 1 : -1;\n"
-            "        ctx->hi = (uint32_t)rsWords[0];\n"
-            "    }}\n"
-            "    SET_GPR_VEC(ctx, {}, _mm_set_epi32(q3, q2, q1, q0));\n"
-            "}}",
-            inst.rs, inst.rt, inst.rd);
+        // PDIVBW: rs.w[i] / (int16_t)rt.h0 for all four words; LO.w[i] = quotient, HI.w[i] = remainder
+        // (sign-extended from 16 bits). rd is not written. Edge cases follow PCSX2 MMI.cpp.
+        std::string out = "{ " + loadLanes("int32_t", "mmS", 4, inst.rs) + loadLanes("int32_t", "mmT", 4, inst.rt);
+        out += kDeclareHiLoWords;
+        out += "   const int32_t mmD = (int16_t)mmT[0]; \n"
+               "   for (int mmI = 0; mmI < 4; ++mmI) { \n"
+               "       const int32_t n = mmS[mmI]; \n"
+               "       if (n == INT32_MIN && mmD == -1) { mmLo[mmI] = 0x80000000u; mmHi[mmI] = 0; } \n"
+               "       else if (mmD != 0) { mmLo[mmI] = (uint32_t)(n / mmD); mmHi[mmI] = (uint32_t)(int32_t)(int16_t)(n % mmD); } \n"
+               "       else { mmLo[mmI] = (n < 0) ? 1u : 0xFFFFFFFFu; mmHi[mmI] = (uint32_t)(int32_t)(int16_t)n; } \n"
+               "   } \n";
+        out += kPackHiLoWords;
+        out += "}";
+        return out;
     }
 
 
@@ -530,25 +557,13 @@ namespace ps2recomp
 
     std::string CodeGenerator::translatePMULTUW(const Instruction &inst)
     {
-        // Parallel multiply unsigned word -> results to HI/LO and rd (lower 32 bits)
-        return fmt::format("{{ __m128i p01 = _mm_mul_epu32(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
-                           "   __m128i p23 = _mm_mul_epu32(_mm_srli_si128(GPR_VEC(ctx, {}), 8), _mm_srli_si128(GPR_VEC(ctx, {}), 8)); \n"
-                           "   uint64_t res0 = _mm_cvtsi128_si64(p01); uint64_t res1 = _mm_cvtsi128_si64(_mm_srli_si128(p01, 8)); \n"
-                           "   uint64_t res2 = _mm_cvtsi128_si64(p23); uint64_t res3 = _mm_cvtsi128_si64(_mm_srli_si128(p23, 8)); \n"
-                           "   ctx->lo = (uint32_t)res0; ctx->hi = (uint32_t)(res0 >> 32); \n" // HI/LO from first product only
-                           "   SET_GPR_VEC(ctx, {}, _mm_set_epi32((uint32_t)res3, (uint32_t)res2, (uint32_t)res1, (uint32_t)res0)); }}",
-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
+        return emitWordMultiply(inst, false, WordMulKind::Mult);
     }
 
 
     std::string CodeGenerator::translatePDIVUW(const Instruction &inst)
     {
-        // Parallel divide unsigned word (only first element) -> results to HI/LO and rd (quotient)
-        return fmt::format("{{ uint32_t rs0 = GPR_U32(ctx, {}); uint32_t rt0 = GPR_U32(ctx, {}); \n"
-                           "   if (rt0 != 0) {{ ctx->lo = rs0 / rt0; ctx->hi = rs0 % rt0; }} \n"
-                           "   else {{ ctx->lo = 0xFFFFFFFF; ctx->hi = rs0; }} \n" // Div by zero behavior
-                           "   SET_GPR_U32(ctx, {}, ctx->lo); }}",
-                           inst.rs, inst.rt, inst.rd);
+        return emitWordDivide(inst, false);
     }
 
 
@@ -587,13 +602,15 @@ namespace ps2recomp
 
     std::string CodeGenerator::translatePMTHI(const Instruction &inst)
     {
-        return fmt::format("ctx->hi = GPR_U32(ctx, {});", inst.rs); // PMTHI uses standard HI/LO
+        // PMTHI writes all 128 bits of HI.
+        return fmt::format("{{ alignas(16) uint64_t mmD[2]; _mm_store_si128((__m128i *)mmD, GPR_VEC(ctx, {})); ctx->hi = mmD[0]; ctx->hi1 = mmD[1]; }}", inst.rs);
     }
 
 
     std::string CodeGenerator::translatePMTLO(const Instruction &inst)
     {
-        return fmt::format("ctx->lo = GPR_U32(ctx, {});", inst.rs); // PMTLO uses standard HI/LO
+        // PMTLO writes all 128 bits of LO.
+        return fmt::format("{{ alignas(16) uint64_t mmD[2]; _mm_store_si128((__m128i *)mmD, GPR_VEC(ctx, {})); ctx->lo = mmD[0]; ctx->lo1 = mmD[1]; }}", inst.rs);
     }
 
 

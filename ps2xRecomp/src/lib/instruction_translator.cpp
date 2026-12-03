@@ -39,6 +39,18 @@ namespace ps2recomp
             }
         }
 
+        // LQ/SQ/LQC2/SQC2 ignore address bits 0-3 on the R5900 (no address error), so quadword accesses
+        // always hit the aligned qword. Unaligned guest pointers (memcpy-style loops) rely on this.
+        uint32_t alignedAddress(int width, uint32_t address)
+        {
+            return width == 128 ? (address & ~0xFu) : address;
+        }
+
+        std::string alignedAddress(int width, const std::string &address)
+        {
+            return width == 128 ? fmt::format("(({}) & ~0xFu)", address) : address;
+        }
+
         std::string genFastWrite(int width, uint32_t address, const std::string &val)
         {
             const std::string addr = addressLiteral(address);
@@ -76,11 +88,12 @@ namespace ps2recomp
     std::string InstructionTranslator::translateMemoryRead(const Instruction &inst,
                                                            const MemoryAccessHint &memoryHint,
                                                            int width,
-                                                           const std::string &addr) const
+                                                           const std::string &rawAddr) const
     {
+        const std::string addr = alignedAddress(width, rawAddr);
         if (memoryHint.hasAddress)
         {
-            const uint32_t resolvedAddress = memoryHint.address;
+            const uint32_t resolvedAddress = alignedAddress(width, memoryHint.address);
             const std::string resolvedAddressExpr = addressLiteral(resolvedAddress);
             if (inst.isMmio || Ps2IsSpecialAddress(resolvedAddress))
             {
@@ -99,12 +112,13 @@ namespace ps2recomp
     std::string InstructionTranslator::translateMemoryWrite(const Instruction &inst,
                                                             const MemoryAccessHint &memoryHint,
                                                             int width,
-                                                            const std::string &addr,
+                                                            const std::string &rawAddr,
                                                             const std::string &value) const
     {
+        const std::string addr = alignedAddress(width, rawAddr);
         if (memoryHint.hasAddress)
         {
-            const uint32_t resolvedAddress = memoryHint.address;
+            const uint32_t resolvedAddress = alignedAddress(width, memoryHint.address);
             const std::string resolvedAddressExpr = addressLiteral(resolvedAddress);
             if (inst.isMmio || Ps2IsSpecialAddress(resolvedAddress))
             {
