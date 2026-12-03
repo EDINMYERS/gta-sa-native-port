@@ -22,3 +22,17 @@ foreach(test_name IN ITEMS merge_buttons_or merge_axis_larger_magnitude merge_ra
     add_test(NAME "input.${test_name}" COMMAND ps2_input_manager_tests "${test_name}")
     set_tests_properties("input.${test_name}" PROPERTIES LABELS "input" TIMEOUT 30)
 endforeach()
+
+# GTA SA PC-default key mapping (raylib-free).
+add_executable(ps2_pc_keymap_tests
+    pc_keymap_tests.cpp
+    "${PS2_INPUT_RUNTIME_DIR}/src/lib/pc_keymap.cpp"
+)
+target_include_directories(ps2_pc_keymap_tests PRIVATE "${PS2_INPUT_RUNTIME_DIR}/include")
+target_compile_features(ps2_pc_keymap_tests PRIVATE cxx_std_20)
+
+foreach(test_name IN ITEMS onfoot_buttons onfoot_sticks walk_modifier vehicle_buttons menu_keys unknown_is_onfoot
+        wheel_pulse_onfoot wheel_zoom_and_vehicle wheel_queue_cap tables_sane)
+    add_test(NAME "pckeys.${test_name}" COMMAND ps2_pc_keymap_tests "${test_name}")
+    set_tests_properties("pckeys.${test_name}" PROPERTIES LABELS "input" TIMEOUT 30)
+endforeach()
