@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -251,6 +252,42 @@ namespace ps2x::input
         static bool s_hiddenForPad = false;
 
         bool locked = g_mouseLocked.load(std::memory_order_relaxed);
+
+        // PC key mode: capture the mouse automatically like the PC version (PS2X_MOUSE_AUTOLOCK=0 disables).
+        // Captured while the window has focus; released when focus is lost (Alt+Tab); re-captured on focus
+        // or on a click inside the window. F2 releases it manually until the next click in the window.
+        static const bool s_autoLockEnv = []() {
+            const char *v = std::getenv("PS2X_MOUSE_AUTOLOCK");
+            return !(v && v[0] == '0');
+        }();
+        static bool s_userReleased = false;
+        static bool s_wasFocused = false;
+        const bool focused = IsWindowFocused();
+        if (s_autoLockEnv && g_pcKeys.load(std::memory_order_relaxed))
+        {
+            if (!focused && locked)
+            {
+                locked = false;
+                g_mouseLocked.store(false, std::memory_order_relaxed);
+                EnableCursor();
+                g_mouse.reset();
+            }
+            else if (focused && !locked && !IsKeyPressed(KEY_F2) &&
+                     ((!s_userReleased && !s_wasFocused) || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
+            {
+                locked = true;
+                s_userReleased = false;
+                g_mouseLocked.store(true, std::memory_order_relaxed);
+                g_kbmPulse.store(true, std::memory_order_relaxed);
+                DisableCursor();
+                s_hiddenForPad = false;
+                s_skipFrames = 2;
+                g_mouse.reset();
+                std::printf("[input] mouse captured (F2 releases, click to re-capture)\n");
+            }
+        }
+        s_wasFocused = focused;
+
         if (IsKeyPressed(KEY_F2))
         {
             locked = !locked;
@@ -261,6 +298,7 @@ namespace ps2x::input
             else
                 EnableCursor();
             s_hiddenForPad = false;
+            s_userReleased = !locked;
             s_skipFrames = 2; // DisableCursor recentres the cursor; drop that jump
             g_mouse.reset();
             std::printf("[input] mouse %s\n", locked ? "locked (mouse-look on, F2 to release)" : "released");
