@@ -42,7 +42,7 @@ public:
     void feedDmaInput(const uint8_t *data, size_t size);
     size_t takeOutput(uint8_t *destination, size_t maxBytes);
     // Decoded data becomes visible after a hardware-like latency; games re-arm fromIPU expecting the IPU to lag.
-    size_t outputBytes() const noexcept { return std::min(m_output.size(), m_releasedBytes); }
+    size_t outputBytes() const noexcept { return std::min(pendingOutputBytes(), m_releasedBytes); }
     void advance(uint64_t eeCycles);
     // Latency before output becomes visible: games re-arm fromIPU right after starting a command and
     // expect no data yet. Keep it short; movie players busy-wait on the drain.
@@ -51,7 +51,7 @@ public:
     // A command is only finished once its output fits in the 8-quadword OUT FIFO; until fromIPU drains
     // the rest it stays BUSY, which is what callers wait on before using the decoded data.
     static constexpr size_t kOutputFifoBytes = 8u * 16u;
-    bool busy() const noexcept { return m_busy || m_output.size() > kOutputFifoBytes; }
+    bool busy() const noexcept { return m_busy || pendingOutputBytes() > kOutputFifoBytes; }
 
 private:
     struct Snapshot
@@ -65,6 +65,9 @@ private:
     struct NeedInput
     {
     };
+
+    // Decoded bytes not yet taken by fromIPU / OUT_FIFO reads.
+    size_t pendingOutputBytes() const noexcept { return m_output.size() - m_outputRead; }
 
     void runCommand();
     void executeCommand();
@@ -111,7 +114,10 @@ private:
     InputSource m_inputSource;
     std::vector<uint8_t> m_dmaInput;
     size_t m_dmaCursor = 0;
-    std::deque<uint8_t> m_output;
+    // Output queue: bytes [m_outputRead, size) are pending. A vector plus read index rather than a
+    // byte deque; takeOutput compacts it once the consumed prefix is at least half the buffer.
+    std::vector<uint8_t> m_output;
+    size_t m_outputRead = 0;
     size_t m_releasedBytes = 0;
     uint64_t m_releaseCycles = 0;
 
