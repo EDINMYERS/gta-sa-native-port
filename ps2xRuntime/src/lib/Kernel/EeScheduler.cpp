@@ -411,6 +411,10 @@ namespace
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
     constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
+    // PS2X_VSYNC_CATCHUP: how late (host time) a VBlank may run before the EE clock jumps to it. It must
+    // stay well under a period: VBlanks later than a period are re-anchored to "now", so waiting a whole
+    // period before catching up fired every other VBlank only (30 Hz).
+    constexpr auto kCatchupSlack = std::chrono::microseconds(1000);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
 
@@ -793,7 +797,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     }
 
     // PS2X_VSYNC_CATCHUP: look at the host clock every 1024 checks (a few µs of guest work) and
-    // take a checkpoint once a VBlank is more than a period overdue; processDueDeadlines then
+    // take a checkpoint once a VBlank is overdue (kCatchupSlack); processDueDeadlines then
     // advances the EE clock to it.
     if (ps2x_eeprof::g_vsyncCatchup)
     {
@@ -2293,8 +2297,8 @@ void EeScheduler::processDueDeadlines()
 {
     if (ps2x_eeprof::g_vsyncCatchup)
     {
-        // A VBlank more than one period overdue in host time while the guest has not yet run
-        // its cycles: move the EE clock (timers, IOP) to it, as waitForEvent does when idle.
+        // A VBlank overdue in host time while the guest has not yet run its cycles: move the
+        // EE clock (timers, IOP) to it, as waitForEvent does when idle.
         uint64_t catchupTo = 0u;
         {
             std::lock_guard lock(m_eventMutex);
@@ -2302,7 +2306,7 @@ void EeScheduler::processDueDeadlines()
             for (const ScheduledEvent &item : m_deadlines)
             {
                 if (item.event.type == EeEventType::VBlankStart && item.deadlineCycle > m_eeCycle &&
-                    now - item.hostDeadline >= kVBlankPeriod)
+                    now - item.hostDeadline >= kCatchupSlack)
                 {
                     catchupTo = std::max(catchupTo, item.deadlineCycle);
                 }
@@ -2636,7 +2640,7 @@ void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
         updateNextDeadline();
         if (event.type == EeEventType::VBlankStart && ps2x_eeprof::g_vsyncCatchup)
         {
-            const auto overdue = hostDeadline + kVBlankPeriod;
+            const auto overdue = hostDeadline + kCatchupSlack;
             ps2x_eeprof::g_catchupHostDeadlineNs.store(
                 static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(overdue.time_since_epoch()).count()),
                 std::memory_order_relaxed);
