@@ -632,7 +632,7 @@ namespace fastimpl
 
     // ---- float helpers ------------------------------------------------------------------------
 
-    inline float normalizeOperand(float value)
+    VU_INLINE float normalizeOperand(float value)
     {
         uint32_t bits;
         std::memcpy(&bits, &value, 4);
@@ -645,7 +645,7 @@ namespace fastimpl
         return value;
     }
 
-    inline float normalizeResult(float value)
+    VU_INLINE float normalizeResult(float value)
     {
         uint32_t bits;
         std::memcpy(&bits, &value, 4);
@@ -662,7 +662,7 @@ namespace fastimpl
         return value;
     }
 
-    inline __m128 normPs(__m128 v)
+    VU_INLINE __m128 normPs(__m128 v)
     {
         const __m128i b = _mm_castps_si128(v);
         const __m128i expMask = _mm_set1_epi32(0x7F800000);
@@ -1084,7 +1084,7 @@ struct ps2vu::FastVu::Impl
     }
 
     // Flag entries of the current pair. In trace mode they go to the slots the block schedule assigned.
-    FlagEntry *upperFlag()
+    VU_INLINE FlagEntry *upperFlag()
     {
         if (!compiled)
             return pushFlag();
@@ -1093,7 +1093,7 @@ struct ps2vu::FastVu::Impl
         return &e;
     }
 
-    FlagEntry *lowerFlag()
+    VU_INLINE FlagEntry *lowerFlag()
     {
         if (!compiled)
             return pushFlag();
@@ -1158,7 +1158,7 @@ struct ps2vu::FastVu::Impl
         noteEvent(ready);
     }
 
-    void queueStore(uint32_t address, const uint32_t words[4], uint8_t lanes)
+    VU_INLINE void queueStore(uint32_t address, const uint32_t words[4], uint8_t lanes)
     {
         if (compiled)
         {
@@ -1191,7 +1191,7 @@ struct ps2vu::FastVu::Impl
         noteEvent(e.ready);
     }
 
-    void queueQ(float value, uint32_t latency, uint32_t statusDi)
+    VU_INLINE void queueQ(float value, uint32_t latency, uint32_t statusDi)
     {
         if (compiled)
         {
@@ -1207,7 +1207,7 @@ struct ps2vu::FastVu::Impl
         noteEvent(fdiv.ready);
     }
 
-    void queueP(float value, uint32_t latency)
+    VU_INLINE void queueP(float value, uint32_t latency)
     {
         value = normalizeResult(value);
         if (compiled)
@@ -1251,7 +1251,7 @@ struct ps2vu::FastVu::Impl
         e->wSticky = true;
     }
 
-    void queueClip(uint32_t clipFlags)
+    VU_INLINE void queueClip(uint32_t clipFlags)
     {
         workingClip = ((workingClip << 6) | (clipFlags & 0x3Fu)) & 0xFFFFFFu;
         FlagEntry *e = upperFlag();
@@ -2044,7 +2044,7 @@ struct ps2vu::FastVu::Impl
         st->branchDelay = 1;
     }
 
-    void storeVf(uint32_t addr, uint8_t reg, uint8_t lanes)
+    VU_INLINE void storeVf(uint32_t addr, uint8_t reg, uint8_t lanes)
     {
         if (addr + 16u <= dataSize)
         {
@@ -2054,7 +2054,7 @@ struct ps2vu::FastVu::Impl
         }
     }
 
-    void storeVi(uint32_t addr, int32_t value, uint8_t lanes)
+    VU_INLINE void storeVi(uint32_t addr, int32_t value, uint8_t lanes)
     {
         if (addr + 16u <= dataSize)
         {
@@ -2064,13 +2064,13 @@ struct ps2vu::FastVu::Impl
         }
     }
 
-    void loadVf(uint32_t addr)
+    VU_INLINE void loadVf(uint32_t addr)
     {
         if (addr + 16u <= dataSize)
             std::memcpy(loOut, data + addr, 16);
     }
 
-    void splat(uint32_t bits)
+    VU_INLINE void splat(uint32_t bits)
     {
         float f;
         std::memcpy(&f, &bits, 4);
@@ -3338,11 +3338,19 @@ struct ps2vu::FastVu::Impl
 
     void catchUpKick(uint64_t target)
     {
-        while (kickActive && kickSync < target)
+        // One progressKick per cycle, batched: VU memory does not change between kickSync and target
+        // (stores catch the transfer up first), so copying the due qwords in one call reads the same
+        // bytes in the same order. Credit left after the transfer ends is reset by the next XGKICK.
+        if (!kickActive || kickSync >= target)
+            return;
+        if (!data || dataSize == 0u)
         {
-            ++kickSync;
-            progressKick();
+            kickSync = target;
+            return;
         }
+        kickCredit += static_cast<uint32_t>(target - kickSync - 1u);
+        kickSync = target;
+        progressKick();
     }
 
     VU_INLINE void execPairTraced(const TPair &tp, VU1State &state, uint64_t base)
