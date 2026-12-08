@@ -2036,6 +2036,37 @@ void register_ps2_gs_tests()
             t.Equals(pixelAtRow(3u), kLine3, "row 3 should come from buffer line 3");
         });
 
+        tc.Run("interlaced frame mode with a one-field DH line-doubles the whole buffer", [](TestCase &t)
+        {
+            // GTA SA's mpeg player: SMODE2 INT=1 FFMD=1, DISPLAY DH=239 over a 640x240 buffer. Each field shows
+            // all 240 lines, so the host frame is 480 rows with every buffer line twice.
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 0x0001ull;
+            regs.smode2 = 0x0003ull; // interlaced, frame mode
+            regs.dispfb1 = 0ull | (10ull << 9) | (static_cast<uint64_t>(GS_PSM_CT32) << 15);
+            regs.display1 = (639ull << 32) | (239ull << 44);
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 1u, 0x0000FF00u);
+            writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, 239u, 0x00FF0000u);
+
+            gs.latchHostPresentationFrame();
+            std::vector<uint8_t> frame;
+            uint32_t width = 0u, height = 0u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(frame, width, height), "frame-mode presentation should produce a host frame");
+            t.Equals(height, 480u, "a one-field DH should present two rows per buffer line");
+            auto pixelAtRow = [&](uint32_t row) -> uint32_t
+            {
+                const size_t off = static_cast<size_t>(row) * 640u * 4u;
+                return static_cast<uint32_t>(frame[off]) | (static_cast<uint32_t>(frame[off + 1u]) << 8) |
+                       (static_cast<uint32_t>(frame[off + 2u]) << 16);
+            };
+            t.Equals(pixelAtRow(2u), 0x0000FF00u, "row 2 should be buffer line 1");
+            t.Equals(pixelAtRow(3u), 0x0000FF00u, "row 3 should repeat buffer line 1");
+            t.Equals(pixelAtRow(479u), 0x00FF0000u, "the last row should be buffer line 239");
+        });
+
         tc.Run("GIF PACKED A+D writes DISPFB1 and DISPLAY1 privileged registers", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);

@@ -445,6 +445,7 @@ private:
     bool m_timeSliceExpired = false;
     bool m_insideInterrupt = false;
     uint32_t m_pendingEeTimerInterrupts = 0;
+    bool m_dmacDrainPending = false; // IPU output finished draining: run queued DMAC handlers at the checkpoint
     uint64_t m_eeCycle = 0;
     uint64_t m_iopPendingEeCycles = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
