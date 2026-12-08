@@ -666,6 +666,14 @@ namespace ps2_stubs
         const uint32_t count = getRegU32(ctx, 5);
 
         const uint32_t listAddr = getRegU32(ctx, 4);
+        // Capped like the other SIF traces. Uncapped, this cost ~7 ms per call on Windows (unbuffered
+        // std::cerr writes character by character); a movie's audio step sends PCM every main-loop turn,
+        // so the mpeg.nm main loop ran ~190 turns/s and its decoder thread got ~9 pictures/s.
+        static uint32_t s_setDmaLogCount = 0u;
+        const bool logSetDma = s_setDmaLogCount < 32u;
+        if (logSetDma)
+            ++s_setDmaLogCount;
+        if (logSetDma)
         PS2_IF_AGRESSIVE_LOGS({
             std::cerr << "[sceSifSetDma:CALL] pc=0x" << std::hex << ctx->pc
                       << " ra=0x" << getRegU32(ctx, 31)
