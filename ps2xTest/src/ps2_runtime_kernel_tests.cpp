@@ -6,6 +6,8 @@
 #include "runtime/ee_scheduler.h"
 
 #include <array>
+#include <chrono>
+#include <iostream>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -369,6 +371,31 @@ namespace
         setRegU32(*ctx, 4, 5u);
         RotateThreadReadyQueue(rdram, ctx, runtime);
     }
+
+    // Idle-loop shape of "while (1) RotateThreadReadyQueue(prio)": stub-style callers enter the syscall with
+    // pc == $ra (HLE stubs), the other style leaves pc elsewhere and must keep the throwing hand-off.
+    std::vector<int> *gYieldTrace = nullptr;
+    int gYieldLeft = 0;
+    bool gYieldStubStyle = true;
+
+    void yieldLoop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, int tag, uint32_t entry)
+    {
+        if (gYieldTrace->size() < 8u)
+            gYieldTrace->push_back(tag);
+        if (--gYieldLeft <= 0)
+        {
+            ctx->pc = 0u;
+            runtime->requestStop();
+            return;
+        }
+        setRegU32(*ctx, 4, 5u);
+        setRegU32(*ctx, 31, gYieldStubStyle ? entry : 0x00123450u);
+        ctx->pc = entry;
+        RotateThreadReadyQueue(rdram, ctx, runtime);
+    }
+
+    void yieldLoopA(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) { yieldLoop(rdram, ctx, runtime, 10, K_SCHED_A); }
+    void yieldLoopB(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) { yieldLoop(rdram, ctx, runtime, 20, K_SCHED_B); }
 
     void schedulerRotateAResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -874,6 +901,43 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(observed, 0x7u, "event result should contain the bits observed before clearing");
             t.Equals(env.runtime.eeScheduler().eventFlag(clearAllId)->bits, 0u,
                      "WEF_CLEAR_ALL should clear the entire event pattern");
+        });
+
+        tc.Run("stub-style RotateThreadReadyQueue yields without throwing and charges kernel time", [](TestCase &t)
+        {
+            double usPerYield[2] = {0.0, 0.0};
+            for (int style = 0; style < 2; ++style)
+            {
+                TestEnv env;
+                std::vector<int> trace;
+                gYieldTrace = &trace;
+                gSchedulerTrace = &trace; // the main thread logs 1 before it exits
+                gYieldStubStyle = style == 0;
+                constexpr int kYields = 5000; // 2.6M EE cycles: stays before the first VBlank (no host pacing)
+                gYieldLeft = kYields;
+                env.runtime.registerFunction(K_SCHED_MAIN, schedulerMainExit);
+                env.runtime.registerFunction(K_SCHED_A, yieldLoopA);
+                env.runtime.registerFunction(K_SCHED_B, yieldLoopB);
+                env.ctx.pc = K_SCHED_MAIN;
+
+                EeScheduler &ee = env.runtime.eeScheduler();
+                ee.reset(env.rdram.data(), env.ctx);
+                const int a = ee.createThread(EeThreadCreateParams{0, K_SCHED_A, 0x20000u, 0x800u, 0, 5, 0});
+                const int b = ee.createThread(EeThreadCreateParams{0, K_SCHED_B, 0x21000u, 0x800u, 0, 5, 0});
+                ee.startThread(a, 0, env.ctx, false);
+                ee.startThread(b, 0, env.ctx, false);
+                const auto start = std::chrono::steady_clock::now();
+                ee.run();
+                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                usPerYield[style] = us / kYields;
+
+                const std::vector<int> expected{1, 10, 20, 10, 20, 10, 20, 10};
+                t.IsTrue(trace == expected, "each yield must hand the CPU to the same-priority peer");
+                t.IsTrue(ee.snapshot().eeCycle >= static_cast<uint64_t>(kYields - 1) * EeScheduler::kYieldSyscallCycles,
+                         "every RotateThreadReadyQueue must advance EE time by its kernel cost");
+            }
+            std::cout << "    yield cost: stub-style " << usPerYield[0] << " us, throwing " << usPerYield[1] << " us" << std::endl;
+            t.IsTrue(usPerYield[0] < usPerYield[1], "the stub-style yield should be cheaper than the throwing hand-off");
         });
 
         tc.Run("RotateThreadReadyQueue is the only same-priority rotation", [](TestCase &t)

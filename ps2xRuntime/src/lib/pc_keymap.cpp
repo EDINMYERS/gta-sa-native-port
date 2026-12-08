@@ -75,6 +75,7 @@ namespace ps2x::input::pckeys
         constexpr Binding kMenu[] = {
             {Up, btn::Up, NoStick}, {Down, btn::Down, NoStick}, {Left, btn::Left, NoStick}, {Right, btn::Right, NoStick},
             {Enter, btn::Cross, NoStick}, {KpEnter, btn::Cross, NoStick}, // select
+            {Space, btn::Cross, NoStick},                                 // select / skip a movie (boot movies read Cross)
             {Backspace, btn::Triangle, NoStick},                         // back
             {Esc, btn::Start, NoStick},                                  // resume / open
         };

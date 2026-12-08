@@ -120,11 +120,19 @@ namespace ps2_syscalls
         void rotateReadyQueueImpl(uint8_t *rdram,
                                   R5900Context *ctx,
                                   PS2Runtime *runtime,
-                                  bool interruptSafe)
+                                  bool interruptSafe,
+                                  bool allowUnwind = false)
         {
             EeScheduler &ee = scheduler(rdram, ctx, runtime);
             const int result = ee.rotateReadyQueue(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
             setReturnS32(ctx, result);
+            // HLE syscall stubs set pc = $ra before calling in and return straight to generated code, so
+            // the switch can unwind normally instead of throwing (idle loops yield thousands of times/s).
+            // A raw `syscall` in generated code (Dispatcher, allowUnwind=false) keeps executing after us: throw.
+            if (allowUnwind && ctx->pc == getRegU32(ctx, 31) && ctx->pc != 0u && ee.unwindIfTransferRequested(interruptSafe))
+            {
+                return;
+            }
             ee.transferIfRequested(interruptSafe);
         }
 
@@ -426,7 +434,12 @@ namespace ps2_syscalls
 
     void RotateThreadReadyQueue(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        rotateReadyQueueImpl(rdram, ctx, runtime, false);
+        rotateReadyQueueImpl(rdram, ctx, runtime, false, true);
+    }
+
+    void RotateThreadReadyQueueRaw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        rotateReadyQueueImpl(rdram, ctx, runtime, false, false);
     }
 
     void iRotateThreadReadyQueue(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

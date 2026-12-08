@@ -30,6 +30,7 @@ extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread(void);
 namespace ps2x_unwind
 {
     void clear() noexcept;
+    void request() noexcept;
 }
 
 // EE-thread profiler (PS2X_EE_PROFILE=1). Every 5 s of host time the EE executor prints where its
@@ -75,7 +76,8 @@ namespace ps2x_eeprof
         // even though the guest has not executed the matching EE cycles; the EE clock (timers,
         // IOP, CTimer) jumps forward to it. Off by default: it trades cycle determinism for a
         // guest clock that never runs slower than real time.
-        const bool g_vsyncCatchup = readFlag("PS2X_VSYNC_CATCHUP");
+        // EeScheduler::setVsyncCatchup flips it at run time (GTA SA turns it on for its movies).
+        std::atomic<bool> g_vsyncCatchup{readFlag("PS2X_VSYNC_CATCHUP")};
         const bool g_noTimeSlice = readFlag("PS2X_EE_NO_TIMESLICE");
         std::atomic<int64_t> g_catchupHostDeadlineNs{std::numeric_limits<int64_t>::max()};
 
@@ -157,7 +159,14 @@ namespace ps2x_eeprof
 
     bool enabled() noexcept { return g_enabled; }
 
-    bool vsyncCatchup() noexcept { return g_vsyncCatchup; }
+    bool vsyncCatchup() noexcept { return g_vsyncCatchup.load(std::memory_order_relaxed); }
+
+    void setVsyncCatchup(bool on) noexcept
+    {
+        g_vsyncCatchup.store(on, std::memory_order_relaxed);
+        // Re-armed by the next VBlankStart scheduleEvent; until then nothing is overdue.
+        g_catchupHostDeadlineNs.store(std::numeric_limits<int64_t>::max(), std::memory_order_relaxed);
+    }
 
     uint64_t nowNs() noexcept
     {
@@ -1233,8 +1242,44 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
         }
     }
     (void)interruptSafe;
+    // A yield is a kernel call on hardware too. Without this charge a "while (1) RotateThreadReadyQueue()"
+    // idle thread (libmpeg/ezmpeg players keep one at the decoder's priority) advanced EE time by a
+    // few cycles per host round trip, so VBlanks, timers and the IOP fell far behind real time.
+    advanceGuestCycles(kYieldSyscallCycles);
     publishSnapshot();
     return KE_OK;
+}
+
+bool EeScheduler::unwindIfTransferRequested(bool interruptSafe)
+{
+    assertExecutor();
+    if (interruptSafe || m_insideInterrupt || !m_rescheduleRequested)
+    {
+        return false;
+    }
+    if (m_currentThreadId != 0)
+    {
+        GuestThread *self = currentThread();
+        assert(self != nullptr);
+        enqueueReady(*self, true);
+        m_currentThreadId = 0;
+    }
+    m_rescheduleRequested = false;
+    m_timeSliceExpired = false;
+    publishSnapshot();
+    // dispatchGuestBranch sees the flag and returns false up to the scheduler, which picks the next thread.
+    ps2x_unwind::request();
+    return true;
+}
+
+void EeScheduler::setVsyncCatchup(bool on) noexcept
+{
+    ps2x_eeprof::setVsyncCatchup(on);
+}
+
+bool EeScheduler::vsyncCatchup() const noexcept
+{
+    return ps2x_eeprof::vsyncCatchup();
 }
 
 int EeScheduler::releaseWait(int id, bool interruptSafe)

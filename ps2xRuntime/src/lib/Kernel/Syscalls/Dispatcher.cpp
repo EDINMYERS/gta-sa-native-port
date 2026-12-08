@@ -1,6 +1,7 @@
 #include "Common.h"
 #include "Dispatcher.h"
 #include "System.h"
+#include "Thread.h"
 
 namespace ps2_syscalls
 {
@@ -100,7 +101,7 @@ namespace ps2_syscalls
             iChangeThreadPriority(rdram, ctx, runtime);
             return true;
         case 0x2B:
-            RotateThreadReadyQueue(rdram, ctx, runtime);
+            RotateThreadReadyQueueRaw(rdram, ctx, runtime);
             return true;
         case static_cast<uint32_t>(-0x2C):
             iRotateThreadReadyQueue(rdram, ctx, runtime);

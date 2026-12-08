@@ -1719,6 +1719,7 @@ namespace ps2x_unwind
 {
     thread_local bool g_guestUnwinding = false;
     void clear() noexcept { g_guestUnwinding = false; }
+    void request() noexcept { g_guestUnwinding = true; }
 }
 
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
