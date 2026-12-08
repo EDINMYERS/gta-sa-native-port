@@ -854,7 +854,18 @@ void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
 {
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
+    // fromIPU drains here, as EE time passes. Its completion queues a DMAC cause, but the handler ran only on
+    // the next guest Store32, and a decoder spinning on a flag the handler sets (libmpeg's CSC/BDEC waits)
+    // stores nothing, so each wait lasted until a timeslice or VBlank: ~6 movie pictures/s instead of 30.
+    // When the IPU's output finishes draining, take a checkpoint; processPendingEvents runs the handlers.
+    Ps2Ipu &ipu = m_runtime.memory().ipu();
+    const bool ipuWasActive = ipu.busy() || ipu.outputBytes() != 0u;
     m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
+    if (ipuWasActive && !ipu.busy() && ipu.outputBytes() == 0u)
+    {
+        m_dmacDrainPending = true;
+        m_checkpointPending.store(true, std::memory_order_release);
+    }
     m_iopPendingEeCycles += elapsed;
     if (m_pendingEeTimerInterrupts != 0u)
     {
@@ -2264,6 +2275,11 @@ void EeScheduler::processPendingEvents()
     if (ps2x_eeprof::g_enabled)
         ps2x_eeprof::report(m_vsyncTick, m_eeCycle, m_rdram);
     processDueDeadlines();
+    if (m_dmacDrainPending)
+    {
+        m_dmacDrainPending = false;
+        m_runtime.drainCompletedDmacHandlers(m_rdram);
+    }
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
     for (uint32_t timer = 0u; timer < 4u; ++timer)

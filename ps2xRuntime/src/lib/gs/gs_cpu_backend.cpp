@@ -5002,6 +5002,15 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     uint32_t width1 = 0u, height1 = 0u, width2 = 0u, height2 = 0u;
     decodeDisplaySize(request.display1, width1, height1);
     decodeDisplaySize(request.display2, width2, height2);
+    // A frame-mode DH no taller than one field (<= 288 lines, PAL) counts the lines of one field, not
+    // of both: the buffer holds DH+1 lines and the frame shows each twice. GTA SA's mpeg player sets
+    // DH = 239 with a 640x240 buffer; halving it again showed the top half of the picture at 2x.
+    if (frameModeLineDouble)
+    {
+        auto fieldDh = [](uint32_t &height) { if (height <= 288u) height = std::min<uint32_t>(height * 2u, kHostFrameHeight); };
+        fieldDh(height1);
+        fieldDh(height2);
+    }
     const bool valid1 = pmode.enableCrt1 && hasDisplaySetup(request.display1, displayFrame1);
     const bool valid2 = pmode.enableCrt2 && hasDisplaySetup(request.display2, displayFrame2);
     if (!valid1 && !valid2)
