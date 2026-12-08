@@ -304,6 +304,19 @@ public:
     int rotateReadyQueue(int priority, bool interruptSafe);
     int releaseWait(int id, bool interruptSafe);
     void transferIfRequested(bool interruptSafe);
+    // Same hand-off as transferIfRequested, but returns true after marking the guest stack for a normal
+    // unwind (ps2x_unwind) instead of throwing. Only for callers whose ctx->pc already holds the resume
+    // pc and that return straight to generated code (HLE syscall stubs). A yield loop costs a C++ throw
+    // per iteration otherwise (~4-15 us on MSVC x64) for a few guest cycles.
+    bool unwindIfTransferRequested(bool interruptSafe);
+    // EE time charged for a RotateThreadReadyQueue syscall (kernel entry, ready-queue work and, when it
+    // switches, the context save/restore): ~1.7 us on hardware.
+    static constexpr uint32_t kYieldSyscallCycles = 512u;
+
+    // PS2X_VSYNC_CATCHUP at run time: game glue turns it on around code that must keep real time
+    // (movie playback), whatever the environment said.
+    void setVsyncCatchup(bool on) noexcept;
+    [[nodiscard]] bool vsyncCatchup() const noexcept;
 
     int createSemaphore(int initCount, int maxCount, uint32_t attr, uint32_t option);
     int deleteSemaphore(int id, bool interruptSafe);
