@@ -2002,7 +2002,15 @@ bool PS2Memory::tryStartIpuDma(uint32_t channelBase, uint32_t chcr)
         return false;
 
     // The channel stays live: the IPU pulls quadwords as its FIFO drains (see pullToIpu).
-    m_toIpuLastTag = false;
+    // A chain restarted part-way through a REFE/END tag (QWC != 0, CHCR.TAG.ID = 0 or 7) finishes that
+    // tag's data and stops, as on the DMAC; it must not fetch the stale tag at TADR. libmpeg's ring refill
+    // stops toIPU, adds tags (and then sets CHCR.TAG.ID = REF) or restarts as is when it has nothing new;
+    // treating the as-is restart as "continue" replayed old ring data forever (repeating pictures, the
+    // demuxer starved for ring space, the movie never ended).
+    const bool chain = ((chcr >> 2u) & 0x3u) == 1u;
+    const uint32_t tagId = (chcr >> 28u) & 0x7u;
+    const bool qwcLeft = (m_ioRegisters[kToIpu + 0x20u] & 0xFFFFu) != 0u;
+    m_toIpuLastTag = chain && qwcLeft && (tagId == 0u || tagId == 7u);
     m_ipu.inputAvailable();
     return true;
 }
