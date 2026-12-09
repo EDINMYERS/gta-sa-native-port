@@ -1,0 +1,9 @@
+# Per-model settings for the local Strata worker (project-local; passed with --model-settings-file).
+# Strata's Qwen template thinks at reasoning_effort=xhigh by default; routine tasks don't need that.
+# Supported by Strata: xhigh (default), medium, low. Override per task with Run-StrataAider.ps1 -Effort.
+- name: openai/gyro-gyro-s
+  edit_format: diff
+  use_repo_map: false
+  extra_params:
+    reasoning_effort: low
+    max_tokens: 8192

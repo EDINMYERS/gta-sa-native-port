@@ -1,0 +1,222 @@
+﻿<#
+.SYNOPSIS
+    Launches the natively recompiled GTA San Andreas (PS2Recomp runtime) with first-boot diagnostics.
+
+.DESCRIPTION
+    - Verifies the executable and the guest ELF (SLUS_209.46) exist and that the ELF SHA-256 matches.
+    - Sets the PS2X_* environment variables recommended for a first boot (process scope only; restored afterwards).
+    - Starts the exe with WorkingDirectory = RunDir and argv[1] = full path of the ELF in RunDir.
+      The runtime derives CD root / host root from the ELF folder and the memory card root from <ELF folder>\mc0.
+    - Redirects stdout/stderr to new timestamped files in LogDir (never overwrites).
+    - Optionally kills the process after TimeoutSec seconds (0 = wait forever).
+    - Prints exit code, run time and a log summary (missing functions, errors, unhandled RPCs).
+
+    Windows PowerShell 5.1 compatible.
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\Start-GtaSaNative.ps1 -TimeoutSec 120
+#>
+[CmdletBinding()]
+param(
+    [string]$Exe        = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS\Builds\native\build\Release\gta_sa_native.exe',
+    [string]$RunDir     = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS\Runtime\run_2026-11-28',
+    [int]   $TimeoutSec = 0,
+    [string]$LogDir     = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS\Logs',
+    [switch]$GsSync,        # PS2X_GS_ASYNC=0: rasterize on the game thread (slower, simpler crash attribution)
+    [switch]$GsStats,       # PS2X_GS_STATS=1: GS time breakdown every 5 s (noisy)
+    [int]   $GsThreads = 0, # PS2X_GS_THREADS=N raster threads (0 = runtime default; 4 measured no gain 12-09)
+    [ValidateSet('0','1','2')][string]$Vu1Async = '2', # PS2X_VU1_ASYNC: 2 = VU1 stage + GS stage threads (default 12-09, ~+15%), 0 = off
+    [switch]$TraceCalls     # PS2X_TRACE_CALLS=1: per-function enter/exit trace to <RunDir>\ps2_log.txt (very slow, huge)
+)
+
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+
+$ElfName      = 'SLUS_209.46'
+$ExpectedHash = '84D4980A1253C5490EBBD039EF17384AF875DE75636A21F3451951093E8FC789'
+
+# ---------------------------------------------------------------- checks
+if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+    Write-Error "Executable not found: $Exe (is the build finished?)"
+    exit 2
+}
+if (-not (Test-Path -LiteralPath $RunDir -PathType Container)) {
+    Write-Error "Run folder not found: $RunDir"
+    exit 2
+}
+$RunDir  = (Resolve-Path -LiteralPath $RunDir).ProviderPath
+$Exe     = (Resolve-Path -LiteralPath $Exe).ProviderPath
+$ElfPath = Join-Path $RunDir $ElfName
+if (-not (Test-Path -LiteralPath $ElfPath -PathType Leaf)) {
+    Write-Error "Guest ELF not found: $ElfPath"
+    exit 2
+}
+
+Write-Host "Hashing $ElfPath ..."
+$actualHash = (Get-FileHash -LiteralPath $ElfPath -Algorithm SHA256).Hash.ToUpperInvariant()
+if ($actualHash -ne $ExpectedHash) {
+    Write-Error "ELF SHA-256 mismatch.`n  expected $ExpectedHash`n  actual   $actualHash"
+    exit 3
+}
+Write-Host "ELF SHA-256 OK ($actualHash)"
+
+if (-not (Test-Path -LiteralPath $LogDir -PathType Container)) {
+    New-Item -ItemType Directory -Path $LogDir | Out-Null
+}
+$LogDir = (Resolve-Path -LiteralPath $LogDir).ProviderPath
+
+# ---------------------------------------------------------------- log file names (never overwrite)
+$stamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
+$base  = "gta_sa_native_$stamp"
+$n = 0
+while ($true) {
+    if ($n -eq 0) { $candidate = $base } else { $candidate = "{0}_{1}" -f $base, $n }
+    $outLog = Join-Path $LogDir ($candidate + '.stdout.log')
+    $errLog = Join-Path $LogDir ($candidate + '.stderr.log')
+    if (-not (Test-Path -LiteralPath $outLog) -and -not (Test-Path -LiteralPath $errLog)) { break }
+    $n++
+}
+
+# ---------------------------------------------------------------- environment (process scope)
+# Note: PS2X_PERF_LOG and PS2X_GS_STATS are enabled by mere PRESENCE (any value, even "0"),
+# so variables we do not want are REMOVED rather than set to 0.
+$envPlan = [ordered]@{
+    'PS2X_PERF_LOG'      = '1'
+    'PS2X_GS_ASYNC'      = '1'
+    # 12-01: the ee-paced IOP clock (f28e0c9) starves the IOP during INIT audio setup (boot stalls
+    # after "Initialised SoundManager"); keep the legacy IOP timing until that is fixed.
+    # 'PS2X_IOP_TIMING_LEGACY' = '1'   # 12-02: ee-paced fixed by ioptiming2 (19f761b); uncomment to fall back
+    'PS2X_GS_STATS'      = $null
+    'PS2X_TRACE_CALLS'   = $null
+    'PS2X_GS_THREADS'    = $null
+    'PS2X_AUDIO_CAPTURE' = $null
+}
+if ($GsSync)     { $envPlan['PS2X_GS_ASYNC']    = '0' }
+if ($GsStats)    { $envPlan['PS2X_GS_STATS']    = '1' }
+if ($TraceCalls) { $envPlan['PS2X_TRACE_CALLS'] = '1' }
+if (-not [Environment]::GetEnvironmentVariable('PS2X_VU1_ASYNC', 'Process')) {   # an explicit env value (A/B runs) wins
+    if ($Vu1Async -ne '0') { $envPlan['PS2X_VU1_ASYNC'] = $Vu1Async; $envPlan['PS2X_VU1_ASYNC_VBLANK'] = 'lag' }
+}
+if ($GsThreads -gt 0) { $envPlan['PS2X_GS_THREADS'] = [string]$GsThreads }
+
+$savedEnv = @{}
+foreach ($name in $envPlan.Keys) {
+    $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    [Environment]::SetEnvironmentVariable($name, $envPlan[$name], 'Process')
+}
+
+Write-Host ''
+Write-Host "Exe      : $Exe"
+Write-Host "RunDir   : $RunDir (cwd; CD/host root = RunDir, mc0 = $RunDir\mc0)"
+Write-Host "argv[1]  : $ElfPath"
+Write-Host "stdout   : $outLog"
+Write-Host "stderr   : $errLog"
+if ($TimeoutSec -gt 0) { Write-Host "Timeout  : $TimeoutSec s" } else { Write-Host 'Timeout  : none' }
+Write-Host 'Env      :'
+foreach ($name in $envPlan.Keys) {
+    $v = $envPlan[$name]
+    if ($null -eq $v) { $v = '<unset>' }
+    Write-Host ("  {0,-20} = {1}" -f $name, $v)
+}
+Write-Host ''
+
+# ---------------------------------------------------------------- run
+$exitCode = $null
+$killed   = $false
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+try {
+    $proc = Start-Process -FilePath $Exe `
+                          -ArgumentList ('"' + $ElfPath + '"') `
+                          -WorkingDirectory $RunDir `
+                          -RedirectStandardOutput $outLog `
+                          -RedirectStandardError $errLog `
+                          -NoNewWindow -PassThru
+    $null = $proc.Handle   # cache the handle so ExitCode is available after exit (PS 5.1 quirk)
+    Write-Host ("Started PID {0}" -f $proc.Id)
+
+    if ($TimeoutSec -gt 0) {
+        if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+            Write-Warning "Timeout of $TimeoutSec s reached - killing PID $($proc.Id)"
+            try { $proc.Kill() } catch { Write-Warning "Kill failed: $($_.Exception.Message)" }
+            $killed = $true
+            $null = $proc.WaitForExit(10000)
+        }
+    } else {
+        $proc.WaitForExit()
+    }
+    try { $exitCode = $proc.ExitCode } catch { $exitCode = $null }
+}
+finally {
+    $sw.Stop()
+    foreach ($name in $savedEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process')
+    }
+}
+
+# ---------------------------------------------------------------- summary
+function Get-MatchCount {
+    param([string[]]$Files, [string]$Pattern)
+    $c = 0
+    foreach ($f in $Files) {
+        if (Test-Path -LiteralPath $f) {
+            $c += @(Select-String -LiteralPath $f -Pattern $Pattern -SimpleMatch).Count
+        }
+    }
+    return $c
+}
+
+$logs = @($outLog, $errLog)
+$cNoExact   = Get-MatchCount -Files $logs -Pattern 'No exact recompiled function'
+$cMissing   = Get-MatchCount -Files $logs -Pattern 'missing'
+$cError     = Get-MatchCount -Files $logs -Pattern 'error'
+$cUnhandled = Get-MatchCount -Files $logs -Pattern 'unhandled'
+
+# Distinct missing PCs, in first-seen order, from both message forms:
+#   "Error: No exact recompiled function for guest PC 0x..."      (lookupFunction, every miss)
+#   "[guest-branch:missing-target] ... target=0x..."             (reportMissingFunction, first 16)
+$pcs = New-Object System.Collections.Generic.List[string]
+$seen = @{}
+$rx = 'No exact recompiled function for guest PC 0x([0-9A-Fa-f]+)|\[guest-branch:missing-target\].*?\btarget=0x([0-9A-Fa-f]+)'
+foreach ($f in $logs) {
+    if (-not (Test-Path -LiteralPath $f)) { continue }
+    foreach ($m in (Select-String -LiteralPath $f -Pattern $rx -AllMatches)) {
+        foreach ($mm in $m.Matches) {
+            $hex = $mm.Groups[1].Value
+            if ([string]::IsNullOrEmpty($hex)) { $hex = $mm.Groups[2].Value }
+            $key = ('0x' + $hex.ToUpperInvariant())
+            if (-not $seen.ContainsKey($key)) {
+                $seen[$key] = $true
+                $pcs.Add($key)
+            }
+        }
+    }
+}
+
+$exitText = '<unknown>'
+if ($null -ne $exitCode) { $exitText = ('{0} (0x{0:X8})' -f $exitCode) }
+if ($killed) { $exitText = $exitText + ' [killed by timeout]' }
+
+Write-Host ''
+Write-Host '================ run summary ================'
+Write-Host ("Exit code                     : {0}" -f $exitText)
+Write-Host ("Run time                      : {0:hh\:mm\:ss\.fff}" -f $sw.Elapsed)
+Write-Host ("stdout                        : {0}" -f $outLog)
+Write-Host ("stderr                        : {0}" -f $errLog)
+Write-Host ("'No exact recompiled function': {0}" -f $cNoExact)
+Write-Host ("'missing'                     : {0}" -f $cMissing)
+Write-Host ("'error'                       : {0}" -f $cError)
+Write-Host ("'unhandled'                   : {0}" -f $cUnhandled)
+if ($pcs.Count -gt 0) {
+    Write-Host ("Distinct missing-function PCs : {0} (first 20 below)" -f $pcs.Count)
+    $i = 0
+    foreach ($p in $pcs) {
+        if ($i -ge 20) { break }
+        Write-Host ("  {0}" -f $p)
+        $i++
+    }
+} else {
+    Write-Host 'Distinct missing-function PCs : none'
+}
+Write-Host '============================================='
+
+if ($null -ne $exitCode) { exit $exitCode } else { exit 1 }

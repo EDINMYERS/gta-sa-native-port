@@ -1,0 +1,28 @@
+﻿{
+  // OpenCode config for the local Strata worker (GTA SA native port).
+  // Isolated: loaded only via Run-StrataOpenCode.ps1 (XDG_CONFIG_HOME per process). Not global; Claude Code untouched.
+  "$schema": "https://opencode.ai/config.json",
+  "model": "strata/gyro-gyro-s",
+  "update": "disable",
+  "share": "disabled",
+  "providers": {
+    "strata": {
+      "name": "Strata (local Qwen)",
+      "env": ["STRATA_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:18500/v1" },
+      "models": {
+        "gyro-gyro-s": {
+          "name": "Qwen3.8 Flash Next Gyro-S (local)",
+          "limit": { "context": 120000, "output": 8192 },
+          "settings": { "reasoningEffort": "low" },
+          "variants": [
+            { "id": "medium", "settings": { "reasoningEffort": "medium" } },
+            { "id": "xhigh",  "settings": { "reasoningEffort": "xhigh" } }
+          ]
+        }
+      }
+    }
+  },
+  "permission": { "bash": "ask", "edit": "ask", "webfetch": "deny" }
+}

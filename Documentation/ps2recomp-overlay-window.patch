@@ -1,0 +1,124 @@
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index 06d1dc1..c66d270 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -339,6 +339,18 @@ public:
+     bool registerFunction(uint32_t address, RecompiledFunction func);
+     RecompiledFunction lookupFunction(uint32_t address);
+     bool hasFunction(uint32_t address) const;
++
++    // Code overlays that share one guest address range (e.g. Metrowerks MWo3 .NM files).
++    // Calls into [start, end) are resolved against the table of the overlay whose id is
++    // currently stored in guest RAM at start + idOffset (only if the u32 at start == magic).
++    struct OverlayFunctionEntry
++    {
++        uint32_t pc;
++        RecompiledFunction fn;
++    };
++    void configureOverlayWindow(uint32_t start, uint32_t end, uint32_t magic, uint32_t idOffset);
++    void registerOverlayTable(uint32_t overlayId, const OverlayFunctionEntry *entries, size_t count);
++    RecompiledFunction lookupOverlayFunction(uint32_t address) const;
+     bool dispatchGuestBranch(uint8_t *rdram,
+                              R5900Context *ctx,
+                              uint32_t targetPc,
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index e60e0ba..e07773e 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1196,7 +1196,83 @@ bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
+ bool PS2Runtime::hasFunction(uint32_t address) const
+ {
+     uint32_t slot = 0u;
+-    return generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr;
++    if (generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr)
++    {
++        return true;
++    }
++    return lookupOverlayFunction(address) != nullptr;
++}
++
++namespace
++{
++    struct OverlayWindowState
++    {
++        bool configured = false;
++        uint32_t start = 0u;
++        uint32_t end = 0u;
++        uint32_t magic = 0u;
++        uint32_t idOffset = 0u;
++        std::unordered_map<uint32_t, std::vector<PS2Runtime::OverlayFunctionEntry>> tables;
++    };
++
++    OverlayWindowState &overlayWindowState()
++    {
++        static OverlayWindowState state;
++        return state;
++    }
++}
++
++void PS2Runtime::configureOverlayWindow(uint32_t start, uint32_t end, uint32_t magic, uint32_t idOffset)
++{
++    OverlayWindowState &state = overlayWindowState();
++    state.configured = true;
++    state.start = start;
++    state.end = end;
++    state.magic = magic;
++    state.idOffset = idOffset;
++}
++
++void PS2Runtime::registerOverlayTable(uint32_t overlayId, const OverlayFunctionEntry *entries, size_t count)
++{
++    std::vector<OverlayFunctionEntry> table(entries, entries + count);
++    std::sort(table.begin(), table.end(),
++              [](const OverlayFunctionEntry &a, const OverlayFunctionEntry &b) { return a.pc < b.pc; });
++    overlayWindowState().tables[overlayId] = std::move(table);
++}
++
++PS2Runtime::RecompiledFunction PS2Runtime::lookupOverlayFunction(uint32_t address) const
++{
++    const OverlayWindowState &state = overlayWindowState();
++    if (!state.configured || address < state.start || address >= state.end)
++    {
++        return nullptr;
++    }
++
++    const uint8_t *rdram = const_cast<PS2Memory &>(m_memory).getRDRAM();
++    if (rdram == nullptr)
++    {
++        return nullptr;
++    }
++
++    uint32_t magic = 0u;
++    uint32_t overlayId = 0u;
++    std::memcpy(&magic, rdram + (state.start & 0x01FFFFFFu), sizeof(magic));
++    std::memcpy(&overlayId, rdram + ((state.start + state.idOffset) & 0x01FFFFFFu), sizeof(overlayId));
++    if (magic != state.magic)
++    {
++        return nullptr;
++    }
++
++    const auto tableIt = state.tables.find(overlayId);
++    if (tableIt == state.tables.end())
++    {
++        return nullptr;
++    }
++
++    const auto &table = tableIt->second;
++    const auto it = std::lower_bound(table.begin(), table.end(), address,
++                                     [](const OverlayFunctionEntry &e, uint32_t pc) { return e.pc < pc; });
++    return (it != table.end() && it->pc == address) ? it->fn : nullptr;
+ }
+ 
+ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
+@@ -1232,6 +1308,11 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
+         }
+     }
+ 
++    if (RecompiledFunction overlayFn = lookupOverlayFunction(address))
++    {
++        return overlayFn;
++    }
++
+     std::cerr << "Error: No exact recompiled function for guest PC 0x" << std::hex << address
+               << " tableBase=0x" << g_ps2RecompiledFunctionTableBase
+               << " tableEnd=0x" << g_ps2RecompiledFunctionTableEnd

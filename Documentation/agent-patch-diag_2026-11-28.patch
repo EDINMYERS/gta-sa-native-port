@@ -1,0 +1,177 @@
+﻿diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+index f6f3e41..ca61ff1 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+@@ -31,6 +31,33 @@ namespace ps2_stubs
+         uint32_t g_cdStReadTraceCount = 0u;
+         CdStreamTimingState g_cdStreamTiming;
+ 
++        // Diagnostic only: one shared, rate-limited log line for CD read / lookup
++        // failures (sceCdRead, sceCdReadChain, sceCdStRead, sceCdSearchFile).
++        // Logs the first 64 failures process-wide; never changes behavior.
++        std::atomic<uint32_t> g_cdFailureLogCount{0u};
++
++        void logCdFailure(const char *site, const char *reason, uint32_t lbn, uint32_t sectors, const std::string &path = std::string())
++        {
++            const uint32_t n = g_cdFailureLogCount.fetch_add(1u, std::memory_order_relaxed);
++            if (n >= 64u)
++            {
++                return;
++            }
++            std::cerr << "[cd-fail] " << site << " reason=" << reason
++                      << " lsn=0x" << std::hex << lbn << std::dec
++                      << " sectors=" << sectors
++                      << " lastErr=" << g_lastCdError;
++            if (!path.empty())
++            {
++                std::cerr << " path=\"" << sanitizeForLog(path) << "\"";
++            }
++            if (n == 63u)
++            {
++                std::cerr << " (further CD failures suppressed)";
++            }
++            std::cerr << std::endl;
++        }
++
+         uint64_t currentCdStreamTick(PS2Runtime *runtime)
+         {
+             return runtime != nullptr ? runtime->eeScheduler().currentVSyncTick() : 0u;
+@@ -310,6 +337,9 @@ namespace ps2_stubs
+                               << " a2=0x" << a2 << std::dec << std::endl;
+                     ++unresolvedLogCount;
+                 }
++                logCdFailure("sceCdRead",
++                             isResolvableCdLbn(a0) ? "host-read-failed" : "lsn-unresolved/out-of-range",
++                             a0, a1);
+             }
+         }
+ 
+@@ -475,6 +505,7 @@ namespace ps2_stubs
+             uint32_t *entry = reinterpret_cast<uint32_t *>(getMemPtr(rdram, chainAddr + (i * 16)));
+             if (!entry)
+             {
++                logCdFailure("sceCdReadChain", "chain-entry-unmapped", chainAddr + (i * 16), 0u);
+                 ok = false;
+                 break;
+             }
+@@ -497,6 +528,9 @@ namespace ps2_stubs
+ 
+             if (!readCdSectors(lbn, sectors, rdram + offset, bytes))
+             {
++                logCdFailure("sceCdReadChain",
++                             isResolvableCdLbn(lbn) ? "host-read-failed" : "lsn-unresolved/out-of-range",
++                             lbn, sectors);
+                 ok = false;
+                 break;
+             }
+@@ -611,6 +645,7 @@ namespace ps2_stubs
+             }
+             ++emptyNormalizedCount;
+             g_lastCdError = -1;
++            logCdFailure("sceCdSearchFile", "normalized-path-empty", 0u, 0u, path);
+             setReturnS32(ctx, 0);
+             return;
+         }
+@@ -640,6 +675,7 @@ namespace ps2_stubs
+                           << " (root: " << getCdRootPath().string()
+                           << ", repeat=" << samePathFailCount << ")" << std::endl;
+             }
++            logCdFailure("sceCdSearchFile", "file-not-found", 0u, 0u, path);
+             setReturnS32(ctx, 0);
+             return;
+         }
+@@ -647,6 +683,7 @@ namespace ps2_stubs
+         if (!writeCdSearchResult(rdram, fileAddr, path, resolvedEntry))
+         {
+             g_lastCdError = -1;
++            logCdFailure("sceCdSearchFile", "result-write-failed", resolvedEntry.baseLbn, resolvedEntry.sectors, path);
+             setReturnS32(ctx, 0);
+             return;
+         }
+@@ -825,6 +862,7 @@ namespace ps2_stubs
+                 if (sectors == 0u)
+                 {
+                     g_lastCdError = -1;
++                    logCdFailure("sceCdStRead", "zero-sectors(no-data/dest-out-of-range)", g_cdStreamingLbn, remaining);
+                     finishCdStRead(rdram, ctx, state, g_lastCdError);
+                     return;
+                 }
+@@ -833,6 +871,9 @@ namespace ps2_stubs
+                 const size_t readBytes = static_cast<size_t>(sectors) * kCdSectorSize;
+                 if (!readCdSectors(readLbn, sectors, rdram + offset, readBytes))
+                 {
++                    logCdFailure("sceCdStRead",
++                                 isResolvableCdLbn(readLbn) ? "host-read-failed" : "lsn-unresolved/out-of-range",
++                                 readLbn, sectors);
+                     finishCdStRead(rdram, ctx, state, g_lastCdError);
+                     return;
+                 }
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index e07773e..8817a88 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -820,6 +820,10 @@ bool PS2Runtime::initialize(const char *title)
+         InitAudioDevice();
+         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+ #endif
++        // raylib's default exit key is KEY_ESCAPE, which makes WindowShouldClose()
++        // return true when the player presses Esc (games use Esc / Start mappings).
++        // Disable the exit key; the window close button still sets WindowShouldClose().
++        SetExitKey(KEY_NULL);
+         SetTargetFPS(60);
+         if (m_debugUiInitCallback)
+         {
+@@ -1258,21 +1262,52 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupOverlayFunction(uint32_t addres
+     uint32_t overlayId = 0u;
+     std::memcpy(&magic, rdram + (state.start & 0x01FFFFFFu), sizeof(magic));
+     std::memcpy(&overlayId, rdram + ((state.start + state.idOffset) & 0x01FFFFFFu), sizeof(overlayId));
++
++    // Diagnostic only: report misses inside the configured overlay window.
++    // Rate-limited to the first 32 misses process-wide. This function is const
++    // and reached from hasFunction(), so the counter is a static atomic.
++    const auto logMiss = [&](const char *reason) {
++        static std::atomic<uint32_t> s_overlayMissLogs{0u};
++        const uint32_t n = s_overlayMissLogs.fetch_add(1u, std::memory_order_relaxed);
++        if (n >= 32u)
++        {
++            return;
++        }
++        const auto missIt = state.tables.find(overlayId);
++        const bool hasTable = missIt != state.tables.end();
++        std::cerr << "[overlay-window] miss pc=0x" << std::hex << address
++                  << " magic=0x" << magic
++                  << " expected=0x" << state.magic
++                  << std::dec << " id=" << overlayId
++                  << " table=" << (hasTable ? "yes" : "no")
++                  << " entries=" << (hasTable ? missIt->second.size() : 0u)
++                  << " reason=" << reason
++                  << (n == 31u ? " (further misses suppressed)" : "")
++                  << std::endl;
++    };
++
+     if (magic != state.magic)
+     {
++        logMiss("magic-mismatch");
+         return nullptr;
+     }
+ 
+     const auto tableIt = state.tables.find(overlayId);
+     if (tableIt == state.tables.end())
+     {
++        logMiss("no-table");
+         return nullptr;
+     }
+ 
+     const auto &table = tableIt->second;
+     const auto it = std::lower_bound(table.begin(), table.end(), address,
+                                      [](const OverlayFunctionEntry &e, uint32_t pc) { return e.pc < pc; });
+-    return (it != table.end() && it->pc == address) ? it->fn : nullptr;
++    if (it != table.end() && it->pc == address)
++    {
++        return it->fn;
++    }
++    logMiss("no-entry");
++    return nullptr;
+ }
+ 
+ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)

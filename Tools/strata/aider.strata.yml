@@ -1,0 +1,14 @@
+# Aider config for the local Strata worker (GTA SA native port).
+# Used ONLY through Run-StrataAider.ps1 (passed with --config). Not global, not Claude Code.
+# Endpoint and key are set per process by the wrapper (OPENAI_API_BASE / OPENAI_API_KEY from STRATA_API_KEY).
+model: openai/gyro-gyro-s
+edit-format: diff
+map-tokens: 0
+gitignore: false
+check-update: false
+analytics-disable: true
+show-model-warnings: false
+stream: false
+pretty: false
+yes-always: true
+auto-commits: true

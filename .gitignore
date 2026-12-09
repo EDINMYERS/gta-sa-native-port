@@ -1,0 +1,21 @@
+# Allow-list: ignore everything, then re-include only our own source, scripts and docs.
+# NEVER commit: game ISO/ELF/data (ISO, Extracted, Runtime, Analysis, Recompiled), code generated from the
+# game (Builds/native/generated, vu1aot*), builds, logs, saves, captures, secrets (service.json, keys).
+/*
+!/.gitignore
+!/README.md
+!/Documentation/
+!/Tools/
+!/Builds/
+/Builds/*
+!/Builds/native/
+/Builds/native/*
+!/Builds/native/*.ps1
+!/Builds/native/*.inc
+!/Builds/native/*.cpp
+!/Builds/native/CMakeLists.txt
+/Tools/strata/opencode-home/opencode/service.json
+*.key
+*.pem
+.env
+.aider*

@@ -1,0 +1,531 @@
+From 98bfad57175b1083f2a82b7c72fb89cb11bb846a Mon Sep 17 00:00:00 2001
+From: gta-port-lab <gta-port-lab@localhost>
+Date: Sun, 29 Nov 2026 13:23:13 -0400
+Subject: [PATCH] Audio: declick the host SPU2 ring and adapt its restart
+ pre-roll
+
+Fixes 1 and 2 from the GTA SA boot audio-crackle analysis (host side only,
+IOP timing unchanged):
+
+- Underrun: ramp from the last sample to silence (2 ms) instead of a hard
+  cut; every (re)start fades in over 5 ms.
+- First start pre-rolls to the 100 ms target instead of 40 ms.
+- Restart threshold doubles on repeated underruns (40 -> 80 -> 160 ms) and
+  halves back after each 5 s of clean playback.
+- Latency trim skips to the target and crossfades (3 ms) from the last frame
+  played; a block that follows frames dropped on a full ring crossfades in
+  from the last stored frame.
+- Frames dropped on a full ring are counted (overflowFrames) and included in
+  the perf log's audio_dropped_frames.
+
+The shaping policy is opt-in via Spu2RingShaping (default: old behaviour);
+the host output enables it. Unit tests cover fades, pre-roll, threshold
+growth/decay and both crossfades.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/ps2_audio_stream.cpp | 166 +++++++++++++++++++++--
+ ps2xRuntime/src/lib/ps2_audio_stream.h   |  49 ++++++-
+ ps2xTest/src/ps2_audio_stream_tests.cpp  | 148 ++++++++++++++++++++
+ 3 files changed, 346 insertions(+), 17 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/ps2_audio_stream.cpp b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
+index 70af41d..73fac11 100644
+--- a/ps2xRuntime/src/lib/ps2_audio_stream.cpp
++++ b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
+@@ -10,12 +10,16 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
+-Spu2FrameRing::Spu2FrameRing(size_t capacityFrames, size_t prebufferFrames, size_t maxLatencyFrames, size_t targetLatencyFrames)
+-    : m_samples((capacityFrames + 1u) * 2u),
++Spu2FrameRing::Spu2FrameRing(size_t capacityFrames, size_t prebufferFrames, size_t maxLatencyFrames, size_t targetLatencyFrames,
++                             const Spu2RingShaping &shaping)
++    : m_shaping(shaping),
++      m_samples((capacityFrames + 1u) * 2u),
+       m_capacity(capacityFrames + 1u),
+       m_prebuffer(std::min(prebufferFrames, capacityFrames)),
+       m_maxLatency(std::min(maxLatencyFrames, capacityFrames)),
+-      m_targetLatency(std::min(targetLatencyFrames, capacityFrames))
++      m_targetLatency(std::min(targetLatencyFrames, capacityFrames)),
++      m_restartPrebuffer(m_prebuffer),
++      m_maxRestartPrebuffer(std::max(m_prebuffer, std::min(shaping.maxRestartFrames, capacityFrames)))
+ {
+ }
+ 
+@@ -39,28 +43,121 @@ size_t Spu2FrameRing::push(const int16_t *samples, size_t frames)
+         std::memcpy(&m_samples[index * 2u], samples + i * 2u, run * 2u * sizeof(int16_t));
+         i += run;
+     }
++
++    if (count != 0u)
++    {
++        // Frames were dropped before this block: blend it in from the last stored frame so the gap
++        // is a short crossfade, not a step. The frames are not published yet, so this is race-free.
++        if (m_pushDropped && m_shaping.crossfadeFrames != 0u)
++        {
++            const size_t n = std::min<size_t>(count, m_shaping.crossfadeFrames);
++            for (size_t i = 0; i < n; ++i)
++            {
++                const float g = static_cast<float>(i + 1u) / static_cast<float>(n + 1u);
++                const size_t index = (write + i) % m_capacity;
++                for (size_t channel = 0; channel < 2u; ++channel)
++                {
++                    int16_t &s = m_samples[index * 2u + channel];
++                    s = static_cast<int16_t>(std::lrint(m_pushLast[channel] * (1.0f - g) + s * g));
++                }
++            }
++        }
++        m_pushDropped = false;
++        const size_t lastIndex = (write + count - 1u) % m_capacity;
++        m_pushLast[0] = m_samples[lastIndex * 2u];
++        m_pushLast[1] = m_samples[lastIndex * 2u + 1u];
++    }
++    if (count < frames)
++    {
++        m_pushDropped = true;
++        m_overflowFrames.fetch_add(frames - count, std::memory_order_relaxed);
++    }
++
+     m_writeIndex.store((write + count) % m_capacity, std::memory_order_release);
+     return count;
+ }
+ 
++void Spu2FrameRing::startResidual(uint32_t frames)
++{
++    m_residualLeft = frames;
++    m_residualLength = frames;
++    m_residual[0] = m_last[0];
++    m_residual[1] = m_last[1];
++}
++
++void Spu2FrameRing::shapeFrames(int16_t *out, size_t begin, size_t end, bool silent)
++{
++    if (begin >= end)
++        return;
++    if (m_fadeInLeft == 0u && m_residualLeft == 0u)
++    {
++        if (silent)
++            std::memset(out + begin * 2u, 0, (end - begin) * 2u * sizeof(int16_t));
++        m_last[0] = out[(end - 1u) * 2u];
++        m_last[1] = out[(end - 1u) * 2u + 1u];
++        return;
++    }
++    for (size_t i = begin; i < end; ++i)
++    {
++        const float gain = m_fadeInLeft != 0u
++                               ? 1.0f - static_cast<float>(m_fadeInLeft) / static_cast<float>(m_fadeInLength)
++                               : 1.0f;
++        const float residualWeight = m_residualLeft != 0u
++                                         ? static_cast<float>(m_residualLeft) / static_cast<float>(m_residualLength)
++                                         : 0.0f;
++        for (size_t channel = 0; channel < 2u; ++channel)
++        {
++            const float input = silent ? 0.0f : static_cast<float>(out[i * 2u + channel]);
++            const float value = input * gain + m_residual[channel] * residualWeight;
++            const long rounded = std::clamp(std::lrint(value), -32768L, 32767L);
++            out[i * 2u + channel] = static_cast<int16_t>(rounded);
++        }
++        if (m_fadeInLeft != 0u)
++            --m_fadeInLeft;
++        if (m_residualLeft != 0u)
++            --m_residualLeft;
++    }
++    m_last[0] = out[(end - 1u) * 2u];
++    m_last[1] = out[(end - 1u) * 2u + 1u];
++}
++
+ size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
+ {
+     size_t read = m_readIndex.load(std::memory_order_relaxed);
+     const size_t write = m_writeIndex.load(std::memory_order_acquire);
+     size_t queued = (write + m_capacity - read) % m_capacity;
+ 
+-    if (m_starving && queued < m_prebuffer)
++    if (m_starving)
+     {
+-        std::memset(out, 0, frames * 2u * sizeof(int16_t));
+-        return 0u;
++        // The first start pre-rolls up to the target; restarts use the adaptive threshold.
++        size_t threshold = m_restartPrebuffer;
++        if (!m_hasStarted && m_shaping.firstStartFrames != 0u)
++            threshold = std::min(std::max(m_shaping.firstStartFrames, m_prebuffer), m_maxLatency);
++        if (queued < threshold)
++        {
++            shapeFrames(out, 0u, frames, true); // finishes any fade-out still in progress
++            return 0u;
++        }
++        m_starving = false;
++        m_hasStarted = true;
++        m_fadeInLeft = m_shaping.fadeInFrames;
++        m_fadeInLength = m_shaping.fadeInFrames;
+     }
+-    m_starving = false;
+ 
+     if (queued > m_maxLatency)
+     {
+-        m_latencyDroppedFrames.fetch_add(queued - m_maxLatency, std::memory_order_relaxed);
+-        read = (read + queued - m_maxLatency) % m_capacity;
+-        queued = m_maxLatency;
++        // Skip to the target (when set) so the rate servo does not then have to race a full queue down.
++        const size_t keep = (m_targetLatency != 0u) ? std::min(m_targetLatency, m_maxLatency) : m_maxLatency;
++        m_latencyDroppedFrames.fetch_add(queued - keep, std::memory_order_relaxed);
++        read = (read + queued - keep) % m_capacity;
++        queued = keep;
++        if (m_shaping.crossfadeFrames != 0u)
++        {
++            // Crossfade from the last frame played into the new read position.
++            startResidual(m_shaping.crossfadeFrames);
++            m_fadeInLeft = m_shaping.crossfadeFrames;
++            m_fadeInLength = m_shaping.crossfadeFrames;
++        }
+     }
+ 
+     // Playback rate: 1.0 within 10% of the target, otherwise up to 5% faster (queue long) or slower
+@@ -101,12 +198,37 @@ size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
+     m_phase = (ratio == 1.0) ? 0.0 : phase - static_cast<double>(consumed);
+     m_readIndex.store((read + consumed) % m_capacity, std::memory_order_release);
+ 
++    shapeFrames(out, 0u, produced, false);
++
+     if (produced < frames)
+     {
+-        std::memset(out + produced * 2u, 0, (frames - produced) * 2u * sizeof(int16_t));
++        // Ramp from the last sample played down to silence instead of stepping to 0.
++        m_fadeInLeft = 0u;
++        startResidual(m_shaping.fadeOutFrames);
++        shapeFrames(out, produced, frames, true);
+         m_starving = true;
+         m_phase = 0.0;
+         m_underruns.fetch_add(1u, std::memory_order_relaxed);
++
++        // Repeated underruns (a guest running slower than real time) double the restart threshold up
++        // to its ceiling: fewer, longer clean segments instead of a buzz of short ones.
++        if (m_recentUnderrun)
++            m_restartPrebuffer = std::min(m_restartPrebuffer * 2u, m_maxRestartPrebuffer);
++        m_recentUnderrun = true;
++        m_cleanFrames = 0u;
++    }
++    else if (m_shaping.decayFrames != 0u)
++    {
++        // Stable playback slowly gives the extra latency back, one halving per decay period.
++        m_cleanFrames += frames;
++        if (m_cleanFrames >= m_shaping.decayFrames)
++        {
++            m_cleanFrames = 0u;
++            if (m_restartPrebuffer > m_prebuffer)
++                m_restartPrebuffer = std::max(m_prebuffer, m_restartPrebuffer / 2u);
++            else
++                m_recentUnderrun = false;
++        }
+     }
+     return produced;
+ }
+@@ -114,7 +236,7 @@ size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
+ namespace
+ {
+     constexpr unsigned int kSpu2SampleRate = 48000u;
+-    // 250 ms of headroom, 40 ms to (re)start, playback rate held around 100 ms of queue, and never more
++    // 250 ms of headroom, 40 ms to restart, playback rate held around 100 ms of queue, and never more
+     // than 200 ms behind the game. A 5% rate swing covers the few percent the IOP's emulated 48 kHz
+     // drifts from the device (fast at the title, slow when the EE misses vblanks) without cutting audio.
+     constexpr size_t kRingFrames = kSpu2SampleRate / 4u;
+@@ -122,6 +244,22 @@ namespace
+     constexpr size_t kTargetLatencyFrames = kSpu2SampleRate / 10u;
+     constexpr size_t kMaxLatencyFrames = kSpu2SampleRate / 5u;
+ 
++    // Declick: 5 ms fade-in on every (re)start, 2 ms ramp to silence on an underrun, 3 ms crossfade
++    // across skipped audio. The first start pre-rolls the 100 ms target. Repeated underruns (a guest
++    // slower than real time) grow the 40 ms restart threshold to 80 and 160 ms; each 5 s of clean
++    // playback halves it back.
++    Spu2RingShaping hostRingShaping()
++    {
++        Spu2RingShaping shaping;
++        shaping.fadeInFrames = kSpu2SampleRate / 200u;
++        shaping.fadeOutFrames = kSpu2SampleRate / 500u;
++        shaping.crossfadeFrames = kSpu2SampleRate / 1000u * 3u;
++        shaping.firstStartFrames = kTargetLatencyFrames;
++        shaping.maxRestartFrames = kPrebufferFrames * 4u;
++        shaping.decayFrames = kSpu2SampleRate * 5u;
++        return shaping;
++    }
++
+     // raylib audio callbacks carry no user pointer.
+     std::atomic<Spu2FrameRing *> g_activeRing{nullptr};
+ 
+@@ -158,12 +296,12 @@ uint64_t spu2AudioUnderruns()
+ uint64_t spu2AudioLatencyDroppedFrames()
+ {
+     const Spu2FrameRing *ring = g_activeRing.load(std::memory_order_acquire);
+-    return ring ? ring->latencyDroppedFrames() : 0u;
++    return ring ? ring->latencyDroppedFrames() + ring->overflowFrames() : 0u;
+ }
+ 
+ struct Spu2AudioOutput::Impl
+ {
+-    Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames};
++    Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames, hostRingShaping()};
+     bool started = false;
+     bool unavailable = false;
+ #if !defined(PLATFORM_VITA)
+diff --git a/ps2xRuntime/src/lib/ps2_audio_stream.h b/ps2xRuntime/src/lib/ps2_audio_stream.h
+index e6282b5..a81c43b 100644
+--- a/ps2xRuntime/src/lib/ps2_audio_stream.h
++++ b/ps2xRuntime/src/lib/ps2_audio_stream.h
+@@ -6,6 +6,18 @@
+ #include <memory>
+ #include <vector>
+ 
++// Declick and restart policy of a Spu2FrameRing. The default value turns every feature off, which
++// keeps the plain ring behaviour (hard edges, fixed restart threshold).
++struct Spu2RingShaping
++{
++    uint32_t fadeInFrames = 0u;     // gain ramp 0 -> 1 when playback (re)starts after running dry
++    uint32_t fadeOutFrames = 0u;    // ramp from the last sample to 0 when the ring runs dry
++    uint32_t crossfadeFrames = 0u;  // crossfade across skipped audio (latency trim, full-ring drops)
++    size_t firstStartFrames = 0u;   // frames queued before the very first start (0: the prebuffer)
++    size_t maxRestartFrames = 0u;   // restart threshold ceiling; it doubles per repeated underrun (0: no growth)
++    uint64_t decayFrames = 0u;      // clean frames played before the threshold halves back (0: never)
++};
++
+ // Single-producer/single-consumer ring of stereo 16-bit frames: the IOP mixes into it on the EE
+ // thread and the host audio callback drains it, so neither side ever blocks the other.
+ class Spu2FrameRing
+@@ -14,23 +26,35 @@ public:
+     // `targetLatencyFrames` (0 disables it) makes the consumer resample toward that fill level: the IOP
+     // mixes at 48 kHz of *emulated* time, which runs a few percent fast or slow against the device,
+     // so a fixed rate would alternate between skipping audio and running dry.
+-    Spu2FrameRing(size_t capacityFrames, size_t prebufferFrames, size_t maxLatencyFrames, size_t targetLatencyFrames = 0u);
++    Spu2FrameRing(size_t capacityFrames, size_t prebufferFrames, size_t maxLatencyFrames, size_t targetLatencyFrames = 0u,
++                  const Spu2RingShaping &shaping = {});
+ 
+-    // Producer side. Frames that do not fit are dropped: the host is behind and old audio is stale anyway.
++    // Producer side. Frames that do not fit are dropped (and counted): the host is behind and old audio
++    // is stale anyway. With a crossfade, the next accepted block blends in from the last stored frame.
+     size_t push(const int16_t *samples, size_t frames);
+ 
+     // Consumer side. Always fills `frames`, padding with silence. After running dry it waits for
+     // `prebufferFrames` before resuming, so a slow producer gives gaps instead of a buzz of tiny chunks;
+     // beyond `maxLatencyFrames` queued, the oldest frames are skipped to keep audio in sync. With a
+     // target latency, playback speeds up or slows down by up to 5% to hold the queue near it.
++    // The shaping policy fades the edges of these events and adapts the restart threshold.
+     // Returns the frames produced.
+     size_t pop(int16_t *out, size_t frames);
+ 
+     [[nodiscard]] size_t available() const noexcept;
+     [[nodiscard]] uint64_t underruns() const noexcept { return m_underruns.load(std::memory_order_relaxed); }
+     [[nodiscard]] uint64_t latencyDroppedFrames() const noexcept { return m_latencyDroppedFrames.load(std::memory_order_relaxed); }
++    [[nodiscard]] uint64_t overflowFrames() const noexcept { return m_overflowFrames.load(std::memory_order_relaxed); }
++    // Consumer-thread state, exposed for tests: frames needed to resume after the next underrun.
++    [[nodiscard]] size_t restartThreshold() const noexcept { return m_restartPrebuffer; }
+ 
+ private:
++    // Applies the fade-in gain and the decaying residual of the previous output to frames
++    // [begin, end) of `out`; `silent` treats the input as zeros (underrun padding).
++    void shapeFrames(int16_t *out, size_t begin, size_t end, bool silent);
++    void startResidual(uint32_t frames);
++
++    Spu2RingShaping m_shaping;
+     std::vector<int16_t> m_samples;
+     size_t m_capacity;
+     size_t m_prebuffer;
+@@ -42,10 +66,29 @@ private:
+     bool m_starving = true;
+     std::atomic<uint64_t> m_underruns{0};
+     std::atomic<uint64_t> m_latencyDroppedFrames{0};
++    std::atomic<uint64_t> m_overflowFrames{0};
++
++    // Consumer (device callback) only.
++    bool m_hasStarted = false;
++    size_t m_restartPrebuffer;      // adaptive restart threshold, between m_prebuffer and the ceiling
++    size_t m_maxRestartPrebuffer;
++    uint64_t m_cleanFrames = 0u;    // frames played since the last underrun or threshold decay
++    bool m_recentUnderrun = false;  // an underrun happened and the threshold has not decayed since
++    int16_t m_last[2] = {0, 0};     // last frame written to the device
++    float m_residual[2] = {0.0f, 0.0f};
++    uint32_t m_residualLeft = 0u;
++    uint32_t m_residualLength = 0u;
++    uint32_t m_fadeInLeft = 0u;
++    uint32_t m_fadeInLength = 0u;
++
++    // Producer only.
++    int16_t m_pushLast[2] = {0, 0}; // last frame stored in the ring
++    bool m_pushDropped = false;     // frames were dropped since the last stored frame
+ };
+ 
+ // Counters of the active host audio ring for the perf log: callbacks that found it empty, and frames
+-// skipped because the game ran more than the latency budget ahead of the device. Both are audible.
++// lost because the game ran ahead of the device (skipped past the latency budget, or dropped on a
++// full ring). Both are audible.
+ uint64_t spu2AudioPushedFrames();
+ uint64_t spu2AudioUnderruns();
+ uint64_t spu2AudioLatencyDroppedFrames();
+diff --git a/ps2xTest/src/ps2_audio_stream_tests.cpp b/ps2xTest/src/ps2_audio_stream_tests.cpp
+index b9fe8fa..c9c77bd 100644
+--- a/ps2xTest/src/ps2_audio_stream_tests.cpp
++++ b/ps2xTest/src/ps2_audio_stream_tests.cpp
+@@ -17,6 +17,11 @@ namespace
+         }
+         return samples;
+     }
++
++    std::vector<int16_t> constantFrames(size_t frames, int16_t value)
++    {
++        return std::vector<int16_t>(frames * 2u, value);
++    }
+ }
+ 
+ void register_ps2_audio_stream_tests()
+@@ -87,6 +92,149 @@ void register_ps2_audio_stream_tests()
+             std::vector<int16_t> out(8u);
+             t.Equals(ring.pop(out.data(), 4u), size_t{4}, "playback starts");
+             t.Equals(out[0], int16_t{8}, "audio more than the latency cap behind is skipped");
++            t.Equals(ring.overflowFrames(), uint64_t{4}, "frames dropped on a full ring are counted");
++        });
++    });
++
++    MiniTest::Case("Spu2FrameRingShaping", [](TestCase &tc)
++    {
++        tc.Run("the first start pre-rolls to its own threshold and fades in", [](TestCase &t)
++        {
++            Spu2RingShaping shaping;
++            shaping.fadeInFrames = 4u;
++            shaping.firstStartFrames = 32u;
++            Spu2FrameRing ring(128u, 8u, 64u, 32u, shaping);
++            std::vector<int16_t> out(16u, 7);
++            const std::vector<int16_t> frames = constantFrames(16u, 1000);
++            ring.push(frames.data(), 16u);
++            t.Equals(ring.pop(out.data(), 8u), size_t{0}, "the restart prebuffer is not enough for the first start");
++            t.Equals(out[0], int16_t{0}, "pre-roll plays silence");
++            ring.push(frames.data(), 16u);
++            t.Equals(ring.pop(out.data(), 8u), size_t{8}, "a full pre-roll starts playback");
++            t.Equals(out[0], int16_t{0}, "the fade-in starts at silence");
++            t.Equals(out[2], int16_t{250}, "the fade-in ramps up");
++            t.Equals(out[7], int16_t{750}, "the fade-in ramps up on both channels");
++            t.Equals(out[8], int16_t{1000}, "after the fade-in the signal is untouched");
++        });
++
++        tc.Run("an underrun ramps down to silence and the restart fades in", [](TestCase &t)
++        {
++            Spu2RingShaping shaping;
++            shaping.fadeInFrames = 4u;
++            shaping.fadeOutFrames = 4u;
++            Spu2FrameRing ring(128u, 8u, 128u, 0u, shaping);
++            const std::vector<int16_t> frames = constantFrames(8u, 1000);
++            ring.push(frames.data(), 8u);
++            std::vector<int16_t> out(32u, 7);
++            t.Equals(ring.pop(out.data(), 14u), size_t{8}, "every queued frame plays");
++            t.Equals(out[14], int16_t{1000}, "the last queued frame is intact");
++            t.Equals(out[16], int16_t{1000}, "the tail starts at the last sample");
++            t.Equals(out[18], int16_t{750}, "the tail ramps down");
++            t.Equals(out[22], int16_t{250}, "the tail keeps ramping");
++            t.Equals(out[24], int16_t{0}, "the tail ends in silence");
++            t.Equals(ring.underruns(), uint64_t{1}, "running dry is counted");
++
++            ring.push(frames.data(), 8u);
++            t.Equals(ring.pop(out.data(), 8u), size_t{8}, "a full restart prebuffer resumes playback");
++            t.Equals(out[0], int16_t{0}, "the restart fades in from silence");
++            t.Equals(out[4], int16_t{500}, "the restart ramps up");
++            t.Equals(out[14], int16_t{1000}, "after the fade-in the signal is untouched");
++        });
++
++        tc.Run("a tail cut short by the callback continues into the next callback", [](TestCase &t)
++        {
++            Spu2RingShaping shaping;
++            shaping.fadeOutFrames = 4u;
++            Spu2FrameRing ring(128u, 2u, 128u, 0u, shaping);
++            const std::vector<int16_t> frames = constantFrames(2u, 800);
++            ring.push(frames.data(), 2u);
++            std::vector<int16_t> out(16u, 7);
++            t.Equals(ring.pop(out.data(), 4u), size_t{2}, "both frames play");
++            t.Equals(out[4], int16_t{800}, "the tail starts at the last sample");
++            t.Equals(out[6], int16_t{600}, "the tail ramps down");
++            t.Equals(ring.pop(out.data(), 4u), size_t{0}, "the ring is still starving");
++            t.Equals(out[0], int16_t{400}, "the ramp continues where it stopped");
++            t.Equals(out[2], int16_t{200}, "the ramp keeps going");
++            t.Equals(out[4], int16_t{0}, "then silence");
++        });
++
++        tc.Run("repeated underruns grow the restart threshold to its ceiling and stable playback shrinks it", [](TestCase &t)
++        {
++            Spu2RingShaping shaping;
++            shaping.maxRestartFrames = 32u;
++            shaping.decayFrames = 16u;
++            Spu2FrameRing ring(4096u, 8u, 4096u, 0u, shaping);
++            std::vector<int16_t> out(256u);
++            const std::vector<int16_t> frames = constantFrames(100u, 100);
++
++            ring.push(frames.data(), 8u);
++            ring.pop(out.data(), 16u);
++            t.Equals(ring.restartThreshold(), size_t{8}, "a single underrun keeps the base threshold");
++            ring.push(frames.data(), 7u);
++            t.Equals(ring.pop(out.data(), 16u), size_t{0}, "below the threshold playback waits");
++            ring.push(frames.data(), 1u);
++            ring.pop(out.data(), 16u);
++            t.Equals(ring.restartThreshold(), size_t{16}, "a repeated underrun doubles the threshold");
++            ring.push(frames.data(), 16u);
++            ring.pop(out.data(), 32u);
++            t.Equals(ring.restartThreshold(), size_t{32}, "and doubles again");
++            ring.push(frames.data(), 31u);
++            t.Equals(ring.pop(out.data(), 8u), size_t{0}, "the grown threshold is enforced");
++            ring.push(frames.data(), 1u);
++            ring.pop(out.data(), 64u);
++            t.Equals(ring.restartThreshold(), size_t{32}, "the threshold stops at its ceiling");
++            t.Equals(ring.underruns(), uint64_t{4}, "every underrun is counted");
++
++            ring.push(frames.data(), 100u);
++            ring.pop(out.data(), 8u);
++            ring.pop(out.data(), 8u);
++            t.Equals(ring.restartThreshold(), size_t{16}, "a decay period of clean playback halves the threshold");
++            ring.pop(out.data(), 8u);
++            ring.pop(out.data(), 8u);
++            t.Equals(ring.restartThreshold(), size_t{8}, "and it never drops below the base prebuffer");
++            ring.pop(out.data(), 8u);
++            ring.pop(out.data(), 8u);
++            t.Equals(ring.restartThreshold(), size_t{8}, "the base prebuffer is the floor");
++        });
++
++        tc.Run("frames dropped on a full ring are counted and the next block crossfades in", [](TestCase &t)
++        {
++            Spu2RingShaping shaping;
++            shaping.crossfadeFrames = 4u;
++            Spu2FrameRing ring(8u, 1u, 8u, 0u, shaping);
++            const std::vector<int16_t> high = constantFrames(10u, 1000);
++            t.Equals(ring.push(high.data(), 10u), size_t{8}, "only the free space is stored");
++            t.Equals(ring.overflowFrames(), uint64_t{2}, "the dropped frames are counted");
++            std::vector<int16_t> out(16u);
++            t.Equals(ring.pop(out.data(), 8u), size_t{8}, "the stored frames play");
++
++            const std::vector<int16_t> low = constantFrames(6u, -1000);
++            ring.push(low.data(), 6u);
++            t.Equals(ring.pop(out.data(), 6u), size_t{6}, "the next block plays");
++            t.Equals(out[0], int16_t{600}, "it starts close to the last stored frame");
++            t.Equals(out[2], int16_t{200}, "and crossfades");
++            t.Equals(out[6], int16_t{-600}, "towards the new signal");
++            t.Equals(out[8], int16_t{-1000}, "after the crossfade the signal is untouched");
++        });
++
++        tc.Run("a latency trim skips to the target and crossfades from the last frame played", [](TestCase &t)
++        {
++            Spu2RingShaping shaping;
++            shaping.crossfadeFrames = 4u;
++            Spu2FrameRing ring(64u, 1u, 16u, 8u, shaping);
++            std::vector<int16_t> out(16u);
++            const std::vector<int16_t> high = constantFrames(8u, 1000);
++            ring.push(high.data(), 8u);
++            t.Equals(ring.pop(out.data(), 4u), size_t{4}, "playback starts");
++
++            const std::vector<int16_t> low = constantFrames(20u, -1000);
++            ring.push(low.data(), 20u);
++            t.Equals(ring.pop(out.data(), 6u), size_t{6}, "playback continues after the trim");
++            t.Equals(ring.latencyDroppedFrames(), uint64_t{16}, "the queue is trimmed to the target, not the cap");
++            t.Equals(out[0], int16_t{1000}, "the crossfade starts at the last frame played");
++            t.Equals(out[2], int16_t{500}, "and blends");
++            t.Equals(out[6], int16_t{-500}, "into the new read position");
++            t.Equals(out[8], int16_t{-1000}, "after the crossfade the signal is untouched");
+         });
+     });
+ 
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,469 @@
+From 1f32dce74427b103166e61575445b186e67ca42b Mon Sep 17 00:00:00 2001
+From: gta-port-lab <gta-port-lab@localhost>
+Date: Sun, 29 Nov 2026 09:06:17 -0400
+Subject: [PATCH] ps2xIOP: expand Kprintf arguments and harden the IOP printf
+ formatter
+
+Kprintf (sysmem export 14) logged its format string verbatim, so IOP
+module messages such as "IOPAudio: Found %s LSN = %x" hid their values.
+It now goes through the shared formatter with o32 varargs (a1..a3, then
+sp+16+4n), like stdio printf.
+
+The formatter now reads strings and stack words only from IOP RAM or the
+scratchpad (never hardware registers), prints "(bad ptr)" for unreadable
+%s or format pointers, honours negative '*' width and precision, clamps
+width/precision to 512, and formats without a fixed 128-byte buffer.
+
+Adds a Kprintf/formatter edge-case test and makes the import test build
+on MSVC (localtime_s).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xIOP/src/emulator/imports/iop_format.cpp  | 144 +++++++++++++++----
+ ps2xIOP/src/emulator/imports/iop_format.h    |  23 +++
+ ps2xIOP/src/emulator/imports/iop_stdio.cpp   |  13 +-
+ ps2xIOP/src/emulator/imports/iop_sysclib.cpp |   4 +-
+ ps2xIOP/src/emulator/imports/iop_sysmem.cpp  |   9 +-
+ ps2xIOP/tests/iop_import_tests.cpp           |  66 ++++++++-
+ 6 files changed, 219 insertions(+), 40 deletions(-)
+
+diff --git a/ps2xIOP/src/emulator/imports/iop_format.cpp b/ps2xIOP/src/emulator/imports/iop_format.cpp
+index 3d217cf..411a114 100644
+--- a/ps2xIOP/src/emulator/imports/iop_format.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_format.cpp
+@@ -1,5 +1,6 @@
+ #include "iop_format.h"
+ 
++#include "../core/iop_cpu.h"
+ #include "../core/iop_memory.h"
+ 
+ #include <algorithm>
+@@ -8,6 +9,60 @@
+ 
+ namespace ps2x::iop::detail
+ {
++    namespace
++    {
++        constexpr size_t kMaxStringArg = 1024u;
++        constexpr size_t kMaxFormat = 2048u;
++        // Bounds a width or precision so a corrupt "%999999d" cannot allocate megabytes per log line.
++        constexpr int kMaxFieldWidth = 512;
++        constexpr const char *kBadPointer = "(bad ptr)";
++
++        // Formats one host conversion of any length into `out`.
++        template <typename T>
++        void appendFormatted(std::string &out, const std::string &spec, T value)
++        {
++            const int needed = std::snprintf(nullptr, 0, spec.c_str(), value);
++            if (needed <= 0)
++                return;
++            std::string formatted(static_cast<size_t>(needed) + 1u, '\0');
++            std::snprintf(formatted.data(), formatted.size(), spec.c_str(), value);
++            formatted.resize(static_cast<size_t>(needed));
++            out += formatted;
++        }
++    }
++
++    bool isReadableIopAddress(uint32_t address) noexcept
++    {
++        const uint32_t phys = IopMemory::physicalAddress(address);
++        return phys < IopMemory::RamSize ||
++               (phys >= IopMemory::ScratchBase && phys < IopMemory::ScratchBase + IopMemory::ScratchSize);
++    }
++
++    std::optional<std::string> readIopStringSafe(const IopMemory &memory, uint32_t address, size_t limit)
++    {
++        if (!isReadableIopAddress(address))
++            return std::nullopt;
++        std::string result;
++        for (size_t i = 0; i < limit; ++i)
++        {
++            const uint32_t at = address + static_cast<uint32_t>(i);
++            if (!isReadableIopAddress(at))
++                break;
++            const char ch = static_cast<char>(memory.read8(at));
++            if (ch == '\0')
++                break;
++            result.push_back(ch);
++        }
++        return result;
++    }
++
++    uint32_t readIopWordSafe(const IopMemory &memory, uint32_t address)
++    {
++        if ((address & 3u) != 0u || !isReadableIopAddress(address) || !isReadableIopAddress(address + 3u))
++            return 0u;
++        return memory.read32(address);
++    }
++
+     std::string formatIopString(const IopMemory &memory,
+                                 const std::string &format,
+                                 const std::function<uint32_t()> &nextArg)
+@@ -29,22 +84,47 @@ namespace ps2x::iop::detail
+             size_t j = i + 1u;
+             while (j < format.size() && std::string_view("-+ #0").find(format[j]) != std::string_view::npos)
+                 spec.push_back(format[j++]);
+-            const auto readCount = [&]()
++
++            // Returns the field value, or -1 when absent; '*' takes it from the next argument.
++            const auto readCount = [&](bool &fromStar) -> int
+             {
++                fromStar = false;
+                 if (j < format.size() && format[j] == '*')
+                 {
+-                    spec += std::to_string(static_cast<int32_t>(nextArg()));
+                     ++j;
+-                    return;
++                    fromStar = true;
++                    return static_cast<int>(static_cast<int32_t>(nextArg()));
+                 }
++                if (j >= format.size() || format[j] < '0' || format[j] > '9')
++                    return -1;
++                int value = 0;
+                 while (j < format.size() && format[j] >= '0' && format[j] <= '9')
+-                    spec.push_back(format[j++]);
++                {
++                    value = std::min(value * 10 + (format[j] - '0'), kMaxFieldWidth);
++                    ++j;
++                }
++                return value;
+             };
+-            readCount();
++
++            bool starWidth = false;
++            int width = readCount(starWidth);
++            if (starWidth && width < 0)
++            {
++                // A negative '*' width is the '-' flag plus a positive width.
++                spec.push_back('-');
++                width = width == INT32_MIN ? kMaxFieldWidth : -width;
++            }
++            if (width >= 0)
++                spec += std::to_string(std::min(width, kMaxFieldWidth));
++
+             if (j < format.size() && format[j] == '.')
+             {
+-                spec.push_back(format[j++]);
+-                readCount();
++                ++j;
++                bool starPrecision = false;
++                const int precision = readCount(starPrecision);
++                // A negative '*' precision behaves as if none was given; a bare '.' means zero.
++                if (!(starPrecision && precision < 0))
++                    spec += "." + std::to_string(std::min(std::max(precision, 0), kMaxFieldWidth));
+             }
+             while (j < format.size() && std::string_view("hlLqjzt").find(format[j]) != std::string_view::npos)
+                 ++j;
+@@ -55,8 +135,6 @@ namespace ps2x::iop::detail
+             }
+ 
+             const char conv = format[j];
+-            char buffer[128];
+-            int written = 0;
+             switch (conv)
+             {
+             case '%':
+@@ -65,33 +143,35 @@ namespace ps2x::iop::detail
+             case 'd':
+             case 'i':
+                 spec.push_back('d');
+-                written = std::snprintf(buffer, sizeof(buffer), spec.c_str(), static_cast<int>(static_cast<int32_t>(nextArg())));
++                appendFormatted(out, spec, static_cast<int>(static_cast<int32_t>(nextArg())));
+                 break;
+             case 'u':
+             case 'x':
+             case 'X':
+             case 'o':
+-            case 'c':
+                 spec.push_back(conv);
+-                written = std::snprintf(buffer, sizeof(buffer), spec.c_str(), static_cast<unsigned>(nextArg()));
++                appendFormatted(out, spec, static_cast<unsigned>(nextArg()));
++                break;
++            case 'c':
++                spec.push_back('c');
++                appendFormatted(out, spec, static_cast<int>(nextArg() & 0xFFu));
+                 break;
+             case 'p':
+                 spec.push_back('x');
+-                written = std::snprintf(buffer, sizeof(buffer), spec.c_str(), static_cast<unsigned>(nextArg()));
++                appendFormatted(out, spec, static_cast<unsigned>(nextArg()));
+                 break;
+             case 's':
+             {
+                 const uint32_t address = nextArg();
+-                const std::string text = address ? memory.readString(address, 1024u) : std::string("(null)");
++                std::string text;
++                if (address == 0u)
++                    text = "(null)";
++                else if (auto guest = readIopStringSafe(memory, address, kMaxStringArg))
++                    text = std::move(*guest);
++                else
++                    text = kBadPointer;
+                 spec.push_back('s');
+-                const int needed = std::snprintf(nullptr, 0, spec.c_str(), text.c_str());
+-                if (needed > 0)
+-                {
+-                    std::string formatted(static_cast<size_t>(needed) + 1u, '\0');
+-                    std::snprintf(formatted.data(), formatted.size(), spec.c_str(), text.c_str());
+-                    formatted.resize(static_cast<size_t>(needed));
+-                    out += formatted;
+-                }
++                appendFormatted(out, spec, text.c_str());
+                 break;
+             }
+             default:
+@@ -99,10 +179,26 @@ namespace ps2x::iop::detail
+                 out.append(format, i, j - i + 1u);
+                 break;
+             }
+-            if (written > 0)
+-                out.append(buffer, static_cast<size_t>(std::min<int>(written, static_cast<int>(sizeof(buffer)) - 1)));
+             i = j;
+         }
+         return out;
+     }
++
++    std::string formatIopVarargs(const IopMemory &memory,
++                                 const IopCpuState &cpu,
++                                 uint32_t formatAddress,
++                                 uint32_t firstArgSlot)
++    {
++        const auto format = readIopStringSafe(memory, formatAddress, kMaxFormat);
++        if (!format)
++            return kBadPointer;
++        uint32_t slot = firstArgSlot;
++        const auto nextArg = [&]() -> uint32_t
++        {
++            const uint32_t index = slot++;
++            // The caller reserves home slots for a0..a3 at sp+0..15, so word n lives at sp+4n.
++            return index < 4u ? cpu.gpr[4u + index] : readIopWordSafe(memory, cpu.gpr[29] + index * 4u);
++        };
++        return formatIopString(memory, *format, nextArg);
++    }
+ }
+diff --git a/ps2xIOP/src/emulator/imports/iop_format.h b/ps2xIOP/src/emulator/imports/iop_format.h
+index 5535ba0..9fdade2 100644
+--- a/ps2xIOP/src/emulator/imports/iop_format.h
++++ b/ps2xIOP/src/emulator/imports/iop_format.h
+@@ -1,16 +1,39 @@
+ #pragma once
+ 
++#include <cstddef>
+ #include <cstdint>
+ #include <functional>
++#include <optional>
+ #include <string>
+ 
+ namespace ps2x::iop::detail
+ {
++    struct IopCpuState;
+     class IopMemory;
+ 
++    // True when `address` maps to IOP RAM or the scratchpad. Logging must never read hardware
++    // registers: SIO2 and SPU2 ports change state on read.
++    [[nodiscard]] bool isReadableIopAddress(uint32_t address) noexcept;
++
++    // Reads a NUL-terminated guest string of at most `limit` bytes, stopping where readable memory
++    // ends. Returns nullopt when `address` itself is not readable.
++    [[nodiscard]] std::optional<std::string> readIopStringSafe(const IopMemory &memory, uint32_t address, size_t limit);
++
++    // Reads an argument word, or 0 when the address is unaligned or not readable.
++    [[nodiscard]] uint32_t readIopWordSafe(const IopMemory &memory, uint32_t address);
++
+     // Expands a guest printf-style format. IOP code is 32-bit integer only, so every argument is
+     // one word fetched in order through `nextArg` (registers first, then the caller's stack).
++    // A %s argument that does not point into readable memory prints "(bad ptr)".
+     [[nodiscard]] std::string formatIopString(const IopMemory &memory,
+                                               const std::string &format,
+                                               const std::function<uint32_t()> &nextArg);
++
++    // Expands printf(format, ...) using the o32 varargs layout: the format address is read from
++    // the caller, and argument words start at register slot `firstArgSlot` (a0 = slot 0), continue
++    // through a3, then at sp+16+4n. An unreadable format prints "(bad ptr)".
++    [[nodiscard]] std::string formatIopVarargs(const IopMemory &memory,
++                                               const IopCpuState &cpu,
++                                               uint32_t formatAddress,
++                                               uint32_t firstArgSlot);
+ }
+diff --git a/ps2xIOP/src/emulator/imports/iop_stdio.cpp b/ps2xIOP/src/emulator/imports/iop_stdio.cpp
+index 1cacc59..fa6d2b3 100644
+--- a/ps2xIOP/src/emulator/imports/iop_stdio.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_stdio.cpp
+@@ -32,13 +32,7 @@ namespace ps2x::iop::detail
+         // o32 varargs: argument words after the format continue in a1..a3, then at sp+16+4n.
+         const auto logFormatted = [&](std::string_view prefix, uint32_t formatAddress, uint32_t firstArgSlot)
+         {
+-            uint32_t slot = firstArgSlot;
+-            const auto nextArg = [&]() -> uint32_t
+-            {
+-                const uint32_t index = slot++;
+-                return index < 4u ? cpu.gpr[4u + index] : m_memory.read32(cpu.gpr[29] + index * 4u);
+-            };
+-            const std::string text = formatIopString(m_memory, m_memory.readString(formatAddress, 2048u), nextArg);
++            const std::string text = formatIopVarargs(m_memory, cpu, formatAddress, firstArgSlot);
+             m_host.log(LogLevel::Info, std::string(prefix) + text);
+             setV0(static_cast<uint32_t>(text.size()));
+         };
+@@ -46,11 +40,12 @@ namespace ps2x::iop::detail
+         {
+             const auto nextArg = [&]() -> uint32_t
+             {
+-                const uint32_t value = m_memory.read32(argList);
++                const uint32_t value = readIopWordSafe(m_memory, argList);
+                 argList += 4u;
+                 return value;
+             };
+-            const std::string text = formatIopString(m_memory, m_memory.readString(formatAddress, 2048u), nextArg);
++            const auto format = readIopStringSafe(m_memory, formatAddress, 2048u);
++            const std::string text = format ? formatIopString(m_memory, *format, nextArg) : std::string("(bad ptr)");
+             m_host.log(LogLevel::Info, std::string(prefix) + text);
+             setV0(static_cast<uint32_t>(text.size()));
+         };
+diff --git a/ps2xIOP/src/emulator/imports/iop_sysclib.cpp b/ps2xIOP/src/emulator/imports/iop_sysclib.cpp
+index d19f45d..5bf6680 100644
+--- a/ps2xIOP/src/emulator/imports/iop_sysclib.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_sysclib.cpp
+@@ -168,12 +168,12 @@ namespace ps2x::iop::detail
+             {
+                 if (ordinal == 42u)
+                 {
+-                    const uint32_t value = m_memory.read32(argList);
++                    const uint32_t value = readIopWordSafe(m_memory, argList);
+                     argList += 4u;
+                     return value;
+                 }
+                 const uint32_t index = slot++;
+-                return index < 4u ? cpu.gpr[4u + index] : m_memory.read32(cpu.gpr[29] + index * 4u);
++                return index < 4u ? cpu.gpr[4u + index] : readIopWordSafe(m_memory, cpu.gpr[29] + index * 4u);
+             };
+             const std::string text = formatIopString(m_memory, m_memory.readString(a1, 4096u), nextArg);
+             for (size_t i = 0; i <= text.size(); ++i)
+diff --git a/ps2xIOP/src/emulator/imports/iop_sysmem.cpp b/ps2xIOP/src/emulator/imports/iop_sysmem.cpp
+index 2c8d8f7..13e9de1 100644
+--- a/ps2xIOP/src/emulator/imports/iop_sysmem.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_sysmem.cpp
+@@ -1,4 +1,5 @@
+ #include "iop_sysmem.h"
++#include "iop_format.h"
+ 
+ #include "../core/iop_cpu.h"
+ #include "../core/iop_memory.h"
+@@ -55,11 +56,11 @@ namespace ps2x::iop::detail
+             else
+                 setV0(0xFFFFFFFFu);
+             return true;
+-        case 14: // Kprintf
++        case 14: // Kprintf(format, ...): arguments follow in a1..a3, then sp+16.
+         {
+-            const std::string format = m_memory.readString(a0, 512u);
+-            m_host.log(LogLevel::Info, std::string("[IOP Kprintf] ") + format);
+-            setV0(static_cast<uint32_t>(format.size()));
++            const std::string text = formatIopVarargs(m_memory, cpu, a0, 1u);
++            m_host.log(LogLevel::Info, std::string("[IOP Kprintf] ") + text);
++            setV0(static_cast<uint32_t>(text.size()));
+             return true;
+         }
+         case 15:
+diff --git a/ps2xIOP/tests/iop_import_tests.cpp b/ps2xIOP/tests/iop_import_tests.cpp
+index a0b54ed..ff469bd 100644
+--- a/ps2xIOP/tests/iop_import_tests.cpp
++++ b/ps2xIOP/tests/iop_import_tests.cpp
+@@ -7,7 +7,9 @@
+ #include "emulator/imports/iop_imports.h"
+ #include "emulator/imports/iop_loadcore.h"
+ #include "emulator/imports/iop_stdio.h"
++#include "emulator/imports/iop_format.h"
+ #include "emulator/imports/iop_sysclib.h"
++#include "emulator/imports/iop_sysmem.h"
+ #include "emulator/imports/iop_timrman.h"
+ #include "emulator/services/iop_module_loader.h"
+ #include "emulator/services/iop_rpc.h"
+@@ -199,7 +201,11 @@ namespace
+                 return false;
+         }
+         std::tm local{};
++#ifdef _WIN32
++        localtime_s(&local, &before);
++#else
+         localtime_r(&before, &local);
++#endif
+         return expect(clock[0] == 0u, "the clock status byte should report success") &&
+                expect(fromBcd(clock[1]) < 60 && fromBcd(clock[2]) < 60 && fromBcd(clock[3]) < 24,
+                       "time of day should be in range") &&
+@@ -849,6 +855,63 @@ namespace
+                expect(cpu.gpr[2] == 6u, "sprintf must return the formatted length");
+     }
+ 
++    // Kprintf goes through sysmem, not stdio; IOPAudio logged "Found %s LSN = %x" verbatim before.
++    bool testKprintfAndFormatterEdgeCases()
++    {
++        class LogHost final : public NullHost
++        {
++        public:
++            void log(LogLevel, std::string_view message) override { last = std::string(message); }
++            std::string last;
++        };
++
++        LogHost host;
++        IopMemory memory;
++        IopSysmem sysmem(host, memory);
++        const char format[] = "IOPAudio: Found %s\tLSN = %x, Size = %ld bytes (%d)";
++        const char name[] = "AUDIO.DAT";
++        (void)memory.writeRam(0x30000u, format, sizeof(format));
++        (void)memory.writeRam(0x30100u, name, sizeof(name));
++
++        IopCpuState cpu{};
++        cpu.gpr[29] = 0x31000u;
++        cpu.gpr[4] = 0x30000u;
++        cpu.gpr[5] = 0x30100u;
++        cpu.gpr[6] = 0x1A2Bu;
++        cpu.gpr[7] = 123456u;
++        const uint32_t stackArgs[] = {static_cast<uint32_t>(-5)};
++        (void)memory.writeRam(0x31010u, stackArgs, sizeof(stackArgs));
++        if (!expect(sysmem.dispatchImport(14u, cpu), "Kprintf was not handled") ||
++            !expect(host.last == "[IOP Kprintf] IOPAudio: Found AUDIO.DAT\tLSN = 1a2b, Size = 123456 bytes (-5)",
++                    "Kprintf must expand register and stack arguments") ||
++            !expect(cpu.gpr[2] == host.last.size() - std::string_view("[IOP Kprintf] ").size(), "Kprintf must return the length"))
++            return false;
++
++        cpu.gpr[4] = 0x1F801070u; // hardware register: never read for logging
++        if (!expect(sysmem.dispatchImport(14u, cpu) && host.last == "[IOP Kprintf] (bad ptr)", "a bad format pointer must not be read"))
++            return false;
++
++        std::vector<uint32_t> args;
++        size_t next = 0u;
++        const auto fmt = [&](const std::string &f, std::vector<uint32_t> values)
++        {
++            args = std::move(values);
++            next = 0u;
++            return formatIopString(memory, f, [&]() -> uint32_t { return next < args.size() ? args[next++] : 0u; });
++        };
++        return expect(fmt("[%s|%s]", {0x1F801070u, 0u}) == "[(bad ptr)|(null)]", "%s must reject bad pointers") &&
++               expect(fmt("%+d % d %i %u", {7u, 7u, static_cast<uint32_t>(-1), static_cast<uint32_t>(-1)}) == "+7  7 -1 4294967295",
++                      "signed flags and %u must match C") &&
++               expect(fmt("%#x %#X %#o %o %X %lx %lu", {255u, 255u, 8u, 8u, 0xABu, 0x10u, 3u}) == "0xff 0XFF 010 10 AB 10 3",
++                      "hex/octal and alternate forms must match C") &&
++               expect(fmt("[%*d][%-*d][%*d]", {4u, 1u, 3u, 2u, static_cast<uint32_t>(-3), 9u}) == "[   1][2  ][9  ]",
++                      "'*' width, including negative, must be honoured") &&
++               expect(fmt("[%.3s][%-6.2s][%.*d][%08.3d]", {0x30100u, 0x30100u, 4u, 5u, 7u}) == "[AUD][AU    ][0005][     007]",
++                      "precision must apply to strings and integers") &&
++               expect(fmt("%c%c %p 100%%", {'o', 'k', 0x1234u}) == "ok 1234 100%", "%c, %p and %% must expand") &&
++               expect(fmt("%99999d", {1u}).size() == 512u, "huge widths must be clamped") &&
++               expect(fmt("tail %", {}) == "tail %", "a trailing '%' must be kept");
++    }
+     // CRI ADX only accepts "spucore=1" when look_ctype_table reports argv[i][8] as a digit; a stub
+     // returning 0 left it streaming on core 0 and starved every voice transfer on that DMA channel.
+     bool testLookCtypeTableClassifiesCharacters()
+@@ -878,7 +941,8 @@ int main()
+         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
+         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
+         !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
+-        !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
++        !testPrintfAndSprintfExpandArguments() || !testKprintfAndFormatterEdgeCases() ||
++        !testLookCtypeTableClassifiesCharacters())
+         return 1;
+     std::cout << "ps2xIOP import tests passed\n";
+     return 0;
+-- 
+2.56.1.windows.1
+
