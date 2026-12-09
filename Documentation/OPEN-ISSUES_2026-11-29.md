@@ -488,3 +488,7 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 - vps: street 12-18, interiors/cutscenes 30-35, menu 60. audio_rate 17-21k/s vs 48k needed -> 385 underruns: audio cuts are a direct consequence of guest speed (SPU2 output tracks guest time). Fix = speed (GPU renderer); time-stretch stopgap rejected.
 - Errors: 0 crashes / 0 missing targets / 0 heap errors. sceCdSearchFile \AUDIO\SFX\*03.PAK not found = benign (game counts the 01/02 duplicate copies). OI-14 invalid code region x8 (cosmetic), OI-13 IOPAudio slot busy x2.
 - PS4 controller: detected (Windows "Wireless Controller"), plays with PS2 layout via raylib/GLFW; no rumble unless DS4Windows (XInput). Hot-swap ok.
+
+### 12-09 20:00 GPU renderer phase 1 merged (32c54e8), NOT yet tested in game
+- Agent report: OpenGL 4.5 backend on its own WGL thread, PS2X_GS_BACKEND=gpu (CPU default, falls back if GL fails). Replay vs CPU: airport 43.1 dB / lsdusk 46.7 dB worst frame (0.01-0.02% px off >16); ms/frame CPU->GPU airport 306->30, lsdusk 380->21. Tests 538/25. Gaps: mipmaps, As>128 clamp, frame/Z sharing, Z32 24-bit, VRAM download each frame for present, no upscaling/texture cache.
+- gta_sa_native rebuild was in progress at shutdown (CMakeLists change -> reconfigure; may recompile a lot). NEXT: finish build, run Start-GtaSaNative.ps1 with $env:PS2X_GS_BACKEND='gpu' (+PS2X_GTA_PLAY_MOVIES=0, PS2X_EE_PROFILE=1), compare vps/audio_rate vs CPU baseline (16-min session 19-12-43: avg 19.5, street 13-18, 1254 underruns), screenshots.
