@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+extern uint8_t g_ps2GifCurrentPath; // gs_frontend.cpp: PATH of the packet being processed (GS dump)
+
 namespace ps2vif1async
 {
     namespace
@@ -47,8 +49,17 @@ namespace ps2vif1async
             return (mb >= 1ull && mb <= 4096ull ? mb : 256ull) << 20u;
         }();
 
+        struct GifForward
+        {
+            const std::function<void(const uint8_t *, uint32_t)> *fn = nullptr;
+            uint8_t path = 0u;
+            std::vector<uint8_t> data;
+        };
+
         thread_local bool t_onWorker = false;
         thread_local uint32_t t_jobFbrst = 0u;
+        // Set on the VIF1/VU1 stage when a GS stage exists (PS2X_VU1_ASYNC=2).
+        thread_local std::vector<GifForward> *t_forwardBatch = nullptr;
 
         const char *reasonName(uint32_t r)
         {
@@ -62,6 +73,7 @@ namespace ps2vif1async
             std::atomic<uint64_t> jobs{0};
             std::atomic<uint64_t> bytes{0};
             std::atomic<uint64_t> busyNs{0};
+            std::atomic<uint64_t> gsBusyNs{0};
             std::atomic<uint64_t> fullWaits{0};
             std::atomic<uint64_t> fullWaitNs{0};
             std::atomic<uint64_t> syncs[static_cast<uint32_t>(Reason::Count)]{};
@@ -93,12 +105,13 @@ namespace ps2vif1async
             const uint64_t jobs = take(s.jobs);
             const uint64_t bytes = take(s.bytes);
             const uint64_t busy = take(s.busyNs);
+            const uint64_t gsBusy = take(s.gsBusyNs);
             const uint64_t fullWaits = take(s.fullWaits);
             const uint64_t fullNs = take(s.fullWaitNs);
             char line[1024];
             int n = std::snprintf(line, sizeof(line),
-                                  "[perf:vu1async] jobs/s=%.0f MB/s=%.1f worker_busy=%.1f%% full_waits/s=%.1f (%.1f%%) syncs(n/s wait/s wait%%):",
-                                  jobs / seconds, bytes / seconds / (1024.0 * 1024.0), busy * 1e-9 / seconds * 100.0,
+                                  "[perf:vu1async] jobs/s=%.0f MB/s=%.1f worker_busy=%.1f%% gs_stage_busy=%.1f%% full_waits/s=%.1f (%.1f%%) syncs(n/s wait/s wait%%):",
+                                  jobs / seconds, bytes / seconds / (1024.0 * 1024.0), busy * 1e-9 / seconds * 100.0, gsBusy * 1e-9 / seconds * 100.0,
                                   fullWaits / seconds, fullNs * 1e-9 / seconds * 100.0);
             for (uint32_t r = 0; r < static_cast<uint32_t>(Reason::Count) && n > 0 && n < static_cast<int>(sizeof(line)); ++r)
             {
@@ -116,7 +129,10 @@ namespace ps2vif1async
         class Worker
         {
         public:
-            Worker()
+            // next: the GS stage (PS2X_VU1_ASYNC=2); GIF packets the arbiter releases during a job are
+            // handed to it, in order, when the job ends.
+            explicit Worker(Worker *next = nullptr, const char *name = "VIF1-VU1 async", bool gsStage = false)
+                : m_next(next), m_name(name), m_gsStage(gsStage)
             {
                 m_thread = std::thread([this]() { run(); });
             }
@@ -188,8 +204,9 @@ namespace ps2vif1async
 
             void run()
             {
-                ThreadNaming::SetCurrentThreadName("VIF1-VU1 async");
+                ThreadNaming::SetCurrentThreadName(m_name);
                 t_onWorker = true;
+                t_forwardBatch = m_next ? &m_batch : nullptr;
                 std::unique_lock<std::mutex> lock(m_mutex);
                 for (;;)
                 {
@@ -217,7 +234,11 @@ namespace ps2vif1async
                     t_jobFbrst = 0u;
                     job.fn = nullptr; // release captured buffers before signalling completion
                     if (statsEnabled())
-                        stats().busyNs.fetch_add(nowNs() - start, std::memory_order_relaxed);
+                        (m_gsStage ? stats().gsBusyNs : stats().busyNs).fetch_add(nowNs() - start, std::memory_order_relaxed);
+                    // Hand this job's GIF packets to the GS stage before the job counts as complete, so a
+                    // sync that saw this stage finish also waits for them in the GS stage.
+                    if (m_next && !m_batch.empty())
+                        forwardBatch();
 
                     lock.lock();
                     m_queuedBytes -= job.bytes;
@@ -235,8 +256,30 @@ namespace ps2vif1async
             uint64_t m_queuedBytes = 0u;
             uint64_t m_submitted = 0u;
             uint64_t m_completed = 0u;
+            void forwardBatch()
+            {
+                uint64_t bytes = 0u;
+                for (const GifForward &f : m_batch)
+                    bytes += f.data.size();
+                auto batch = std::make_shared<std::vector<GifForward>>(std::move(m_batch));
+                m_batch.clear();
+                m_next->enqueue([batch]()
+                                {
+                                    for (const GifForward &f : *batch)
+                                    {
+                                        g_ps2GifCurrentPath = f.path;
+                                        (*f.fn)(f.data.data(), static_cast<uint32_t>(f.data.size()));
+                                        g_ps2GifCurrentPath = 0u;
+                                    } },
+                                bytes, 0u);
+            }
+
             std::atomic<bool> m_pending{false};
             bool m_stop = false;
+            Worker *m_next = nullptr;
+            const char *m_name = "";
+            bool m_gsStage = false;
+            std::vector<GifForward> m_batch; // only touched by this worker's thread
             std::thread m_thread;
         };
 
@@ -244,6 +287,7 @@ namespace ps2vif1async
         {
             const void *owner = nullptr;
             std::unique_ptr<Worker> worker;
+            std::unique_ptr<Worker> gsWorker; // PS2X_VU1_ASYNC=2
             std::function<uint32_t()> readFbrst;
         };
 
@@ -270,34 +314,55 @@ namespace ps2vif1async
             return *g_registry.back();
         }
 
-        Worker *findWorker(const void *owner)
+        struct Workers
+        {
+            Worker *vif = nullptr;
+            Worker *gs = nullptr;
+        };
+
+        Workers findWorkers(const void *owner)
         {
             if (g_workerCount.load(std::memory_order_acquire) == 0u)
-                return nullptr;
+                return {};
             std::lock_guard<std::mutex> lock(g_registryMutex);
             Entry *e = findLocked(owner);
-            return e ? e->worker.get() : nullptr;
+            return e ? Workers{e->worker.get(), e->gsWorker.get()} : Workers{};
         }
+
+        int envMode()
+        {
+            static const int mode = []()
+            {
+                const char *value = std::getenv("PS2X_VU1_ASYNC");
+                int m = (value && value[0] != '\0') ? std::atoi(value) : 0;
+                if (m < 0)
+                    m = 0;
+                if (m > 2)
+                    m = 2;
+                if (m == 1)
+                    std::fprintf(stderr, "[vu1async] PS2X_VU1_ASYNC=1: VIF1/VU1/PATH1-2 + GS run on one worker thread\n");
+                else if (m == 2)
+                    std::fprintf(stderr, "[vu1async] PS2X_VU1_ASYNC=2: VIF1/VU1 stage + GS stage (two worker threads)\n");
+                return m;
+            }();
+            return mode;
+        }
+    }
+
+    int mode()
+    {
+        const int ov = g_override.load(std::memory_order_relaxed);
+        return ov >= 0 ? ov : envMode();
     }
 
     bool enabled()
     {
-        const int ov = g_override.load(std::memory_order_relaxed);
-        if (ov >= 0)
-            return ov != 0;
-        static const bool env = []()
-        {
-            const bool on = readFlag("PS2X_VU1_ASYNC");
-            if (on)
-                std::fprintf(stderr, "[vu1async] PS2X_VU1_ASYNC=1: VIF1/VU1/PATH1-2 run on a worker thread\n");
-            return on;
-        }();
-        return env;
+        return mode() >= 1;
     }
 
     void setEnabledOverride(int value)
     {
-        g_override.store(value < 0 ? -1 : (value != 0 ? 1 : 0), std::memory_order_relaxed);
+        g_override.store(value < 0 ? -1 : (value > 2 ? 2 : value), std::memory_order_relaxed);
     }
 
     void setFbrstProvider(const void *owner, std::function<uint32_t()> readFbrst)
@@ -330,7 +395,10 @@ namespace ps2vif1async
             Entry &e = entryLocked(owner);
             if (!e.worker)
             {
-                e.worker = std::make_unique<Worker>();
+                // The stage layout is fixed when the first job arrives.
+                if (mode() >= 2)
+                    e.gsWorker = std::make_unique<Worker>(nullptr, "GIF-GS async", true);
+                e.worker = std::make_unique<Worker>(e.gsWorker.get());
                 g_workerCount.fetch_add(1u, std::memory_order_release);
             }
             worker = e.worker.get();
@@ -338,21 +406,33 @@ namespace ps2vif1async
         worker->enqueue(std::move(job), bytes, fbrst);
     }
 
+    bool forwardGifPacket(const std::function<void(const uint8_t *, uint32_t)> *processFn, uint8_t path,
+                          std::vector<uint8_t> &&data)
+    {
+        if (!t_forwardBatch || !processFn)
+            return false;
+        t_forwardBatch->push_back(GifForward{processFn, path, std::move(data)});
+        return true;
+    }
+
     void sync(const void *owner, Reason reason)
     {
         if (t_onWorker)
             return;
-        Worker *worker = findWorker(owner);
-        if (!worker)
+        const Workers w = findWorkers(owner);
+        if (!w.vif)
             return;
         const bool stat = statsEnabled();
         const uint32_t r = static_cast<uint32_t>(reason);
         if (stat)
             stats().syncs[r].fetch_add(1u, std::memory_order_relaxed);
-        if (!worker->busy())
+        if (!w.vif->busy() && !(w.gs && w.gs->busy()))
             return;
         const uint64_t start = stat ? nowNs() : 0u;
-        const bool waited = worker->sync();
+        // VIF1/VU1 stage first: its last jobs feed the GS stage before they count as complete.
+        bool waited = w.vif->sync();
+        if (w.gs)
+            waited = w.gs->sync() || waited;
         if (stat && waited)
         {
             stats().waits[r].fetch_add(1u, std::memory_order_relaxed);
@@ -362,8 +442,8 @@ namespace ps2vif1async
 
     bool busy(const void *owner)
     {
-        Worker *worker = findWorker(owner);
-        return worker && worker->busy();
+        const Workers w = findWorkers(owner);
+        return (w.vif && w.vif->busy()) || (w.gs && w.gs->busy());
     }
 
     bool onWorker()
@@ -376,6 +456,7 @@ namespace ps2vif1async
         if (t_onWorker)
             return;
         std::unique_ptr<Worker> worker;
+        std::unique_ptr<Worker> gsWorker;
         {
             std::lock_guard<std::mutex> lock(g_registryMutex);
             for (auto it = g_registry.begin(); it != g_registry.end(); ++it)
@@ -383,6 +464,7 @@ namespace ps2vif1async
                 if ((*it)->owner != owner)
                     continue;
                 worker = std::move((*it)->worker);
+                gsWorker = std::move((*it)->gsWorker);
                 g_registry.erase(it);
                 break;
             }
@@ -390,7 +472,12 @@ namespace ps2vif1async
         if (worker)
         {
             worker->sync();
-            worker.reset();
+            worker.reset(); // stops the first stage before the GS stage it feeds
+            if (gsWorker)
+            {
+                gsWorker->sync();
+                gsWorker.reset();
+            }
             g_workerCount.fetch_sub(1u, std::memory_order_acq_rel);
         }
     }
