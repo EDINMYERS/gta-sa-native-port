@@ -1,5 +1,6 @@
 #include "ps2_vif1_async.h"
 #include "ThreadNaming.h"
+#include "runtime/ps2_memory.h"
 
 #include <atomic>
 #include <chrono>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <string>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -54,6 +56,7 @@ namespace ps2vif1async
             const std::function<void(const uint8_t *, uint32_t)> *fn = nullptr;
             uint8_t path = 0u;
             std::vector<uint8_t> data;
+            std::function<void()> call; // an ordered callback (VBlank marker, display registers) instead of a packet
         };
 
         thread_local bool t_onWorker = false;
@@ -267,6 +270,11 @@ namespace ps2vif1async
                                 {
                                     for (const GifForward &f : *batch)
                                     {
+                                        if (f.call)
+                                        {
+                                            f.call();
+                                            continue;
+                                        }
                                         g_ps2GifCurrentPath = f.path;
                                         (*f.fn)(f.data.data(), static_cast<uint32_t>(f.data.size()));
                                         g_ps2GifCurrentPath = 0u;
@@ -288,6 +296,10 @@ namespace ps2vif1async
             const void *owner = nullptr;
             std::unique_ptr<Worker> worker;
             std::unique_ptr<Worker> gsWorker; // PS2X_VU1_ASYNC=2
+            // PS2X_VU1_ASYNC_VBLANK=lag: display registers and vsync tick as the GS stream has reached them.
+            std::unique_ptr<GSRegisters> shadow;
+            uint64_t vblanksIssued = 0u;
+            std::atomic<uint64_t> vblanksDone{0u};
             std::function<uint32_t()> readFbrst;
         };
 
@@ -480,5 +492,151 @@ namespace ps2vif1async
             }
             g_workerCount.fetch_sub(1u, std::memory_order_acq_rel);
         }
+    }
+
+    // ---- PS2X_VU1_ASYNC_VBLANK=lag -------------------------------------------------------------------
+
+    namespace
+    {
+        std::atomic<int> g_lagOverride{-1};
+        std::mutex g_vblankMutex;
+        std::condition_variable g_vblankDone;
+
+        void copyDisplayFields(GSRegisters &dst, const GSRegisters &src)
+        {
+            dst.pmode = src.pmode;
+            dst.smode1 = src.smode1;
+            dst.smode2 = src.smode2;
+            dst.srfsh = src.srfsh;
+            dst.synch1 = src.synch1;
+            dst.synch2 = src.synch2;
+            dst.syncv = src.syncv;
+            dst.dispfb1 = src.dispfb1;
+            dst.display1 = src.display1;
+            dst.dispfb2 = src.dispfb2;
+            dst.display2 = src.display2;
+            dst.extbuf = src.extbuf;
+            dst.extdata = src.extdata;
+            dst.extwrite = src.extwrite;
+            dst.bgcolor = src.bgcolor;
+        }
+
+        Entry *findEntry(const void *owner)
+        {
+            std::lock_guard<std::mutex> lock(g_registryMutex);
+            return findLocked(owner);
+        }
+
+        // Runs fn after everything queued so far has reached the GS (on the last stage), or now when idle.
+        void enqueueOrdered(const void *owner, std::function<void()> fn)
+        {
+            const Workers w = findWorkers(owner);
+            if (!w.vif || (!w.vif->busy() && !(w.gs && w.gs->busy())))
+            {
+                fn();
+                return;
+            }
+            if (!w.gs)
+            {
+                enqueue(owner, std::move(fn), 0u, 0u);
+                return;
+            }
+            enqueue(owner, [fn = std::move(fn)]()
+                    {
+                        if (t_forwardBatch)
+                            t_forwardBatch->push_back(GifForward{nullptr, 0u, {}, fn});
+                        else
+                            fn(); },
+                    0u, 0u);
+        }
+    }
+
+    bool displayLag()
+    {
+        if (!enabled())
+            return false;
+        const int ov = g_lagOverride.load(std::memory_order_relaxed);
+        if (ov >= 0)
+            return ov != 0;
+        static const bool env = []()
+        {
+            const char *value = std::getenv("PS2X_VU1_ASYNC_VBLANK");
+            const bool lag = value && std::string(value) == "lag";
+            if (lag)
+                std::fprintf(stderr, "[vu1async] PS2X_VU1_ASYNC_VBLANK=lag: VIF1/VU1/GS may run one frame behind the EE\n");
+            return lag;
+        }();
+        return env;
+    }
+
+    void setVBlankLagOverride(int value)
+    {
+        g_lagOverride.store(value < 0 ? -1 : (value != 0 ? 1 : 0), std::memory_order_relaxed);
+    }
+
+    const GSRegisters *displayRegisters(const void *owner, GSRegisters *real)
+    {
+        if (!displayLag())
+            return real;
+        std::lock_guard<std::mutex> lock(g_registryMutex);
+        Entry &e = entryLocked(owner);
+        if (!e.shadow)
+        {
+            e.shadow = std::make_unique<GSRegisters>();
+            copyDisplayFields(*e.shadow, *real);
+            e.shadow->csr.store(real->csr.load());
+            e.shadow->vsyncTick.store(real->vsyncTick.load());
+        }
+        return e.shadow.get();
+    }
+
+    void mirrorDisplayRegisters(const void *owner, const GSRegisters &real)
+    {
+        Entry *e = findEntry(owner);
+        if (!e || !e->shadow)
+            return;
+        auto values = std::make_shared<GSRegisters>();
+        copyDisplayFields(*values, real);
+        GSRegisters *shadow = e->shadow.get();
+        enqueueOrdered(owner, [shadow, values]() { copyDisplayFields(*shadow, *values); });
+    }
+
+    void onVBlank(const void *owner, uint64_t tick)
+    {
+        Entry *e = displayLag() ? findEntry(owner) : nullptr;
+        if (!e || !e->shadow)
+        {
+            sync(owner, Reason::VBlank);
+            return;
+        }
+        const bool stat = statsEnabled();
+        const uint32_t r = static_cast<uint32_t>(Reason::VBlank);
+        if (stat)
+            stats().syncs[r].fetch_add(1u, std::memory_order_relaxed);
+        // At most one frame behind: the previous VBlank's marker must have reached the GS.
+        if (e->vblanksDone.load(std::memory_order_acquire) < e->vblanksIssued)
+        {
+            const uint64_t start = stat ? nowNs() : 0u;
+            std::unique_lock<std::mutex> lock(g_vblankMutex);
+            const uint64_t target = e->vblanksIssued;
+            g_vblankDone.wait(lock, [e, target]() { return e->vblanksDone.load(std::memory_order_acquire) >= target; });
+            if (stat)
+            {
+                stats().waits[r].fetch_add(1u, std::memory_order_relaxed);
+                stats().waitNs[r].fetch_add(nowNs() - start, std::memory_order_relaxed);
+            }
+        }
+        ++e->vblanksIssued;
+        GSRegisters *shadow = e->shadow.get();
+        enqueueOrdered(owner, [e, shadow, tick]()
+                       {
+                           // The GS backend captures the frame at its first command after this tick change,
+                           // i.e. at the same point of the GS stream as with a full drain at VBlank.
+                           shadow->vsyncTick.store(tick, std::memory_order_release);
+                           {
+                               std::lock_guard<std::mutex> lock(g_vblankMutex);
+                               e->vblanksDone.fetch_add(1u, std::memory_order_acq_rel);
+                           }
+                           g_vblankDone.notify_all(); });
     }
 }
