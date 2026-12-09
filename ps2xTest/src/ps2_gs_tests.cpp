@@ -5916,7 +5916,9 @@ void register_ps2_gs_tests()
                      "VSync callback should receive a positive tick value");
             t.Equals(g_gsSyncCallbackGp.load(std::memory_order_acquire), kGsCallbackGp,
                      "callback invocation should preserve the registered GP");
-            t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) >= 0x01F00000u,
+            // gta-sa-heap: the pool is 0x41000-0x100000 (low layout) or >= 0x1F00000 (PS2X_LEGACY_HIGH_STACKS).
+            const uint32_t cbSp = g_gsSyncCallbackSp.load(std::memory_order_acquire);
+            t.IsTrue((cbSp > 0x00041000u && cbSp <= 0x00100000u) || cbSp >= 0x01F00000u,
                      "callback invocation should use the reserved async stack pool");
             t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) != kGsCallbackCallerSp,
                      "callback invocation must not reuse the caller stack");

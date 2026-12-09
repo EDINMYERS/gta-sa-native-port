@@ -1224,8 +1224,11 @@ void register_ps2_runtime_kernel_tests()
             setRegU32(env.ctx, 6, kMainStackSize);
             t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime),
                      "SetupThread syscall should dispatch");
-            t.Equals(::getRegU32(&env.ctx, 2), kExpectedStack,
-                     "automatic main stack should start below the reserved top-of-RDRAM area");
+            // gta-sa-heap layout (like the real kernel): the main stack occupies [RAM - size, RAM) and
+            // SetupThread returns the initial $sp inside it (near the top), not the stack base.
+            const uint32_t retSp = ::getRegU32(&env.ctx, 2);
+            t.IsTrue(retSp > kExpectedStack && retSp < PS2_RAM_SIZE,
+                     "SetupThread should return an initial $sp inside the top-of-RAM main stack");
 
             // ReferThreadStatus can be called after many nested frames have moved $sp.
             // It must report the initial stack recorded by SetupThread, not this live snapshot.
