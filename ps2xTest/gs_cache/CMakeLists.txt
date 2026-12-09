@@ -15,11 +15,16 @@ add_library(ps2_gs_cache_backend_under_test STATIC
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_cpu_backend.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_frontend.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/ps2_gs_memory.cpp"
+    "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_gpu_backend.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/gs_test_stubs.cpp"
 )
 target_include_directories(ps2_gs_cache_backend_under_test PUBLIC "${PS2_GS_RUNTIME_DIR}/include")
 target_compile_features(ps2_gs_cache_backend_under_test PUBLIC cxx_std_20)
 target_compile_definitions(ps2_gs_cache_backend_under_test PRIVATE PS2_RUNTIME_LOGS=0 AGRESSIVE_LOGS=0)
 target_link_libraries(ps2_gs_cache_backend_under_test PUBLIC Threads::Threads)
+if(WIN32)
+    target_link_libraries(ps2_gs_cache_backend_under_test PUBLIC opengl32)
+endif()
 set_target_properties(ps2_gs_cache_backend_under_test PROPERTIES CXX_EXTENSIONS OFF)
 
 if(PS2_GS_CACHE_SANITIZERS)
@@ -69,3 +74,9 @@ add_gs_cache_suite(ps2_gs_colorfx_tests gs_colorfx_tests.cpp colorfx
 add_executable(ps2_gs_dump_replay gs_dump_replay.cpp)
 target_link_libraries(ps2_gs_dump_replay PRIVATE ps2_gs_cache_backend_under_test)
 set_target_properties(ps2_gs_dump_replay PROPERTIES CXX_EXTENSIONS OFF)
+
+# Tool, not a test: replays a PCSX2 GS dump through the CPU and the GPU (OpenGL) backends and reports the
+# per-frame difference and time per frame of each (see docs/gs_gpu_design.md).
+add_executable(ps2_gs_gpu_compare gs_gpu_compare.cpp)
+target_link_libraries(ps2_gs_gpu_compare PRIVATE ps2_gs_cache_backend_under_test)
+set_target_properties(ps2_gs_gpu_compare PROPERTIES CXX_EXTENSIONS OFF)

@@ -6,6 +6,7 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_mc_root.h"
 #include "ThreadNaming.h"
@@ -2853,9 +2854,24 @@ void PS2Runtime::run()
 
     // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
     // drawing on the game thread.
+    // PS2X_GS_BACKEND=gpu draws with the OpenGL backend instead (its own thread; see docs/gs_gpu_design.md), falling
+    // back to the CPU backend when it cannot start.
     {
+        const char *backendSetting = std::getenv("PS2X_GS_BACKEND");
         const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
-        if (!asyncSetting || asyncSetting[0] != '0')
+        std::unique_ptr<GSGpuBackend> gpu;
+        if (backendSetting && std::strcmp(backendSetting, "gpu") == 0)
+        {
+            gpu = GSGpuBackend::Create();
+            if (!gpu)
+                std::cerr << "[gs] PS2X_GS_BACKEND=gpu: the OpenGL backend could not start, using the CPU backend" << std::endl;
+        }
+        if (gpu)
+        {
+            gpu->SetDisplayRegisters(ps2vif1async::displayRegisters(&m_memory, &m_memory.gs()));
+            m_gs.setRasterBackend(std::move(gpu));
+        }
+        else if (!asyncSetting || asyncSetting[0] != '0')
         {
             auto backend = std::make_unique<GSCpuBackend>();
             backend->SetAsync(true);
