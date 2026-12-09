@@ -425,3 +425,39 @@ dma build result (coordinator, 11-30): `ps2_runtime` Release builds with **0 err
 - Strata T002 (low effort): commit e873f3f on gta-sa-local-T002 (600 s). NOT reviewed/merged yet -> review + test tomorrow.
 - Claude agent (pipeline fix, branch gta-sa-vu1async4) had not reported at shutdown; check its worktree/branch state first thing.
 - Next: 1) review/merge T002, 2) integrate vu1async4 + A/B, 3) async default + keyboard gameplay test, 4) Enter skips cutscenes.
+
+### 12-09 evening checkpoint
+- Merged: T002 Strata perf summary (ce741fc, Claude fixed [perf:ee] line), vu1async4 pipeline (9e7b60d). A/B: async2+lag avg 30.6 vps (cutscene 39-46, heavy 14-15) vs async1+lag 29.1; stages now overlap (56%+87%). Image checked (Logs\screens\pipe_a2). GS_THREADS=4: no gain (28.5) -> GS stage cost is per-primitive frontend, needs GPU renderer.
+- Launcher default now async=2 + VBLANK lag (Start-GtaSaNative.ps1 -Vu1Async 0 to disable; explicit env wins); new -GsThreads N.
+- GitHub (public by user choice): EDINMYERS/gta-sa-native-port, branches project + runtime. Allow-list .gitignore; personal paths redacted.
+
+## AUDIT 12-09 (lead) — corrected status (supersedes the OI table above where they differ)
+Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board history, today's runs.
+- **Mistake found + fixed:** gta-sa-heap (OI-21) was "ready to merge #6" on 12-01 but never merged. Merged 88450fa + glue margin 0x80000->0x10000. Verified: layout low pools, arena 0x1746000 (+1.42 MB, 59 KB short of PS2), 5-min run clean.
+- 22 of 25 "unmerged" branches are already in main by patch-id (merged via rebase/cherry-pick). Remaining: recompchunks (deferred on purpose: needs full regen), eecolor harness (NOT to merge: contains ~7k lines of recompiled game code; main repo is public).
+- Never started (empty worktrees at 7e2405c): gsgpu, settings, usertracks.
+
+| OI | status now | evidence |
+|---|---|---|
+| 01 main loop speed | fixed (boot->gameplay, 12-60 vps) | runs 12-09 |
+| 02 missing-target | fixed in practice | 23-min run 0 missing |
+| 03/04 fread/libm stubs | merged (stubs) | no errors in long runs |
+| 05/12/15/16 stubs | merged (stubs2) | |
+| 06 DMA/VIF | merged (dma) | |
+| 07 VU0 budget | needs test | |
+| 08 scheduler preempt | open (switchable) | |
+| 09 IOP run-ahead | merged (ioptiming/2) | |
+| 10 audio underruns | OPEN: ~170 underruns per 3 min while < real time | perf logs 12-09 |
+| 11 CD path | merged (cdpath) | |
+| 13 IOPAudio slot | needs test | |
+| 14 invalid code region | open (cosmetic) | |
+| 17 chunked entries | glue fix; recompiler option deferred | |
+| 18 VU0 microcode via VIF0 | open | |
+| 19 GS features | merged (gsfeat) | |
+| 20 SPU2 fx | merged (spu2fx, spu2gauss) | |
+| 21 heap | FIXED 12-09 | see above |
+| 22 boot movies | fixed (movies, real-time) | |
+| 23 sticks + D-pad | merged (input2) | |
+| 24 saves | OPEN: save/load never exercised in game | |
+| 31 IOP stall | fixed | |
+| 32 magenta | fixed (geomcolor) | |

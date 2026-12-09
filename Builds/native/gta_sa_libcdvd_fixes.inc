@@ -1180,6 +1180,8 @@ namespace gta_sa_libcdvd
         // all RAM up to its own stack) then heapInit(0x66D400, arena, 0x1754B80). The runtime keeps
         // 0x1F00000-0x2000000 for its async-callback stacks, so that malloc returned 0 and the game built
         // its heap at address 0 over its own code/data (the MPEG work area then wiped 0x604540...).
+        // 12-09: with gta-sa-heap the runtime keeps its pools/stacks at 0x10000-0x100000 and the heap runs to
+        // 0x1FFC000, so the arena gets ~0x1746000 (59 KB short of the PS2's 0x1754B80).
         // Ask for what the runtime heap can give (minus a margin) and tell heapInit the real size.
         static uint32_t s_arenaSize = 0u;
         static PS2Runtime::RecompiledFunction s_malloc = runtime.lookupFunction(0x0054DEE0u);
@@ -1187,7 +1189,7 @@ namespace gta_sa_libcdvd
             if (getRegU32(ctx, 4) == 0x01754B80u && s_arenaSize == 0u)
             {
                 const uint32_t end = rt->guestHeapEnd(), limit = rt->guestHeapLimit();
-                const uint32_t margin = 0x00080000u; // 512 KB left for other runtime mallocs
+                const uint32_t margin = 0x00010000u; // 64 KB for late runtime guestMallocs (gta-sa-heap: pools/stacks moved to 0x10000-0x100000)
                 uint32_t size = (limit > end + margin) ? ((limit - end - margin) & ~0xFFFu) : 0u;
                 if (size > 0x01754B80u) size = 0x01754B80u;
                 s_arenaSize = size;

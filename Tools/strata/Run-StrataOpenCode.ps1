@@ -34,6 +34,6 @@ try {
 }
 finally {
     Pop-Location
-    Remove-Item Env:XDG_CONFIG_HOME -ErrorAction SilentlyContinue
+    Remove-Item Env:XDG_CONFIG_HOME, Env:STRATA_API_KEY -ErrorAction SilentlyContinue
 }
 

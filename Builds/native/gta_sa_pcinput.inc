@@ -40,6 +40,7 @@ namespace detail
     constexpr uint32_t kPlayers = 0x0070A160u, kPlayerStride = 0x1BCu;
     constexpr uint32_t kPlayerInFocus = 0x0066C1F4u;
     constexpr uint32_t kUserPause = 0x0066C1BCu, kCodePause = 0x0066C1C0u;
+    constexpr uint32_t kCutsceneRunning = 0x0066C7F8u; // CCutsceneMgr::ms_running (u8), see gta_sa_wheels.inc
     constexpr uint32_t kPedInVehFlag = 0x4A5u, kPedVehicle = 0x5CCu;
     constexpr uint32_t kPedWeapons = 0x5E0u, kWeaponStride = 0x1Cu, kPedActiveSlot = 0x758u;
     constexpr uint32_t kWeaponSniper = 34u, kWeaponCamera = 43u;
@@ -66,6 +67,9 @@ namespace detail
     {
         Context c;
         if (rd8(m, kUserPause) != 0 || rd8(m, kCodePause) != 0)
+            return c;
+        // Cutscene (CCutsceneMgr::ms_running): menu map, so Enter/Space = Cross skip and Esc = Start, as on PC.
+        if (rd8(m, kCutsceneRunning) != 0)
             return c;
         uint32_t n = rd8(m, kPlayerInFocus);
         if (n > 1u)
