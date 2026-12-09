@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "../../../ps2_guest_layout.h"
 
 // Thread status
 #define THS_RUN 0x01
@@ -243,20 +244,21 @@ inline std::filesystem::path g_cdrom_cwd;
 inline std::string g_ps2_cwd_device = "host0";
 
 static constexpr uint32_t kRpcPacketSize = 64;
-static constexpr uint32_t kRpcPacketPoolBase = 0x01F00000;
+// Pool bases come from ps2_guest_layout (low area by default, 0x01F00000.. with PS2X_LEGACY_HIGH_STACKS=1).
+inline uint32_t kRpcPacketPoolBase() { return ps2_guest_layout::rpcPacketPoolBase(); }
 static constexpr uint32_t kRpcPacketPoolBytes = 0x00010000;
 static constexpr uint32_t kRpcPacketPoolCount = kRpcPacketPoolBytes / kRpcPacketSize;
-static constexpr uint32_t kRpcServerPoolBase = 0x01F10000;
+inline uint32_t kRpcServerPoolBase() { return ps2_guest_layout::rpcServerPoolBase(); }
 static constexpr uint32_t kRpcServerPoolBytes = 0x00010000;
 static constexpr uint32_t kRpcServerStride = 0x80;
 static constexpr uint32_t kRpcServerPoolCount = kRpcServerPoolBytes / kRpcServerStride;
 
-static constexpr uint32_t kTlsPoolBase = 0x01F20000;
+inline uint32_t kTlsPoolBase() { return ps2_guest_layout::tlsPoolBase(); }
 static constexpr uint32_t kTlsPoolBytes = 0x00010000;
 static constexpr uint32_t kTlsBlockSize = 0x100;
 static constexpr uint32_t kTlsPoolCount = kTlsPoolBytes / kTlsBlockSize;
 
-static constexpr uint32_t kBootModePoolBase = 0x01F30000;
+inline uint32_t kBootModePoolBase() { return ps2_guest_layout::bootModePoolBase(); }
 static constexpr uint32_t kBootModePoolBytes = 0x00001000;
 
 static constexpr uint32_t kSifRpcModeNowait = 0x01;

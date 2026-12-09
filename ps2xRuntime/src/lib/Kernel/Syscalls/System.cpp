@@ -468,6 +468,21 @@ namespace ps2_syscalls
         setReturnS32(ctx, 0);
     }
 
+    // Lowest address of the main thread stack when SetupThread placed it at the top of RAM
+    // (stack == -1, low layout); 0 when unknown. The default heap end never goes above it.
+    static std::atomic<uint32_t> g_topOfRamStackBase{0u};
+
+    static uint32_t defaultGuestHeapEnd()
+    {
+        uint32_t end = ps2_guest_layout::guestHeapHardLimit();
+        const uint32_t stackBase = g_topOfRamStackBase.load(std::memory_order_relaxed);
+        if (stackBase != 0u && stackBase < end)
+        {
+            end = stackBase;
+        }
+        return end;
+    }
+
     // 0x3C SetupThread
     // args: $a0 = gp, $a1 = stack, $a2 = stack_size, $a3 = args, $t0 = root_func
     void SetupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -489,6 +504,11 @@ namespace ps2_syscalls
         const uint32_t stackSize = stackSizeSigned > 0
                                        ? static_cast<uint32_t>(stackSizeSigned)
                                        : 0u;
+        // stack == -1: the real kernel puts the stack in the top stack_size bytes of RAM,
+        // [RAM - size, RAM), and the heap may then run up to RAM - size (GTA SA sizes its arena so).
+        // The legacy layout (PS2X_LEGACY_HIGH_STACKS=1) starts sp at RAM - size and grows it down
+        // from there, into [RAM - 2*size, RAM - size).
+        const bool topOfRamStack = !ps2_guest_layout::legacyHigh();
         if (stack == 0xFFFFFFFFu)
         {
             if (stackSizeSigned > 0)
@@ -496,7 +516,8 @@ namespace ps2_syscalls
                 const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
                 if (requestedSize < PS2_RAM_SIZE)
                 {
-                    sp = PS2_RAM_SIZE - requestedSize;
+                    // Keep a small pad below the end of RAM so a store just above sp does not wrap to 0x0.
+                    sp = topOfRamStack ? (PS2_RAM_SIZE - 0x40u) : (PS2_RAM_SIZE - requestedSize);
                 }
                 else
                 {
@@ -523,7 +544,10 @@ namespace ps2_syscalls
         sp &= ~0xFu;
         if (stack == 0xFFFFFFFFu)
         {
-            initialStack = sp;
+            // Thread stack base (lowest address of the stack region).
+            initialStack = (topOfRamStack && stackSize != 0u && stackSize < PS2_RAM_SIZE)
+                               ? (PS2_RAM_SIZE - stackSize)
+                               : sp;
         }
         else if (stack != 0u)
         {
@@ -538,11 +562,25 @@ namespace ps2_syscalls
             // from it, so the memory in use is [sp - stackSize, sp). Excluding only [sp, RAM end) let
             // callback stacks be carved directly below sp, over the main thread's frames (GTA SA: a
             // saved $ra became 0 once VSync/interrupt callbacks started running).
+            // In the low layout the callback stacks live in 0x10000-0x100000, so this is a no-op there.
             const uint32_t stackBase = stack == 0xFFFFFFFFu
-                                           ? (sp > stackSize ? sp - stackSize : 0u)
+                                           ? (topOfRamStack ? (PS2_RAM_SIZE - stackSize)
+                                                            : (sp > stackSize ? sp - stackSize : 0u))
                                            : stack;
             const uint32_t stackEnd = stack == 0xFFFFFFFFu ? PS2_RAM_SIZE : stack + stackSize;
             runtime->excludeAsyncCallbackStackRange(stackBase, stackEnd);
+            if (stack == 0xFFFFFFFFu && topOfRamStack)
+            {
+                g_topOfRamStackBase.store(stackBase, std::memory_order_relaxed);
+                if (stackBase < ps2_guest_layout::guestHeapHardLimit())
+                {
+                    std::cerr << "[SetupThread] main stack 0x" << std::hex << stackBase
+                              << "-0x2000000 is larger than the 16 KB the heap limit 0x"
+                              << ps2_guest_layout::guestHeapHardLimit()
+                              << " assumes; SetupHeap clamps to the stack, but direct heap use may reach it"
+                              << std::dec << std::endl;
+                }
+            }
         }
         setReturnU32(ctx, sp);
     }
@@ -556,7 +594,7 @@ namespace ps2_syscalls
         const uint32_t heapBase = (heapBaseRaw + 0xFu) & ~0xFu;
 
         // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM".
-        static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
+        const uint32_t kDefaultGuestHeapEnd = defaultGuestHeapEnd();
         uint32_t heapLimit = kDefaultGuestHeapEnd;
 
         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
@@ -596,7 +634,7 @@ namespace ps2_syscalls
     {
         (void)rdram;
 
-        static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
+        const uint32_t kDefaultGuestHeapEnd = defaultGuestHeapEnd();
 
         const uint32_t ret = runtime
                                  ? runtime->guestHeapLimit()
