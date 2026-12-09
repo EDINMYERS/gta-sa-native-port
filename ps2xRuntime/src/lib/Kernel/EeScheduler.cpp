@@ -2,6 +2,7 @@
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
+#include "../ps2_vif1_async.h"
 
 #include <algorithm>
 #include <array>
@@ -2456,6 +2457,9 @@ void EeScheduler::processEvent(const EeEvent &event)
         requestStop();
         break;
     case EeEventType::VBlankStart:
+        // PS2X_VU1_ASYNC: VIF1/VU1 work kicked before this VBlank reaches the GS before the tick moves (the GS
+        // thread captures the frame at the first command after the tick changes).
+        ps2vif1async::sync(&m_runtime.memory(), ps2vif1async::Reason::VBlank);
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
