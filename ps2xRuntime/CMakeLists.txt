@@ -384,6 +384,7 @@ add_library(ps2_runtime STATIC
     src/lib/gs/ps2_gs_memory.cpp
     src/lib/gs/gs_frontend.cpp
     src/lib/gs/gs_cpu_backend.cpp
+    src/lib/gs/gs_gpu_backend.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_ipu.cpp
@@ -574,7 +575,7 @@ set(PS2X_MC0_DOCUMENTS_SUBDIR "GTA San Andreas User Files/PS2" CACHE STRING
 set_source_files_properties(src/lib/ps2_mc_root.cpp PROPERTIES
     COMPILE_DEFINITIONS "PS2X_MC0_DOCUMENTS_SUBDIR=\"${PS2X_MC0_DOCUMENTS_SUBDIR}\"")
 if(WIN32)
-    target_link_libraries(ps2_runtime PUBLIC shell32 ole32)
+    target_link_libraries(ps2_runtime PUBLIC shell32 ole32 opengl32)
 endif()
 target_link_libraries(ps2EntryRunner
     PRIVATE
