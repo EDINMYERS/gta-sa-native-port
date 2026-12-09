@@ -31,6 +31,8 @@
 #include <functional>
 #include <vector>
 
+struct GSRegisters;
+
 namespace ps2vif1async
 {
     enum class Reason : uint32_t
@@ -78,4 +80,23 @@ namespace ps2vif1async
     bool onWorker();
     // Drains and stops the owner's worker.
     void shutdown(const void *owner);
+
+    // ---- PS2X_VU1_ASYNC_VBLANK=lag (default: full drain at VBlank) -----------------------------------
+    // With lag the EE no longer waits for the whole queue at VBlank start; the worker may run up to one frame
+    // behind. What VBlank needed from the drained state is the GS backend's frame capture, which pairs VRAM
+    // with the display registers at the first GS command after the vsync tick moves. Under lag the backend
+    // reads a shadow GSRegisters instead of the live one: its vsync tick moves (VBlank marker) and its display
+    // registers change (EE writes to PMODE..BGCOLOR) in GS-stream order, so every capture is taken at the
+    // same stream position with the same display registers as with a full drain; the host shows the newest
+    // complete capture (one frame of display latency). CSR/IMR/SIGLBLID/BUSDIR, VIF1/GIF registers, VU1
+    // memory and PATH3 stay full sync points, so FINISH/SIGNAL and interrupt timing are unchanged.
+    bool displayLag();
+    void setVBlankLagOverride(int value); // tests: 1 lag, 0 drain, -1 environment
+    // Display registers the GS backend should read (the shadow under lag, else real).
+    const GSRegisters *displayRegisters(const void *owner, GSRegisters *real);
+    // After an EE write to a display register (lag only): the shadow takes the new values in stream order.
+    void mirrorDisplayRegisters(const void *owner, const GSRegisters &real);
+    // VBlank start, before the tick moves to `tick`: full drain, or (lag) wait for the previous frame's
+    // marker and queue this one.
+    void onVBlank(const void *owner, uint64_t tick);
 }

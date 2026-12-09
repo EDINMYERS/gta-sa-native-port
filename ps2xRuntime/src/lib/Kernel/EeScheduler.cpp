@@ -2459,7 +2459,8 @@ void EeScheduler::processEvent(const EeEvent &event)
     case EeEventType::VBlankStart:
         // PS2X_VU1_ASYNC: VIF1/VU1 work kicked before this VBlank reaches the GS before the tick moves (the GS
         // thread captures the frame at the first command after the tick changes).
-        ps2vif1async::sync(&m_runtime.memory(), ps2vif1async::Reason::VBlank);
+        // PS2X_VU1_ASYNC_VBLANK=lag only waits for the previous frame and queues a marker instead.
+        ps2vif1async::onVBlank(&m_runtime.memory(), m_vsyncTick + 1u);
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)

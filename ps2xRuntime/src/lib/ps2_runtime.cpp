@@ -2823,7 +2823,8 @@ void PS2Runtime::run()
         {
             auto backend = std::make_unique<GSCpuBackend>();
             backend->SetAsync(true);
-            backend->SetDisplayRegisters(&m_memory.gs());
+            // PS2X_VU1_ASYNC_VBLANK=lag: the backend follows the display registers in GS-stream order (a shadow).
+            backend->SetDisplayRegisters(ps2vif1async::displayRegisters(&m_memory, &m_memory.gs()));
             m_gs.setRasterBackend(std::move(backend));
         }
     }

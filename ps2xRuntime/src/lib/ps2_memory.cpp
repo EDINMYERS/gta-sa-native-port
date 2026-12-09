@@ -43,6 +43,17 @@ namespace
         return Ps2AddressInRange(addr, PS2_GS_PRIV_REG_BASE, PS2_GS_PRIV_REG_SIZE);
     }
 
+    // PS2X_VU1_ASYNC: GS privileged registers are worker state (CSR FINISH/SIGNAL, SIGLBLID, ...). Under
+    // PS2X_VU1_ASYNC_VBLANK=lag the display registers (PMODE..BGCOLOR, below CSR) are not: the EE owns them and
+    // the GS backend reads a shadow that follows them in stream order.
+    inline void syncGsPrivRegister(const void *owner, uint32_t address)
+    {
+        const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        if (regOff < 0x1000u && ps2vif1async::displayLag())
+            return;
+        ps2vif1async::sync(owner, ps2vif1async::Reason::GsPrivRegister);
+    }
+
     inline bool isIoRegister(uint32_t addr)
     {
         return Ps2AddressInRange(addr, PS2_IO_BASE, PS2_IO_SIZE);
@@ -772,7 +783,7 @@ uint32_t PS2Memory::read32(uint32_t address)
 
     if (isGsPrivReg(address))
     {
-        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
+        syncGsPrivRegister(this, address);
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -821,7 +832,7 @@ uint64_t PS2Memory::read64(uint32_t address)
 
     if (isGsPrivReg(address))
     {
-        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
+        syncGsPrivRegister(this, address);
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -999,7 +1010,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
-        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
+        syncGsPrivRegister(this, address);
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -1013,6 +1024,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
             uint64_t mask = 0xFFFFFFFFULL << (off * 8);
             uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
             *reg = newVal;
+            ps2vif1async::mirrorDisplayRegisters(this, gs_regs);
         }
         return;
     }
@@ -1060,7 +1072,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
 
     if (isGsPrivReg(address))
     {
-        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
+        syncGsPrivRegister(this, address);
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -1071,6 +1083,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
             *reg = value;
+            ps2vif1async::mirrorDisplayRegisters(this, gs_regs);
         }
         return;
     }
@@ -1216,7 +1229,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
-        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
+        syncGsPrivRegister(this, address);
         // NB: unreachable from write8/16/32/64 today since those all funnel IO
         // register writes through addresses in PS2_IO_BASE's range, which is
         // disjoint from PS2_GS_PRIV_REG_BASE; kept correct for direct callers.
@@ -2929,7 +2942,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
 
     if (isGsPrivReg(address))
     {
-        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
+        syncGsPrivRegister(this, address);
         // NB: unreachable from read8/16/32/64 today, same reasoning as the write
         // path above; kept correct for direct callers.
         const uint32_t off = address & 7u;

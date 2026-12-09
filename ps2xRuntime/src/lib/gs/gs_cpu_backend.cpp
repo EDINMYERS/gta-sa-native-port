@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_cpu_backend.h"
+#include "../ps2_vif1_async.h"
 #include "ThreadNaming.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
@@ -4948,6 +4949,10 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
         behind = m_queueCompleted < m_queueSubmitted;
+        // PS2X_VU1_ASYNC_VBLANK=lag: the display registers are a shadow whose tick trails the live one while the
+        // VIF1/VU1 worker is a frame behind; live memory is not the vblank state then either.
+        if (ps2vif1async::displayLag() && m_displayRegs && m_displayRegs->vsyncTick.load(std::memory_order_acquire) < request.vsyncTick)
+            behind = true;
     }
     bool captured = false;
     {

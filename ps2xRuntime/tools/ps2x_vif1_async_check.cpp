@@ -1,6 +1,6 @@
 // ps2x_vif1_async_check: A/B check of PS2X_VU1_ASYNC on a captured VU1 workload.
 //
-//   ps2x_vif1_async_check <vu1CaptureDir> [--limit N] [--ee-us U] [--iters N] [--no-gs] [--engine ref|trace|fast]
+//   ps2x_vif1_async_check <vu1CaptureDir> [--limit N] [--ee-us U] [--iters N] [--no-gs] [--vblank-every K] [--ee-first] [--no-sync-points] [--engine ref|trace|fast]
 //
 // Every record of a PS2X_VU1_CAPTURE directory becomes one VIF1 DMA kick (normal mode, from RDRAM) holding
 // MPG (when the microprogram changes), BASE/OFFSET/ITOP, UNPACK of the record's VU data memory and MSCAL or
@@ -10,6 +10,9 @@
 //   - the GIF packet stream the arbiter hands to the GS (bytes, PATH id and order),
 //   - VU1 data memory and VU1 registers at the end,
 //   - GS local memory after a FINISH (the CPU rasteriser output),
+// Every --vblank-every kicks (default 100) it raises a VBlank as EeScheduler does (ps2vif1async::onVBlank, tick,
+// then a DISPFB1 flip) and records, in the stream, where the GS backend would capture the frame and with which
+// display registers. Modes: sync, async 1/2, each with the full VBlank drain and with PS2X_VU1_ASYNC_VBLANK=lag.
 // and reports wall time. Modes: 0 sync, 1 one worker, 2 VIF1/VU1 + GS stages. --ee-us simulates EE work between kicks (busy-wait), which is what async overlaps.
 // Packets also go into a real GS frontend + CPU rasteriser unless --no-gs.
 
@@ -127,7 +130,11 @@ namespace
         std::vector<uint8_t> vram; // GS local memory after FINISH (empty with --no-gs)
         double ms = 0.0;
         uint64_t packets = 0;
+        uint64_t captures = 0;
     };
+
+    bool g_eeFirst = false;
+    bool g_noSyncPoints = false;
 
     void spinUs(double us)
     {
@@ -139,9 +146,11 @@ namespace
         }
     }
 
-    Outcome runOnce(int asyncMode, const std::vector<std::vector<uint8_t>> &kicks, double eeUs, bool useGs)
+    Outcome runOnce(int asyncMode, bool lag, const std::vector<std::vector<uint8_t>> &kicks, double eeUs, bool useGs,
+                    uint32_t vblankEvery)
     {
         ps2vif1async::setEnabledOverride(asyncMode);
+        ps2vif1async::setVBlankLagOverride(lag ? 1 : 0);
         Outcome out;
         auto mem = std::make_unique<PS2Memory>();
         if (!mem->initialize())
@@ -152,8 +161,23 @@ namespace
         auto gs = std::make_unique<GS>();
         gs->init(mem->getGSVRAM(), static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &mem->gs());
         auto vu1 = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
+        // What the GS backend would read for its frame capture (shadow under lag, else live registers).
+        const GSRegisters *displayRegs = nullptr;
+        uint64_t seenTick = 0u;
         GifArbiter arbiter([&](const uint8_t *data, uint32_t size)
                            {
+                               // A capture happens at the first GS command after the backend-visible tick moved: record
+                               // the stream position, tick and display registers it would use.
+                               const uint64_t tick = displayRegs->vsyncTick.load();
+                               if (tick != seenTick)
+                               {
+                                   seenTick = tick;
+                                   const uint64_t cap[4] = {~0ull, tick, displayRegs->dispfb1, displayRegs->pmode};
+                                   const size_t c = out.stream.size();
+                                   out.stream.resize(c + sizeof(cap));
+                                   std::memcpy(out.stream.data() + c, cap, sizeof(cap));
+                                   ++out.captures;
+                               }
                                const size_t o = out.stream.size();
                                out.stream.resize(o + 5u + size);
                                out.stream[o] = g_ps2GifCurrentPath;
@@ -163,6 +187,7 @@ namespace
                                if (useGs)
                                    gs->processGIFPacket(data, size); });
         mem->setGifArbiter(&arbiter);
+        displayRegs = ps2vif1async::displayRegisters(mem.get(), &mem->gs());
         ps2vif1async::setFbrstProvider(mem.get(), []() -> uint32_t { return 0u; });
         auto run = [&](bool resume, uint32_t pc, uint32_t top, uint32_t itop)
         {
@@ -192,6 +217,9 @@ namespace
         uint32_t ring = 0u;
         for (size_t i = 0; i < kicks.size(); ++i)
         {
+            // --ee-first: each frame does its EE work (game logic) first and kicks its packets after it.
+            if (g_eeFirst && vblankEvery != 0u && (i % vblankEvery) == 0u)
+                spinUs(eeUs * vblankEvery);
             const std::vector<uint8_t> &k = kicks[i];
             // Kicks rotate through a 16 MB ring, as RW's packet buffers do; async snapshots the bytes at kick.
             if (ring + k.size() > (16u << 20))
@@ -201,15 +229,24 @@ namespace
             mem->writeIORegister(0x10009020u, static_cast<uint32_t>(k.size() / 16u)); // QWC
             mem->writeIORegister(0x10009000u, 0x101u);                              // CHCR: from memory, normal, STR
             ring += static_cast<uint32_t>((k.size() + 127u) & ~127u);
-            if ((i % 16u) == 15u)
+            if (!g_noSyncPoints && (i % 16u) == 15u)
             {
                 mem->writeIORegister(0x1000A010u, kGifAddr);
                 mem->writeIORegister(0x1000A020u, static_cast<uint32_t>(sizeof(path3) / 16u));
                 mem->writeIORegister(0x1000A000u, 0x101u);
             }
-            if ((i % 8u) == 7u)
+            if (!g_noSyncPoints && (i % 8u) == 7u)
                 (void)mem->read32(0x10003C00u); // VIF1_STAT
-            spinUs(eeUs);
+            if (!g_eeFirst)
+                spinUs(eeUs);
+            if (vblankEvery != 0u && (i % vblankEvery) == vblankEvery - 1u)
+            {
+                // As EeScheduler at VBlankStart, then the game flips DISPFB1 (a GS privileged register write).
+                const uint64_t tick = mem->gs().vsyncTick.load() + 1u;
+                ps2vif1async::onVBlank(mem.get(), tick);
+                mem->gs().vsyncTick.store(tick);
+                mem->write64(0x12000070u, (tick & 1u) ? 0x0000000000002800ull : 0x0000000000000000ull);
+            }
         }
         (void)mem->read32(0x10003C00u); // final sync point
         out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -225,6 +262,7 @@ namespace
         std::memcpy(out.vuRegs.data() + sizeof(st.vf), &st.vi, sizeof(st.vi));
         ps2vif1async::shutdown(mem.get());
         ps2vif1async::setEnabledOverride(-1);
+        ps2vif1async::setVBlankLagOverride(-1);
         return out;
     }
 }
@@ -233,7 +271,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <vu1CaptureDir> [--limit N] [--ee-us U] [--iters N] [--no-gs] [--engine ref|trace|fast]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <vu1CaptureDir> [--limit N] [--ee-us U] [--iters N] [--no-gs] [--vblank-every K] [--ee-first] [--no-sync-points] [--engine ref|trace|fast]\n", argv[0]);
         return 2;
     }
     const std::filesystem::path dir = argv[1];
@@ -241,6 +279,7 @@ int main(int argc, char **argv)
     double eeUs = 0.0;
     int iters = 3;
     bool useGs = true;
+    uint32_t vblankEvery = 100u;
     for (int i = 2; i < argc; ++i)
     {
         const std::string a = argv[i];
@@ -250,6 +289,12 @@ int main(int argc, char **argv)
             eeUs = std::strtod(argv[++i], nullptr);
         else if (a == "--iters" && i + 1 < argc)
             iters = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--vblank-every" && i + 1 < argc)
+            vblankEvery = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        else if (a == "--no-sync-points")
+            g_noSyncPoints = true; // no PATH3 kicks or VIF1_STAT reads (the game showed none waiting)
+        else if (a == "--ee-first")
+            g_eeFirst = true;
         else if (a == "--no-gs")
             useGs = false;
         else if (a == "--engine" && i + 1 < argc)
@@ -287,37 +332,47 @@ int main(int argc, char **argv)
                 kickBytes / 1048576.0, eeUs, useGs ? 1 : 0, iters);
 
     bool identical = true;
-    const char *names[3] = {"sync", "async1", "async2"};
-    std::vector<double> ms[3];
+    struct Mode
+    {
+        const char *name;
+        int async;
+        bool lag;
+    };
+    const Mode modes[] = {{"sync", 0, false}, {"a1", 1, false}, {"a1lag", 1, true}, {"a2", 2, false}, {"a2lag", 2, true}};
+    constexpr int kModes = static_cast<int>(sizeof(modes) / sizeof(modes[0]));
+    std::vector<double> ms[kModes];
     Outcome ref;
     for (int it = 0; it < iters; ++it)
     {
-        Outcome o[3];
-        for (int m = 0; m < 3; ++m)
-            o[m] = runOnce(m, kicks, eeUs, useGs);
+        Outcome o[kModes];
+        for (int m = 0; m < kModes; ++m)
+            o[m] = runOnce(modes[m].async, modes[m].lag, kicks, eeUs, useGs, vblankEvery);
         if (it == 0)
             ref = o[0];
-        std::printf("iter %d: packets %llu, streamMB %.2f, vramMB %.1f", it, static_cast<unsigned long long>(o[0].packets),
-                    o[0].stream.size() / 1048576.0, o[0].vram.size() / 1048576.0);
-        for (int m = 0; m < 3; ++m)
+        std::printf("iter %d: packets %llu captures %llu streamMB %.2f vramMB %.1f\n", it, static_cast<unsigned long long>(o[0].packets),
+                    static_cast<unsigned long long>(o[0].captures), o[0].stream.size() / 1048576.0, o[0].vram.size() / 1048576.0);
+        for (int m = 0; m < kModes; ++m)
         {
             const bool same = o[m].stream == ref.stream && o[m].vuData == ref.vuData && o[m].vuRegs == ref.vuRegs &&
                               o[m].vram == ref.vram;
             identical = identical && same;
-            std::printf(" | %s %.1f ms stream %s vu %s vram %s", names[m], o[m].ms, o[m].stream == ref.stream ? "same" : "DIFF",
+            std::printf("   %-6s %8.1f ms  stream+captures %s  vu %s  vram %s\n", modes[m].name, o[m].ms,
+                        o[m].stream == ref.stream ? "same" : "DIFF",
                         (o[m].vuData == ref.vuData && o[m].vuRegs == ref.vuRegs) ? "same" : "DIFF",
                         o[m].vram == ref.vram ? "same" : "DIFF");
             ms[m].push_back(o[m].ms);
         }
-        std::printf("\n");
     }
-    double med[3];
-    for (int m = 0; m < 3; ++m)
+    std::printf("median:");
+    double med0 = 0.0;
+    for (int m = 0; m < kModes; ++m)
     {
         std::sort(ms[m].begin(), ms[m].end());
-        med[m] = ms[m][ms[m].size() / 2];
+        const double med = ms[m][ms[m].size() / 2];
+        if (m == 0)
+            med0 = med;
+        std::printf(" %s %.1f ms (%.2fx)", modes[m].name, med, med0 / med);
     }
-    std::printf("median: sync %.1f ms, async1 %.1f ms (%.2fx), async2 %.1f ms (%.2fx); GIF stream + GS VRAM %s\n", med[0],
-                med[1], med[0] / med[1], med[2], med[0] / med[2], identical ? "IDENTICAL" : "DIFFERENT");
+    std::printf("; GIF stream + capture points + GS VRAM %s\n", identical ? "IDENTICAL" : "DIFFERENT");
     return identical ? 0 : 1;
 }
