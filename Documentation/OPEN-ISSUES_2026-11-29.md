@@ -471,3 +471,9 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 4. Image: power-line checker texture; prompts show PS2 buttons (need PC key names).
 5. PC features not started: Settings menu, User Tracks (worktrees empty). Done: Documents saves, Exit Game, no memory-card screens, hot-swap input, Void wheels (wiring needs gameplay test).
 6. Long keyboard play session (missions, driving) with async=2 default.
+
+### NEXT SESSION START HERE (12-09 19:05)
+1. **GPU GS renderer, phase 1 (one Claude agent, branch gta-sa-gsgpu from main 9f1c9a4).** The gsgpu worktree is empty (never started). Scope: `PS2X_GS_BACKEND=gpu` switch, D3D11 (or OpenGL via the existing raylib context) backend fed from the GS stage of vu1async=2; phase 1 = sprites/triangles with flat+gouraud colour, texture upload from GS VRAM (no texture cache yet), alpha blend, ztest, scissor; software path stays default. Validate against the PCSX2 GS dumps (colorfx recorder) + screenshot diff of the airport cutscene. Measure gs_stage_busy (now 87%) and vps (cutscene 39-46, heavy 14-17). Rule: no generated-header changes without a planned full rebuild.
+2. User checks: Enter skips a cutscene; save at a safehouse + load (OI-24).
+3. PC key names in prompts (GXT button glyphs -> PC keys), power-line checker texture.
+4. Strata: give it small routine tasks only (tests/scripts), effort low; it is slow (~10 tok/s).
