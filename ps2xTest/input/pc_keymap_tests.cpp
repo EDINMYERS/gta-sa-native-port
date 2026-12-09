@@ -161,7 +161,8 @@ namespace
         EXPECT_EQ(once({Enter}, c).pressed, btn::Cross);
         EXPECT_EQ(once({Backspace}, c).pressed, btn::Triangle);
         EXPECT_EQ(once({Esc}, c).pressed, btn::Start);
-        EXPECT_EQ(once({W, Space, MouseLeft}, c).pressed, 0);
+        EXPECT_EQ(once({Space}, c).pressed, btn::Cross);        // select / skip a boot movie
+        EXPECT_EQ(once({W, MouseLeft}, c).pressed, 0);
     }
 
     void unknown_is_onfoot()
