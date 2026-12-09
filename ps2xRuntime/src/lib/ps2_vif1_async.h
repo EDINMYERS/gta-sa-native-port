@@ -21,10 +21,15 @@
 //   - PS2Memory teardown.
 // Waiting on the worker from the worker itself is a no-op (reentrant GS callbacks cannot deadlock).
 //
+// PS2X_VU1_ASYNC=2 splits the worker into two FIFO stages: VIF1 + VU1 + PATH ordering (arbiter queue, PATH3
+// grants) on the first, the GS frontend / CPU backend submission on the second. Every sync point waits for
+// both stages, so the EE sees the same state as with one worker.
+//
 // PS2X_VU1_ASYNC_STATS=1 (or PS2X_EE_PROFILE=1) prints a [perf:vu1async] line every 5 s: jobs, bytes,
 // worker busy %, EE wait time per sync reason.
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 namespace ps2vif1async
 {
@@ -43,7 +48,9 @@ namespace ps2vif1async
         Count
     };
 
-    // PS2X_VU1_ASYNC=1 (read once). Tests override it: 1 = on, 0 = off, -1 = environment.
+    // PS2X_VU1_ASYNC (read once): 0 off, 1 one worker, 2 two stages (VIF1/VU1 -> GIF/GS). Tests override it
+    // with setEnabledOverride: 0, 1, 2, or -1 = environment.
+    int mode();
     bool enabled();
     void setEnabledOverride(int value);
 
@@ -60,6 +67,11 @@ namespace ps2vif1async
     void enqueue(const void *owner, std::function<void()> job, uint64_t bytes, uint32_t fbrst);
     // Waits until every queued job of the owner finished. Cheap when idle; a no-op on the worker itself.
     void sync(const void *owner, Reason reason);
+    // PS2X_VU1_ASYNC=2, on the VIF1/VU1 stage: takes a GIF packet the arbiter releases (with the arbiter's
+    // process function and PATH id) for the GS stage and returns true. Packets reach the GS stage in release
+    // order, one batch per job. Elsewhere returns false and the caller processes the packet itself.
+    bool forwardGifPacket(const std::function<void(const uint8_t *, uint32_t)> *processFn, uint8_t path,
+                          std::vector<uint8_t> &&data);
     // True when the owner has queued or running jobs.
     bool busy(const void *owner);
     // True on any VIF1 async worker thread.

@@ -9,7 +9,8 @@
 // PS2Memory DMA path with async off and on; the tool compares
 //   - the GIF packet stream the arbiter hands to the GS (bytes, PATH id and order),
 //   - VU1 data memory and VU1 registers at the end,
-// and reports wall time. --ee-us simulates EE work between kicks (busy-wait), which is what async overlaps.
+//   - GS local memory after a FINISH (the CPU rasteriser output),
+// and reports wall time. Modes: 0 sync, 1 one worker, 2 VIF1/VU1 + GS stages. --ee-us simulates EE work between kicks (busy-wait), which is what async overlaps.
 // Packets also go into a real GS frontend + CPU rasteriser unless --no-gs.
 
 #include "ps2_runtime.h"
@@ -123,6 +124,7 @@ namespace
         std::vector<uint8_t> stream; // [u8 path][u32 size][bytes]...
         std::vector<uint8_t> vuData;
         std::vector<uint8_t> vuRegs;
+        std::vector<uint8_t> vram; // GS local memory after FINISH (empty with --no-gs)
         double ms = 0.0;
         uint64_t packets = 0;
     };
@@ -137,9 +139,9 @@ namespace
         }
     }
 
-    Outcome runOnce(bool async, const std::vector<std::vector<uint8_t>> &kicks, double eeUs, bool useGs)
+    Outcome runOnce(int asyncMode, const std::vector<std::vector<uint8_t>> &kicks, double eeUs, bool useGs)
     {
-        ps2vif1async::setEnabledOverride(async ? 1 : 0);
+        ps2vif1async::setEnabledOverride(asyncMode);
         Outcome out;
         auto mem = std::make_unique<PS2Memory>();
         if (!mem->initialize())
@@ -211,6 +213,11 @@ namespace
         }
         (void)mem->read32(0x10003C00u); // final sync point
         out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (useGs)
+        {
+            gs->writeRegister(GS_REG_FINISH, 0u); // flushes and waits for the rasteriser
+            out.vram.assign(mem->getGSVRAM(), mem->getGSVRAM() + PS2_GS_VRAM_SIZE);
+        }
         out.vuData.assign(mem->getVU1Data(), mem->getVU1Data() + PS2_VU1_DATA_SIZE);
         const VU1State &st = vu1->state();
         out.vuRegs.resize(sizeof(st.vf) + sizeof(st.vi));
@@ -280,29 +287,37 @@ int main(int argc, char **argv)
                 kickBytes / 1048576.0, eeUs, useGs ? 1 : 0, iters);
 
     bool identical = true;
-    std::vector<double> syncMs, asyncMs;
+    const char *names[3] = {"sync", "async1", "async2"};
+    std::vector<double> ms[3];
     Outcome ref;
     for (int it = 0; it < iters; ++it)
     {
-        Outcome s = runOnce(false, kicks, eeUs, useGs);
-        Outcome a = runOnce(true, kicks, eeUs, useGs);
-        const bool same = s.stream == a.stream && s.vuData == a.vuData && s.vuRegs == a.vuRegs;
-        if (it > 0)
-            identical = identical && s.stream == ref.stream; // deterministic across runs too
-        identical = identical && same;
-        std::printf("iter %d: sync %.1f ms, async %.1f ms, packets %llu/%llu, streamMB %.2f, stream %s, vu data %s, vu regs %s\n",
-                    it, s.ms, a.ms, static_cast<unsigned long long>(s.packets), static_cast<unsigned long long>(a.packets),
-                    s.stream.size() / 1048576.0, s.stream == a.stream ? "identical" : "DIFFERS",
-                    s.vuData == a.vuData ? "identical" : "DIFFERS", s.vuRegs == a.vuRegs ? "identical" : "DIFFERS");
-        syncMs.push_back(s.ms);
-        asyncMs.push_back(a.ms);
+        Outcome o[3];
+        for (int m = 0; m < 3; ++m)
+            o[m] = runOnce(m, kicks, eeUs, useGs);
         if (it == 0)
-            ref = std::move(s);
+            ref = o[0];
+        std::printf("iter %d: packets %llu, streamMB %.2f, vramMB %.1f", it, static_cast<unsigned long long>(o[0].packets),
+                    o[0].stream.size() / 1048576.0, o[0].vram.size() / 1048576.0);
+        for (int m = 0; m < 3; ++m)
+        {
+            const bool same = o[m].stream == ref.stream && o[m].vuData == ref.vuData && o[m].vuRegs == ref.vuRegs &&
+                              o[m].vram == ref.vram;
+            identical = identical && same;
+            std::printf(" | %s %.1f ms stream %s vu %s vram %s", names[m], o[m].ms, o[m].stream == ref.stream ? "same" : "DIFF",
+                        (o[m].vuData == ref.vuData && o[m].vuRegs == ref.vuRegs) ? "same" : "DIFF",
+                        o[m].vram == ref.vram ? "same" : "DIFF");
+            ms[m].push_back(o[m].ms);
+        }
+        std::printf("\n");
     }
-    std::sort(syncMs.begin(), syncMs.end());
-    std::sort(asyncMs.begin(), asyncMs.end());
-    const double sm = syncMs[syncMs.size() / 2], am = asyncMs[asyncMs.size() / 2];
-    std::printf("median: sync %.1f ms, async %.1f ms, speedup %.2fx; GIF stream %s\n", sm, am, am > 0 ? sm / am : 0.0,
-                identical ? "IDENTICAL" : "DIFFERENT");
+    double med[3];
+    for (int m = 0; m < 3; ++m)
+    {
+        std::sort(ms[m].begin(), ms[m].end());
+        med[m] = ms[m][ms[m].size() / 2];
+    }
+    std::printf("median: sync %.1f ms, async1 %.1f ms (%.2fx), async2 %.1f ms (%.2fx); GIF stream + GS VRAM %s\n", med[0],
+                med[1], med[0] / med[1], med[2], med[0] / med[2], identical ? "IDENTICAL" : "DIFFERENT");
     return identical ? 0 : 1;
 }

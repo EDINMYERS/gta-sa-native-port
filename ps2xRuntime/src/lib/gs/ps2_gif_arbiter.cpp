@@ -1,5 +1,6 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "ps2_gif_path3.h"
+#include "../ps2_vif1_async.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -102,6 +103,9 @@ void GifArbiter::drain()
         auto &pkt = m_queue[i];
         if (!pkt.data.empty())
         {
+            // PS2X_VU1_ASYNC=2: on the VIF1/VU1 stage the GS work goes to the GS stage, in this order.
+            if (ps2vif1async::forwardGifPacket(&m_processFn, static_cast<uint8_t>(pkt.pathId), std::move(pkt.data)))
+                continue;
             g_ps2GifCurrentPath = static_cast<uint8_t>(pkt.pathId);
             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
             g_ps2GifCurrentPath = 0u;
