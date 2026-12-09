@@ -131,6 +131,27 @@ namespace
         EXPECT_EQ(p.ry, 0xFF);
     }
 
+    void vehicle_turret_and_extras()
+    {
+        const GameContext c = GameContext::Vehicle;
+        EXPECT_EQ(once({Y}, c).pressed, btn::Right);           // conversation yes
+        EXPECT_EQ(once({N}, c).pressed, btn::Left);            // conversation no
+        EXPECT_EQ(once({V}, c).pressed, btn::Select);          // camera view
+        EXPECT_EQ(once({Home}, c).pressed, btn::Select);       // camera view [extra]
+        EXPECT_EQ(once({Num2Row}, c).pressed, btn::R3);        // sub-missions
+        EXPECT_EQ(once({KpAdd}, c).pressed, btn::R3);          // sub-missions [extra]
+        EXPECT_EQ(once({Insert}, c).pressed, btn::Up);         // radio up
+        EXPECT_EQ(once({Num4Row}, c).pressed, btn::Up);        // radio up [extra]
+        EXPECT_EQ(once({Delete}, c).pressed, btn::Down);       // radio down
+        EXPECT_EQ(once({R}, c).pressed, btn::Down);            // radio down [extra]
+        EXPECT_EQ(once({Enter}, c).pressed, btn::Triangle);    // exit vehicle
+        EXPECT_EQ(once({F}, c).pressed, btn::Triangle);        // exit vehicle [extra]
+        EXPECT_EQ(once({Kp4}, c).pressed, 0);                  // turret left: stick only
+        EXPECT_EQ(once({Kp6}, c).pressed, 0);                  // turret right: stick only
+        EXPECT_EQ(once({Kp2}, c).pressed, 0);                  // turret up: stick only
+        EXPECT_EQ(once({Kp8}, c).pressed, 0);                  // turret down: stick only
+    }
+
     void menu_keys()
     {
         const GameContext c = GameContext::Menu;
@@ -222,7 +243,7 @@ namespace
 
     const Test kTests[] = {
         {"onfoot_buttons", onfoot_buttons}, {"onfoot_sticks", onfoot_sticks}, {"walk_modifier", walk_modifier},
-        {"vehicle_buttons", vehicle_buttons}, {"menu_keys", menu_keys}, {"unknown_is_onfoot", unknown_is_onfoot},
+        {"vehicle_buttons", vehicle_buttons}, {"vehicle_turret_and_extras", vehicle_turret_and_extras}, {"menu_keys", menu_keys}, {"unknown_is_onfoot", unknown_is_onfoot},
         {"wheel_pulse_onfoot", wheel_pulse_onfoot}, {"wheel_zoom_and_vehicle", wheel_zoom_and_vehicle},
         {"wheel_queue_cap", wheel_queue_cap}, {"tables_sane", tables_sane},
     };
