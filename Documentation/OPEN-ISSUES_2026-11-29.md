@@ -477,3 +477,8 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 2. User checks: Enter skips a cutscene; save at a safehouse + load (OI-24).
 3. PC key names in prompts (GXT button glyphs -> PC keys), power-line checker texture.
 4. Strata: give it small routine tasks only (tests/scripts), effort low; it is slow (~10 tok/s).
+
+### 12-09 19:20 PC key prompts: findings (task ready)
+- AMERICAN.GXT (PS2) marks pad buttons with glyph tokens: ~X~ Cross 67, ~T~ Triangle 88, ~o~ Circle 43, ~q~ Square 31, ~K~ 36 / ~J~ 32 (shoulders), ~A~ 23, plus a few ~k~. Colour/format tokens (~z~ ~s~ ~r~ ~h~ ~n~ ~y~ ~w~ ~b~) are not buttons.
+- Plan: hook the PS2 CFont token parser (find it: the code that compares the char after '~' against 'X','T','o','q','K','J'...), and when PC keys are on (pcKeysEnabled) print the PC key name instead of the glyph, chosen by the current GameContext with the same table as pc_keymap (Cross: on foot Space, vehicle W; Triangle: F/Enter; Circle: on foot LMB/fire, vehicle LAlt; Square: on foot LShift jump, vehicle S...). Verify each against the PC GXT wording (~k~~PED_SPRINT~ etc.). Glue-only (new gta_sa_prompts.inc), no runtime header change.
+- 19:20: GPU renderer phase 1 agent running on gta-sa-gsgpu2 (worktree PS2Recomp-wt\gsgpu2).
