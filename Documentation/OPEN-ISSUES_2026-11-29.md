@@ -482,3 +482,9 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 - AMERICAN.GXT (PS2) marks pad buttons with glyph tokens: ~X~ Cross 67, ~T~ Triangle 88, ~o~ Circle 43, ~q~ Square 31, ~K~ 36 / ~J~ 32 (shoulders), ~A~ 23, plus a few ~k~. Colour/format tokens (~z~ ~s~ ~r~ ~h~ ~n~ ~y~ ~w~ ~b~) are not buttons.
 - Plan: hook the PS2 CFont token parser (find it: the code that compares the char after '~' against 'X','T','o','q','K','J'...), and when PC keys are on (pcKeysEnabled) print the PC key name instead of the glyph, chosen by the current GameContext with the same table as pc_keymap (Cross: on foot Space, vehicle W; Triangle: F/Enter; Circle: on foot LMB/fire, vehicle LAlt; Square: on foot LShift jump, vehicle S...). Verify each against the PC GXT wording (~k~~PED_SPRINT~ etc.). Glue-only (new gta_sa_prompts.inc), no runtime header change.
 - 19:20: GPU renderer phase 1 agent running on gta-sa-gsgpu2 (worktree PS2Recomp-wt\gsgpu2).
+
+### 12-09 19:35 user play session (log 19-12-43, 10+ min, keyboard + PS4 DualShock 4 over USB)
+- User: "looks perfect almost with no visual bugs"; flaws = low fps + choppy audio.
+- vps: street 12-18, interiors/cutscenes 30-35, menu 60. audio_rate 17-21k/s vs 48k needed -> 385 underruns: audio cuts are a direct consequence of guest speed (SPU2 output tracks guest time). Fix = speed (GPU renderer); time-stretch stopgap rejected.
+- Errors: 0 crashes / 0 missing targets / 0 heap errors. sceCdSearchFile \AUDIO\SFX\*03.PAK not found = benign (game counts the 01/02 duplicate copies). OI-14 invalid code region x8 (cosmetic), OI-13 IOPAudio slot busy x2.
+- PS4 controller: detected (Windows "Wireless Controller"), plays with PS2 layout via raylib/GLFW; no rumble unless DS4Windows (XInput). Hot-swap ok.
