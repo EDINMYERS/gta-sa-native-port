@@ -395,6 +395,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_mc_root.cpp
     src/lib/ps2_runtime.cpp
     src/lib/ps2_vif1_interpreter.cpp
+    src/lib/ps2_vif1_async.cpp
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
@@ -554,6 +555,10 @@ if(PS2X_BUILD_VU1_REPLAY AND NOT PS2X_IS_ANDROID AND NOT CMAKE_SYSTEM_NAME STREQ
     target_include_directories(ps2x_vu1_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib)
     target_link_libraries(ps2x_vu1_replay PRIVATE ps2_runtime)
     target_compile_features(ps2x_vu1_replay PRIVATE cxx_std_20)
+    add_executable(ps2x_vif1_async_check tools/ps2x_vif1_async_check.cpp)
+    target_include_directories(ps2x_vif1_async_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib)
+    target_link_libraries(ps2x_vif1_async_check PRIVATE ps2_runtime)
+    target_compile_features(ps2x_vif1_async_check PRIVATE cxx_std_20)
 
     # VU1 AOT generator: replays captures through the trace engine and emits the hot blocks as C++.
     add_executable(ps2x_vu1_aot tools/ps2x_vu1_aot.cpp)

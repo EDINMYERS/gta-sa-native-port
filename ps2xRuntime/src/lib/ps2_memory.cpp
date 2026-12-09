@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include "gs/ps2_gif_path3.h"
+#include "ps2_vif1_async.h"
 #include <atomic>
 #include <cstring>
 #include <limits>
@@ -259,6 +260,7 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
+    ps2vif1async::shutdown(this);
     if (m_rdram)
     {
         delete[] m_rdram;
@@ -557,6 +559,9 @@ uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offs
 
 const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit) const
 {
+    // PS2X_VU1_ASYNC: VU1 micro/data memory belongs to the VIF1 worker until it is idle.
+    if (physAddr >= PS2_VU1_CODE_BASE && physAddr < PS2_VU1_DATA_BASE + PS2_VU1_DATA_SIZE)
+        ps2vif1async::sync(this, ps2vif1async::Reason::Vu1Memory);
     auto mapRange = [&](uint32_t base, uint32_t rangeSize, const uint8_t *ptr) -> const uint8_t *
     {
         if (!ptr || physAddr < base)
@@ -767,6 +772,7 @@ uint32_t PS2Memory::read32(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -815,6 +821,7 @@ uint64_t PS2Memory::read64(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -992,6 +999,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
+        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -1052,6 +1060,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
 
     if (isGsPrivReg(address))
     {
+        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -1118,6 +1127,7 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     }
     if (!scratch && physAddr == 0x10005000u) // VIF1_FIFO
     {
+        ps2vif1async::sync(this, ps2vif1async::Reason::VifFifo);
         alignas(16) uint8_t fifoData[16];
         _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
         processVIF1Data(fifoData, sizeof(fifoData));
@@ -1206,6 +1216,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
+        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
         // NB: unreachable from write8/16/32/64 today since those all funnel IO
         // register writes through addresses in PS2_IO_BASE's range, which is
         // disjoint from PS2_GS_PRIV_REG_BASE; kept correct for direct callers.
@@ -1229,6 +1240,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     {
         m_ipu.writeRegister(address, value);
         return true;
+    }
+
+    if ((address >= 0x10003000u && address < 0x10003800u) || (address >= 0x10003C00u && address < 0x10004000u))
+    {
+        // GIF registers (GIF_CTRL reset, ...) and VIF1 registers (FBRST, MARK, ...) are worker state.
+        ps2vif1async::sync(this, address >= 0x10003C00u ? ps2vif1async::Reason::VifRegister
+                                                         : ps2vif1async::Reason::GifRegister);
     }
 
     if (address == 0x1000E010u)
@@ -2190,6 +2208,9 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
 void PS2Memory::processPendingTransfers()
 {
     const bool hadGif = !m_pendingGifTransfers.empty();
+    // PS2X_VU1_ASYNC: PATH3 (and GIF_STAT / the PATH3 mask it reads) waits for the VIF1 work queued before it.
+    if (hadGif)
+        ps2vif1async::sync(this, ps2vif1async::Reason::GifDma);
     uint32_t observedGifQwc = 0u;
     for (const auto &transfer : m_pendingGifTransfers)
     {
@@ -2329,6 +2350,73 @@ void PS2Memory::processPendingTransfers()
     m_pendingVif0Transfers.clear();
 
     const bool hadVif1 = !m_pendingVif1Transfers.empty();
+    bool vif1Queued = false;
+    if (hadVif1 && ps2vif1async::enabled())
+    {
+        // PS2X_VU1_ASYNC: snapshot the transfer (the chain walk already copied it; a normal-mode transfer is
+        // copied here, split exactly as the synchronous loop below splits it) and run it on the VIF1 worker.
+        // The channel still completes below, now. VU1 D/T bits (FBRST.DE1/TE1) report back into the EE's
+        // VPU_STAT, so with either enabled the transfer runs synchronously instead.
+        const uint32_t fbrst = ps2vif1async::readFbrst(this);
+        if ((fbrst & 0x0C00u) == 0u)
+        {
+            std::vector<std::vector<uint8_t>> pieces;
+            uint64_t queuedBytes = 0u;
+            for (auto &p : m_pendingVif1Transfers)
+            {
+                if (!p.chainData.empty())
+                {
+                    queuedBytes += p.chainData.size();
+                    pieces.push_back(std::move(p.chainData));
+                    continue;
+                }
+                if (p.qwc == 0u)
+                    continue;
+                uint32_t srcPhys = 0;
+                const uint64_t bytes64 = static_cast<uint64_t>(p.qwc) * 16ull;
+                uint32_t bytesLeft = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
+                try
+                {
+                    srcPhys = translateAddress(p.srcAddr);
+                }
+                catch (const std::exception &)
+                {
+                    continue;
+                }
+                const uint8_t *base = p.fromScratchpad ? m_scratchpad : m_rdram;
+                const uint32_t limit = p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+                while (bytesLeft > 0)
+                {
+                    if (srcPhys >= limit)
+                        srcPhys = 0;
+                    uint32_t chunk = bytesLeft;
+                    if (srcPhys + chunk > limit)
+                        chunk = limit - srcPhys;
+                    if (chunk == 0)
+                        break;
+                    pieces.emplace_back(base + srcPhys, base + srcPhys + chunk);
+                    queuedBytes += chunk;
+                    bytesLeft -= chunk;
+                    srcPhys += chunk;
+                }
+            }
+            m_pendingVif1Transfers.clear();
+            // GIF packets this call submitted (not drained yet) go out first, from the worker, as they would
+            // after the synchronous VIF1 processing.
+            ps2vif1async::enqueue(this, [this, pieces = std::move(pieces)]()
+                                  {
+                                      for (const auto &piece : pieces)
+                                          processVIF1Data(piece.data(), static_cast<uint32_t>(piece.size()));
+                                      if (m_gifArbiter)
+                                          m_gifArbiter->drain(); },
+                                  queuedBytes, fbrst);
+            vif1Queued = true;
+        }
+        else
+        {
+            ps2vif1async::sync(this, ps2vif1async::Reason::DebugBits);
+        }
+    }
     for (auto &p : m_pendingVif1Transfers)
     {
         if (!p.chainData.empty())
@@ -2386,7 +2474,8 @@ void PS2Memory::processPendingTransfers()
     }
     m_pendingVif1Transfers.clear();
 
-    if (m_gifArbiter)
+    // With VIF1 work queued (or still running) the arbiter belongs to the worker, which drains it itself.
+    if (m_gifArbiter && !vif1Queued && (hadGif || !ps2vif1async::busy(this)))
         m_gifArbiter->drain();
 
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
@@ -2535,6 +2624,8 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
+    // PATH3 goes to the GS after everything VIF1 already queued (and reads the PATH3 mask state).
+    ps2vif1async::sync(this, ps2vif1async::Reason::GifDma);
     if (!m_rdram || !m_gsVRAM || m_path3Masked || !m_path3MaskedFifo.empty())
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
@@ -2731,6 +2822,8 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
+    // PATH3 goes to the GS after everything VIF1 already queued (and reads the PATH3 mask state).
+    ps2vif1async::sync(this, ps2vif1async::Reason::GifDma);
     if (!m_rdram || !m_gsVRAM || m_path3Masked || !m_path3MaskedFifo.empty())
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
@@ -2836,6 +2929,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        ps2vif1async::sync(this, ps2vif1async::Reason::GsPrivRegister);
         // NB: unreachable from read8/16/32/64 today, same reasoning as the write
         // path above; kept correct for direct callers.
         const uint32_t off = address & 7u;
@@ -2861,6 +2955,12 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     if (address == 0x1000E010u || (address >= 0x1000B000u && address < 0x1000B040u))
     {
         serviceIpuDma();
+    }
+
+    if ((address >= 0x10003000u && address < 0x10003800u) || (address >= 0x10003C00u && address < 0x10004000u))
+    {
+        ps2vif1async::sync(this, address >= 0x10003C00u ? ps2vif1async::Reason::VifRegister
+                                                         : ps2vif1async::Reason::GifRegister);
     }
 
     if (address == 0x10003020u) // GIF_STAT
