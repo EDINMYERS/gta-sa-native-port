@@ -68,7 +68,7 @@ foreach ($line in $perfLines) {
     }
 
     if ($line -match 'black_frames=([0-9]+)') {
-        $blackFrames = [int]$matches[1]   # cumulative counter in the log: keep the last value
+        $blackFrames += [int]$matches[1]
     }
 }
 
@@ -95,7 +95,7 @@ if ($vpsStrings.Count -gt 0) {
 }
 
 Write-Output "underruns: total $underruns"
-Write-Output "black_frames: total $blackFrames (cumulative, last sample)"
+Write-Output "black_frames: total $blackFrames"
 
 $eeLines = @($lines | Where-Object { $_ -match '^\[perf:ee\] win=' })   # the profile variant (has kick/vu1/gif)
 if ($eeLines.Count -gt 0) {
