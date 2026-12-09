@@ -4,6 +4,7 @@
 
 #include "ps2_vu1_fast.h"
 #include "ps2_vu1_detail.h"
+#include "ps2_vu1_aot.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/gs/gs_frontend.h"
@@ -49,7 +50,7 @@ namespace ps2vu
             {
                 const char *v = std::getenv("PS2X_VU1_ENGINE");
                 if (!v || !*v)
-                    return Engine::Trace; // 12-03: default after in-game A/B (bit-identical, ~1.85x)
+                    return aotTableSize() > 0u ? Engine::Aot : Engine::Trace; // 12-09: AOT when a generated table is linked (bit-identical on vu1cap_airport, 1.6x vs trace; misses fall back to trace)
                 if (v[0] == 'r' || v[0] == 'R' || v[0] == '0')
                     return Engine::Reference;
                 if (v[0] == 't' || v[0] == 'T' || v[0] == '2')
