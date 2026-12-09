@@ -91,6 +91,8 @@ namespace ps2vif1async
     // complete capture (one frame of display latency). CSR/IMR/SIGLBLID/BUSDIR, VIF1/GIF registers, VU1
     // memory and PATH3 stay full sync points, so FINISH/SIGNAL and interrupt timing are unchanged.
     bool displayLag();
+    // Busy time of the two stages since the last call (needs PS2X_VU1_ASYNC_STATS=1); for tools.
+    void takeBusyNs(uint64_t &vifStageNs, uint64_t &gsStageNs);
     void setVBlankLagOverride(int value); // tests: 1 lag, 0 drain, -1 environment
     // Display registers the GS backend should read (the shadow under lag, else real).
     const GSRegisters *displayRegisters(const void *owner, GSRegisters *real);

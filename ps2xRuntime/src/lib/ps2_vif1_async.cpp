@@ -62,7 +62,19 @@ namespace ps2vif1async
         thread_local bool t_onWorker = false;
         thread_local uint32_t t_jobFbrst = 0u;
         // Set on the VIF1/VU1 stage when a GS stage exists (PS2X_VU1_ASYNC=2).
-        thread_local std::vector<GifForward> *t_forwardBatch = nullptr;
+        class Worker;
+        thread_local Worker *t_stage1 = nullptr;
+
+        // The VIF1/VU1 stage hands GIF work to the GS stage in batches of this many packets or bytes, and at the
+        // end of every job. A game frame can be one VIF1 transfer (one job), so waiting for the end of the job
+        // would run the two stages one after the other.
+        const size_t kBatchPackets = []()
+        {
+            const char *value = std::getenv("PS2X_VU1_ASYNC_BATCH");
+            const unsigned long n = value ? std::strtoul(value, nullptr, 0) : 0ul;
+            return n >= 1ul ? static_cast<size_t>(n) : size_t(16u);
+        }();
+        constexpr uint64_t kBatchBytes = 64u * 1024u;
 
         const char *reasonName(uint32_t r)
         {
@@ -77,6 +89,7 @@ namespace ps2vif1async
             std::atomic<uint64_t> bytes{0};
             std::atomic<uint64_t> busyNs{0};
             std::atomic<uint64_t> gsBusyNs{0};
+            std::atomic<uint64_t> gsBatches{0};
             std::atomic<uint64_t> fullWaits{0};
             std::atomic<uint64_t> fullWaitNs{0};
             std::atomic<uint64_t> syncs[static_cast<uint32_t>(Reason::Count)]{};
@@ -106,6 +119,7 @@ namespace ps2vif1async
             const double seconds = static_cast<double>(now - last) * 1e-9;
             auto take = [](std::atomic<uint64_t> &c) { return c.exchange(0u, std::memory_order_relaxed); };
             const uint64_t jobs = take(s.jobs);
+            const uint64_t gsBatches = take(s.gsBatches);
             const uint64_t bytes = take(s.bytes);
             const uint64_t busy = take(s.busyNs);
             const uint64_t gsBusy = take(s.gsBusyNs);
@@ -113,8 +127,8 @@ namespace ps2vif1async
             const uint64_t fullNs = take(s.fullWaitNs);
             char line[1024];
             int n = std::snprintf(line, sizeof(line),
-                                  "[perf:vu1async] jobs/s=%.0f MB/s=%.1f worker_busy=%.1f%% gs_stage_busy=%.1f%% full_waits/s=%.1f (%.1f%%) syncs(n/s wait/s wait%%):",
-                                  jobs / seconds, bytes / seconds / (1024.0 * 1024.0), busy * 1e-9 / seconds * 100.0, gsBusy * 1e-9 / seconds * 100.0,
+                                  "[perf:vu1async] jobs/s=%.0f gs_batches/s=%.0f MB/s=%.1f worker_busy=%.1f%% gs_stage_busy=%.1f%% full_waits/s=%.1f (%.1f%%) syncs(n/s wait/s wait%%):",
+                                  jobs / seconds, gsBatches / seconds, bytes / seconds / (1024.0 * 1024.0), busy * 1e-9 / seconds * 100.0, gsBusy * 1e-9 / seconds * 100.0,
                                   fullWaits / seconds, fullNs * 1e-9 / seconds * 100.0);
             for (uint32_t r = 0; r < static_cast<uint32_t>(Reason::Count) && n > 0 && n < static_cast<int>(sizeof(line)); ++r)
             {
@@ -173,8 +187,15 @@ namespace ps2vif1async
                 m_ready.notify_one();
                 if (statsEnabled())
                 {
-                    stats().jobs.fetch_add(1u, std::memory_order_relaxed);
-                    stats().bytes.fetch_add(bytes, std::memory_order_relaxed);
+                    if (m_gsStage)
+                    {
+                        stats().gsBatches.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        stats().jobs.fetch_add(1u, std::memory_order_relaxed);
+                        stats().bytes.fetch_add(bytes, std::memory_order_relaxed);
+                    }
                     maybePrintStats();
                 }
             }
@@ -197,6 +218,15 @@ namespace ps2vif1async
                 return m_pending.load(std::memory_order_acquire);
             }
 
+            // VIF1/VU1 stage thread only.
+            void pushForward(GifForward &&f)
+            {
+                m_batchBytes += f.data.size();
+                m_batch.push_back(std::move(f));
+                if (m_batch.size() >= kBatchPackets || m_batchBytes >= kBatchBytes)
+                    forwardBatch();
+            }
+
         private:
             struct Job
             {
@@ -209,7 +239,7 @@ namespace ps2vif1async
             {
                 ThreadNaming::SetCurrentThreadName(m_name);
                 t_onWorker = true;
-                t_forwardBatch = m_next ? &m_batch : nullptr;
+                t_stage1 = m_next ? this : nullptr;
                 std::unique_lock<std::mutex> lock(m_mutex);
                 for (;;)
                 {
@@ -266,6 +296,7 @@ namespace ps2vif1async
                     bytes += f.data.size();
                 auto batch = std::make_shared<std::vector<GifForward>>(std::move(m_batch));
                 m_batch.clear();
+                m_batchBytes = 0u;
                 m_next->enqueue([batch]()
                                 {
                                     for (const GifForward &f : *batch)
@@ -288,6 +319,7 @@ namespace ps2vif1async
             const char *m_name = "";
             bool m_gsStage = false;
             std::vector<GifForward> m_batch; // only touched by this worker's thread
+            uint64_t m_batchBytes = 0u;
             std::thread m_thread;
         };
 
@@ -421,9 +453,9 @@ namespace ps2vif1async
     bool forwardGifPacket(const std::function<void(const uint8_t *, uint32_t)> *processFn, uint8_t path,
                           std::vector<uint8_t> &&data)
     {
-        if (!t_forwardBatch || !processFn)
+        if (!t_stage1 || !processFn)
             return false;
-        t_forwardBatch->push_back(GifForward{processFn, path, std::move(data)});
+        t_stage1->pushForward(GifForward{processFn, path, std::move(data)});
         return true;
     }
 
@@ -543,12 +575,18 @@ namespace ps2vif1async
             }
             enqueue(owner, [fn = std::move(fn)]()
                     {
-                        if (t_forwardBatch)
-                            t_forwardBatch->push_back(GifForward{nullptr, 0u, {}, fn});
+                        if (t_stage1)
+                            t_stage1->pushForward(GifForward{nullptr, 0u, {}, fn});
                         else
                             fn(); },
                     0u, 0u);
         }
+    }
+
+    void takeBusyNs(uint64_t &vifStageNs, uint64_t &gsStageNs)
+    {
+        vifStageNs = stats().busyNs.exchange(0u);
+        gsStageNs = stats().gsBusyNs.exchange(0u);
     }
 
     bool displayLag()
