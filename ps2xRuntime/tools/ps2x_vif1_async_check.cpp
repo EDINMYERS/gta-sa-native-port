@@ -1,6 +1,6 @@
 // ps2x_vif1_async_check: A/B check of PS2X_VU1_ASYNC on a captured VU1 workload.
 //
-//   ps2x_vif1_async_check <vu1CaptureDir> [--limit N] [--ee-us U] [--iters N] [--no-gs] [--vblank-every K] [--ee-first] [--no-sync-points] [--engine ref|trace|fast]
+//   ps2x_vif1_async_check <vu1CaptureDir> [--limit N] [--ee-us U] [--iters N] [--no-gs] [--vblank-every K] [--ee-first] [--no-sync-points] [--kicks-per-job N] [--engine ref|trace|fast]
 //
 // Every record of a PS2X_VU1_CAPTURE directory becomes one VIF1 DMA kick (normal mode, from RDRAM) holding
 // MPG (when the microprogram changes), BASE/OFFSET/ITOP, UNPACK of the record's VU data memory and MSCAL or
@@ -131,6 +131,8 @@ namespace
         double ms = 0.0;
         uint64_t packets = 0;
         uint64_t captures = 0;
+        double vifBusyPct = 0.0; // busy time of the VIF1/VU1 stage (or the single worker) over the run
+        double gsBusyPct = 0.0;  // busy time of the GS stage (async 2)
     };
 
     bool g_eeFirst = false;
@@ -213,6 +215,8 @@ namespace
         constexpr uint32_t kGifAddr = 0x01F00000u;
         std::memcpy(mem->getRDRAM() + kGifAddr, path3, sizeof(path3));
 
+        uint64_t vifNs = 0u, gsNs = 0u;
+        ps2vif1async::takeBusyNs(vifNs, gsNs);
         const auto start = std::chrono::steady_clock::now();
         uint32_t ring = 0u;
         for (size_t i = 0; i < kicks.size(); ++i)
@@ -250,6 +254,9 @@ namespace
         }
         (void)mem->read32(0x10003C00u); // final sync point
         out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        ps2vif1async::takeBusyNs(vifNs, gsNs);
+        out.vifBusyPct = vifNs * 1e-6 / out.ms * 100.0;
+        out.gsBusyPct = gsNs * 1e-6 / out.ms * 100.0;
         if (useGs)
         {
             gs->writeRegister(GS_REG_FINISH, 0u); // flushes and waits for the rasteriser
@@ -271,15 +278,19 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
     {
-        std::fprintf(stderr, "usage: %s <vu1CaptureDir> [--limit N] [--ee-us U] [--iters N] [--no-gs] [--vblank-every K] [--ee-first] [--no-sync-points] [--engine ref|trace|fast]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <vu1CaptureDir> [--limit N] [--ee-us U] [--iters N] [--no-gs] [--vblank-every K] [--ee-first] [--no-sync-points] [--kicks-per-job N] [--engine ref|trace|fast]\n", argv[0]);
         return 2;
     }
     const std::filesystem::path dir = argv[1];
+#ifdef _WIN32
+    _putenv("PS2X_VU1_ASYNC_STATS=1"); // stage busy counters
+#endif
     size_t limit = 2000;
     double eeUs = 0.0;
     int iters = 3;
     bool useGs = true;
     uint32_t vblankEvery = 100u;
+    size_t kicksPerJob = 1u;
     for (int i = 2; i < argc; ++i)
     {
         const std::string a = argv[i];
@@ -293,6 +304,8 @@ int main(int argc, char **argv)
             vblankEvery = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         else if (a == "--no-sync-points")
             g_noSyncPoints = true; // no PATH3 kicks or VIF1_STAT reads (the game showed none waiting)
+        else if (a == "--kicks-per-job" && i + 1 < argc)
+            kicksPerJob = std::max<size_t>(1u, std::strtoull(argv[++i], nullptr, 0));
         else if (a == "--ee-first")
             g_eeFirst = true;
         else if (a == "--no-gs")
@@ -328,6 +341,19 @@ int main(int argc, char **argv)
         kickBytes += kicks.back().size();
         lastHash = r.header.codeHash;
     }
+    if (kicksPerJob > 1u)
+    {
+        // One VIF1 transfer for several kicks, as a game frame that is one DMA chain (one worker job).
+        std::vector<std::vector<uint8_t>> merged;
+        for (size_t i = 0; i < kicks.size(); i += kicksPerJob)
+        {
+            std::vector<uint8_t> job;
+            for (size_t k = i; k < std::min(kicks.size(), i + kicksPerJob); ++k)
+                job.insert(job.end(), kicks[k].begin(), kicks[k].end());
+            merged.push_back(std::move(job));
+        }
+        kicks = std::move(merged);
+    }
     std::printf("records=%zu kicks=%zu kickMB=%.1f ee_us_per_kick=%.0f gs=%d iters=%d\n", records.size(), kicks.size(),
                 kickBytes / 1048576.0, eeUs, useGs ? 1 : 0, iters);
 
@@ -356,7 +382,8 @@ int main(int argc, char **argv)
             const bool same = o[m].stream == ref.stream && o[m].vuData == ref.vuData && o[m].vuRegs == ref.vuRegs &&
                               o[m].vram == ref.vram;
             identical = identical && same;
-            std::printf("   %-6s %8.1f ms  stream+captures %s  vu %s  vram %s\n", modes[m].name, o[m].ms,
+            std::printf("   %-6s %8.1f ms  busy vif/vu1 %5.1f%% gs %5.1f%%  stream+captures %s  vu %s  vram %s\n",
+                        modes[m].name, o[m].ms, o[m].vifBusyPct, o[m].gsBusyPct,
                         o[m].stream == ref.stream ? "same" : "DIFF",
                         (o[m].vuData == ref.vuData && o[m].vuRegs == ref.vuRegs) ? "same" : "DIFF",
                         o[m].vram == ref.vram ? "same" : "DIFF");
