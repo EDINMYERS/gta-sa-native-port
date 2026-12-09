@@ -461,3 +461,13 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 | 24 saves | OPEN: save/load never exercised in game | |
 | 31 IOP stall | fixed | |
 | 32 magenta | fixed (geomcolor) | |
+- Tests after audit (main 9f1c9a4, new tree out\build-test): 538 pass / 25 known fail = baseline. The heap merge had broken 2 tests that hard-coded the old stack layout (SetupThread return, callback stack >= 0x1F00000); updated to the new layout.
+- Enter skips cutscenes: CCutsceneMgr::ms_running 0x66C7F8 -> menu context (Enter/Space = Cross, Esc = Start); log shows context menu during the intro cutscene. Needs a hands-on check by the user.
+
+### WHAT'S LEFT TO FINISH (12-09)
+1. Speed: heavy scenes 12-17 vps (target 60 = full console speed). CPU path is nearly exhausted (async2 +15%, GS threads no gain) -> GPU GS renderer (D3D11/Vulkan) is the main job; also unlocks upscaling and later 60/120 fps.
+2. Audio underruns (~170 per 3 min) while below real speed (OI-10); improves with speed.
+3. Saves (OI-24): save + load never exercised in game -> user test at a save point (Documents\...\mc0).
+4. Image: power-line checker texture; prompts show PS2 buttons (need PC key names).
+5. PC features not started: Settings menu, User Tracks (worktrees empty). Done: Documents saves, Exit Game, no memory-card screens, hot-swap input, Void wheels (wiring needs gameplay test).
+6. Long keyboard play session (missions, driving) with async=2 default.
