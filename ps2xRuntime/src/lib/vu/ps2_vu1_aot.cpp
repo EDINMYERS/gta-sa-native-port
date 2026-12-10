@@ -364,7 +364,7 @@ bool ps2vu::aotEmit(const std::string &dirName, const AotEmitOptions &options, s
                     for (const auto &v : b->variants)
                     {
                         totalRun += v->pairsRun;
-                        if (v->ops.empty() || v->pairsRun < options.minPairs)
+                        if (v->ops.empty() || v->pairsRun < options.minPairs || v->pairs.size() > options.maxBlockPairs)
                             continue;
                         const uint64_t fp = im->aotFingerprint(*b, *v);
                         if (!seen.insert(fp).second)

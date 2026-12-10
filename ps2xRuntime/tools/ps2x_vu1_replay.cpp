@@ -203,6 +203,7 @@ int main(int argc, char **argv)
     bool profile = false; // time per microprogram (code hash, entry pc, MSCAL/MSCNT) for every engine
     std::string pcTraceHash; // --pctrace <code hash prefix|any> <entry pc hex>
     uint32_t pcTraceEntry = 0;
+    uint32_t maxCyclesOverride = 0;
     for (int i = 2; i < argc; ++i)
     {
         const std::string a = argv[i];
@@ -214,6 +215,8 @@ int main(int argc, char **argv)
             limit = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 0));
         else if (a == "--instant-kick")
             ps2vu::setInstantXgkickOverride(1);
+        else if (a == "--max-cycles" && i + 1 < argc) // replay with a different per-run VU budget than captured
+            maxCyclesOverride = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         else if (a == "--verbose")
             verbose = true;
         else if (a == "--profile")
@@ -231,6 +234,9 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "no records\n");
         return 1;
     }
+    if (maxCyclesOverride)
+        for (Record &r : records)
+            r.header.maxCycles = maxCyclesOverride;
     std::map<uint64_t, std::vector<uint8_t>> code;
     for (const Record &r : records)
     {
@@ -261,6 +267,9 @@ int main(int argc, char **argv)
         std::map<uint32_t, uint64_t> hist;
         std::map<uint32_t, uint64_t> ends;
         std::vector<uint8_t> gifOut;
+        const char *seqEnv = std::getenv("PS2X_PCTRACE_SEQ"); // per-cycle issue log of the Nth matching run (1 = first)
+        const size_t seqRun = seqEnv ? static_cast<size_t>(std::strtoul(seqEnv, nullptr, 0)) : 0u;
+        const bool seqDump = seqRun != 0u;
         size_t matched = 0;
         for (const Record &r : records)
         {
@@ -297,6 +306,8 @@ int main(int argc, char **argv)
                 fv.run(st, mem.getVU1Code(), r.header.codeSize, mem.getVU1Data(), r.header.dataSize, gs, &mem, 1u, false, rc);
                 if (rc.pairs)
                     ++hist[pc];
+                if (seqDump && matched == seqRun)
+                    std::printf("seq %5u %s %04x mac %04x vi05 %d vi06 %d\n", step, rc.pairs ? "issue" : "stall", pc, st.mac & 0xFFFFu, st.vi[5], st.vi[6]);
                 if (rc.programEnded)
                 {
                     ++ends[pc];
@@ -459,6 +470,21 @@ int main(int argc, char **argv)
                                     static_cast<unsigned long long>(records[i].header.codeHash),
                                     a.dataHash != b.dataHash ? ("qword " + std::to_string(firstData / 16u)).c_str() : "ok",
                                     regs.empty() ? "ok" : regs.c_str(), a.gif.size(), b.gif.size(), a.gif == b.gif ? "" : " (differ)");
+                        // The first few differing qwords (input, reference, other engine).
+                        int shown = 0;
+                        for (size_t q = firstData / 16u; q * 16u < a.data.size() && shown < 4; ++q)
+                        {
+                            if (std::memcmp(a.data.data() + q * 16u, b.data.data() + q * 16u, 16) == 0)
+                                continue;
+                            ++shown;
+                            uint32_t in[4], ra[4], rb[4];
+                            std::memcpy(in, records[i].data.data() + q * 16u, 16);
+                            std::memcpy(ra, a.data.data() + q * 16u, 16);
+                            std::memcpy(rb, b.data.data() + q * 16u, 16);
+                            std::printf("    qword %4zu in %08x %08x %08x %08x | %s %08x %08x %08x %08x | %s %08x %08x %08x %08x\n", q,
+                                        in[0], in[1], in[2], in[3], engines[0].name, ra[0], ra[1], ra[2], ra[3], engines[e].name,
+                                        rb[0], rb[1], rb[2], rb[3]);
+                        }
                     }
                     ++mismatches;
                 }

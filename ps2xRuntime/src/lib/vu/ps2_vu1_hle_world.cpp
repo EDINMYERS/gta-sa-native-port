@@ -21,6 +21,9 @@ namespace hle
     namespace
     {
         constexpr uint32_t kCodeEnd = 0x2648u;
+        // WIP: the native strip cull below matches the reference on airport (3000/3000) but not on 8 cutscene2
+        // runs (it reports "all culled" where the reference does not), so it stays off until that is found.
+        constexpr bool kStripCullNative = false;
 
         VU_INLINE __m128 vfReg(const Ctx &ctx, uint32_t r) { return _mm_loadu_ps(ctx.s.vf[r]); }
 
@@ -45,6 +48,122 @@ namespace hle
                 ctx.store(q + 1, uv, 0x3u);
                 ctx.store(q + 2, vmin(col, vf04), 0xFu);
             }
+        }
+
+        // 0x5f0 - 0x7b8: back-face cull of a triangle strip. Each triangle's facing is the sign of
+        // dot(cross(...), v) on the vertices transformed by the matrix columns built from vf28-31; the sign is read
+        // with FMAND (MAC z sign, 0x20) of the MADDY.z into vf00, which the engine shows to the FMAND 2 pairs
+        // into the next half-iteration (the only FMAC in between, OPMULA, is not committed yet: the stall before
+        // it is register-only, so the timing is the same every time). Culled triangles get 0x8000 or-ed into
+        // the 16-bit w of their last vertex (ISW.w). Returns false when every triangle was culled (vi02 != 0).
+        struct StripCull
+        {
+            __m128 c0, c1, c2, accBase; // matrix columns (vf01, vf03, vf04 xyz) and ACC = vf05 * 1
+            __m128 vf06;
+
+            VU_INLINE __m128 xform(__m128 v) const
+            {
+                __m128 a = fmac<AR_MADD>(c0, bc(v, 0), accBase, 0x7u);
+                a = fmac<AR_MADD>(c1, bc(v, 1), a, 0x7u);
+                return fmac<AR_MADD>(c2, bc(v, 2), a, 0x7u);
+            }
+            // addax.z ACC, d, dx; maddy.z vf00, vf06, dy -> MAC & 0x20
+            VU_INLINE int32_t dotSign(__m128 d) const
+            {
+                const __m128 acc = fmac<AR_ADD>(d, bc(d, 0), _mm_setzero_ps(), 0x4u);
+                FmacFlags f{};
+                (void)fmac<AR_MADD>(vf06, bc(d, 1), acc, 0x4u, &f);
+                return static_cast<int32_t>(f.mac & 0x20u);
+            }
+        };
+
+        // Runs the cull with the vertices at qword `top` .. top + 3 * count; returns vi02 (non-zero: all culled).
+        int32_t stripCull(Ctx &ctx, int32_t top, int32_t vi10)
+        {
+            VU1State &s = ctx.s;
+            const __m128 vf00 = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+            const __m128 zero = _mm_setzero_ps();
+            const __m128 one = _mm_set1_ps(1.0f);
+            const __m128 vf28 = _mm_loadu_ps(s.vf[28]), vf29 = _mm_loadu_ps(s.vf[29]);
+            const __m128 vf30 = _mm_loadu_ps(s.vf[30]), vf31 = _mm_loadu_ps(s.vf[31]);
+            auto addW = [&](__m128 v) { return fmac<AR_ADD>(vf00, bc(v, 3), zero, 0x4u); }; // addw.z d, vf00, vw
+            StripCull k;
+            // vf01: z = vf28.w, xy = max(vf28, vf28); vf03/vf04: xy = vf29/vf30.xy (move), z = .w
+            k.c0 = blend(blend(_mm_loadu_ps(s.vf[1]), addW(vf28), 0x4u), vmax(vf28, vf28), 0x3u);
+            k.c1 = blend(blend(_mm_loadu_ps(s.vf[3]), vf29, 0x3u), addW(vf29), 0x4u);
+            k.c2 = blend(blend(_mm_loadu_ps(s.vf[4]), vf30, 0x3u), addW(vf30), 0x4u);
+            // vf05: xy = vf31.xy + vf00.w, z = vf31.w
+            __m128 vf05 = blend(_mm_loadu_ps(s.vf[5]), fmac<AR_ADD>(vf31, bc(vf00, 3), zero, 0x3u), 0x3u);
+            vf05 = blend(vf05, addW(vf31), 0x4u);
+            k.accBase = fmac<AR_MUL>(vf05, one, zero, 0x7u); // mulaw.xyz ACC, vf05, vf00w
+            k.vf06 = _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f);    // addw.z vf06, vf00, vf00w (only z is read)
+
+            // Prologue.
+            int32_t vi04 = vi16(top + 6);
+            __m128 vf07 = k.xform(ctx.load(top + 3));
+            __m128 vf08 = k.xform(ctx.load(vi04));
+            __m128 vf10 = k.xform(ctx.load(top));
+            __m128 acc = fmac<AR_OPMULA>(vf08, vf07, zero, 0x7u);
+            __m128 vf11 = fmac<AR_OPMSUB>(vf07, vf08, acc, 0x7u);
+            __m128 vf09 = k.xform(ctx.load(vi04 + 3));
+            vf10 = fmac<AR_MUL>(vf11, vf10, zero, 0x7u);
+            int32_t vi05 = ctx.ilw(vi04, 3);
+            const int32_t vi01 = -32768;
+            int32_t vi02 = -32768;
+            int32_t vi06 = 0, vi07 = 0;
+            int32_t macSign = k.dotSign(vf10);
+            __m128 vf12;
+            uint32_t tris = 0;
+            for (;;)
+            {
+                // 0x6d8
+                vf10 = vmax(vf08, vf08);
+                vf11 = vf09;
+                acc = fmac<AR_OPMULA>(vf10, vf11, zero, 0x7u);
+                vf12 = ctx.load(vi04 + 6);
+                vi07 = vi16(vi04 + 3);
+                vf08 = fmac<AR_OPMSUB>(vf11, vf10, acc, 0x7u);
+                vi06 = macSign;
+                vf12 = k.xform(vf12);
+                vi06 = vi16(vi06 + 0x7FE0) & vi01;
+                vf07 = fmac<AR_MUL>(vf08, vf07, zero, 0x7u);
+                vi05 |= vi06;
+                ctx.isw(vi04, vi05, 0x8u);
+                vi02 &= vi06;
+                macSign = k.dotSign(vf07);
+                vi06 = ctx.ilw(vi04 + 3, 3);
+                ++tris;
+                if (vi07 == vi10)
+                    break;
+                // 0x738
+                vf07 = vmax(vf11, vf11);
+                vf08 = vf12;
+                acc = fmac<AR_OPMULA>(vf08, vf07, zero, 0x7u);
+                vf09 = ctx.load(vi07 + 6);
+                vi04 = vi16(vi07 + 3);
+                vf11 = fmac<AR_OPMSUB>(vf07, vf08, acc, 0x7u);
+                vi05 = macSign;
+                vf09 = k.xform(vf09);
+                vf10 = fmac<AR_MUL>(vf11, vf10, zero, 0x7u);
+                vi05 = vi16(vi05 + 0x7FE0) & vi01;
+                vi06 |= vi05;
+                ctx.isw(vi07, vi06, 0x8u);
+                vi02 &= vi05;
+                macSign = k.dotSign(vf10);
+                vi05 = ctx.ilw(vi07 + 3, 3);
+                ++tris;
+                if (vi04 == vi10)
+                    break;
+            }
+            s.vi[1] = vi01;
+            s.vi[2] = vi02;
+            s.vi[3] = 0x20;
+            s.vi[4] = vi04;
+            s.vi[5] = vi05;
+            s.vi[6] = vi06;
+            s.vi[7] = vi07;
+            ctx.cycles += 40u + 15u * tris;
+            return vi02;
         }
     }
 
@@ -96,10 +215,19 @@ namespace hle
         uint32_t next;
         if (cull == 0)
             next = (static_cast<uint32_t>(static_cast<uint16_t>(s.vi[15])) * 8u) & 0x3FFFu; // jr vi15
+        else if (kStripCullNative && s.vi[4] == 0 && itop >= 3)
+        {
+            // Strip cull, then 0x798: all culled -> vi15 = 0x48b (0x2458, end); jr vi15 (xtop vi11 in the slot).
+            if (stripCull(ctx, top, vi10) != 0)
+                s.vi[15] = 0x48B;
+            next = (static_cast<uint32_t>(static_cast<uint16_t>(s.vi[15])) * 8u) & 0x3FFFu;
+        }
         else
             next = s.vi[4] == 0 ? 0x5F0u : 0x388u;
         if (next >= kCodeEnd)
             return Result::Rollback;
+        if (std::getenv("PS2X_HLE_DEBUG"))
+            std::fprintf(stderr, "worldA top %d itop %d flags %x cull %d vi02 %d vi15 %x next %x\n", top, itop, flags, cull, s.vi[2], s.vi[15], next);
         s.pc = next;
         ctx.cycles += 8u;
         return Result::Continue;

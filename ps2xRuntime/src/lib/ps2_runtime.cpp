@@ -68,6 +68,18 @@ namespace ps2x_eeprof
 
 namespace
 {
+    // Cycle budget of one MSCAL/MSCNT. The caller runs a microprogram to its E-bit synchronously and never
+    // resumes one that ran out, so the budget is only a guard against a hung program: it must be well above the
+    // longest legitimate run. GTA SA's particle microprogram (rnext loop over ITOP batches) needs ~13k cycles
+    // per batch and ran past the old 65536 (5 cut-offs/s, geometry lost). 4M cycles ~ 27 ms of VU1 time on
+    // the PS2; PS2X_VU1_BUDGET overrides.
+    const uint32_t g_vu1Budget = []()
+    {
+        const char *value = std::getenv("PS2X_VU1_BUDGET");
+        const unsigned long v = value ? std::strtoul(value, nullptr, 0) : 0ul;
+        return v >= 1024ul ? static_cast<uint32_t>(v) : (1u << 22);
+    }();
+
     // Read here rather than through ps2x_eeprof::enabled(): static initialisation order across
     // translation units is unspecified.
     const bool g_eeProfile = []()
@@ -917,11 +929,11 @@ bool PS2Runtime::syncCoreSubsystems()
             if (resume)
                 m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                              m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
-                             m_gs, &m_memory, top, itop, 65536);
+                             m_gs, &m_memory, top, itop, g_vu1Budget);
             else
                 m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                               m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
-                              m_gs, &m_memory, startPC, top, itop, 65536);
+                              m_gs, &m_memory, startPC, top, itop, g_vu1Budget);
         }
         if (cpuContext)
         {
