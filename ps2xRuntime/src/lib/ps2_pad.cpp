@@ -98,6 +98,7 @@ namespace
 
     std::atomic<uint8_t> g_activeDevice{static_cast<uint8_t>(Device::KeyboardMouse)};
     std::atomic<bool> g_mouseLocked{false};
+    std::atomic<bool> g_mouseFlipY{false}; // F3 toggle: invert the mouse's vertical axis everywhere
     std::atomic<bool> g_kbmPulse{false}; // a runtime hotkey (F2) counts as keyboard use
     std::mutex g_trackerMutex;
     ActiveDeviceTracker g_tracker{Device::KeyboardMouse};
@@ -310,6 +311,13 @@ namespace ps2x::input
             s_skipFrames = 2;
         }
 
+        if (IsKeyPressed(KEY_F3))
+        {
+            const bool flip = !g_mouseFlipY.load(std::memory_order_relaxed);
+            g_mouseFlipY.store(flip, std::memory_order_relaxed);
+            std::printf("[input] F3: mouse vertical %s\n", flip ? "inverted" : "normal");
+        }
+
         const Vector2 delta = GetMouseDelta();
         if (s_skipFrames > 0)
             --s_skipFrames;
@@ -375,6 +383,9 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     g_mouse.consume(cfg, mouseRx, mouseRy, mouseMoved);
     if (locked && !(pcKeys && ctx == GameContext::Menu)) // mouse = camera (right stick), on foot and in vehicles
     {
+        // F3 (g_mouseFlipY) inverts the mouse's vertical axis, for players who want the other feel.
+        if (g_mouseFlipY.load(std::memory_order_relaxed))
+            mouseRy = static_cast<uint8_t>(255u - mouseRy);
         kbm.rx = mergeAxis(kbm.rx, mouseRx);
         kbm.ry = mergeAxis(kbm.ry, mouseRy);
     }
