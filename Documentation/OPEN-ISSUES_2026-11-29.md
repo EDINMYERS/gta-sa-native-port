@@ -492,3 +492,10 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 ### 12-09 20:00 GPU renderer phase 1 merged (32c54e8), NOT yet tested in game
 - Agent report: OpenGL 4.5 backend on its own WGL thread, PS2X_GS_BACKEND=gpu (CPU default, falls back if GL fails). Replay vs CPU: airport 43.1 dB / lsdusk 46.7 dB worst frame (0.01-0.02% px off >16); ms/frame CPU->GPU airport 306->30, lsdusk 380->21. Tests 538/25. Gaps: mipmaps, As>128 clamp, frame/Z sharing, Z32 24-bit, VRAM download each frame for present, no upscaling/texture cache.
 - gta_sa_native rebuild was in progress at shutdown (CMakeLists change -> reconfigure; may recompile a lot). NEXT: finish build, run Start-GtaSaNative.ps1 with $env:PS2X_GS_BACKEND='gpu' (+PS2X_GTA_PLAY_MOVIES=0, PS2X_EE_PROFILE=1), compare vps/audio_rate vs CPU baseline (16-min session 19-12-43: avg 19.5, street 13-18, 1254 underruns), screenshots.
+
+### 12-10 10:30 GPU renderer in game + VU1 is the new bottleneck
+- GPU backend (main 32c54e8) in game: OpenGL 4.5 on RX 6900 XT; Grove Street gameplay 30-31 vps (CPU backend 13-18); image correct (gameplay + intro cutscene); no new errors. gs_stage_busy 87% -> 12%. Launcher now defaults to -GsBackend gpu (cpu = old software renderer).
+- New bottleneck: VU1 worker 94% busy (avg ~58 us/program). Intro cutscene AOT stats: aot 72% / trace 27.5%, 1510 variants missed (table 523, airport only) -> regenerate AOT coverage.
+- /arch:AVX2 for VU1 sources: TRIED AND REVERTED. Colours broke (saturated yellow/red, missing geometry) and it was slower (~21 vps). Never build VU code with AVX2/FMA.
+- Agent rwpipe (branch gta-sa-rwpipe): profile VU1 programs, identify RenderWare pipelines, AOT coverage from capture Logs\vu1cap_gameplay (intro cutscene, 3000 records), native bit-exact fast paths behind PS2X_VU1_HLE=1.
+- Queue after it: GPU phase 2 (present from GPU, resolution multiplier, texture cache). PC key prompts: follow the 2005 PC american.gxt wording; do last (user).

@@ -24,6 +24,7 @@ param(
     [string]$LogDir     = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS\Logs',
     [switch]$GsSync,        # PS2X_GS_ASYNC=0: rasterize on the game thread (slower, simpler crash attribution)
     [switch]$GsStats,       # PS2X_GS_STATS=1: GS time breakdown every 5 s (noisy)
+    [ValidateSet('gpu','cpu')][string]$GsBackend = 'gpu', # PS2X_GS_BACKEND: gpu = OpenGL renderer (default 12-10, gameplay 13-18 -> 30 vps; falls back to cpu if GL 4.5 fails)
     [int]   $GsThreads = 0, # PS2X_GS_THREADS=N raster threads (0 = runtime default; 4 measured no gain 12-09)
     [ValidateSet('0','1','2')][string]$Vu1Async = '2', # PS2X_VU1_ASYNC: 2 = VU1 stage + GS stage threads (default 12-09, ~+15%), 0 = off
     [switch]$TraceCalls     # PS2X_TRACE_CALLS=1: per-function enter/exit trace to <RunDir>\ps2_log.txt (very slow, huge)
@@ -98,6 +99,9 @@ if (-not [Environment]::GetEnvironmentVariable('PS2X_VU1_ASYNC', 'Process')) {  
     if ($Vu1Async -ne '0') { $envPlan['PS2X_VU1_ASYNC'] = $Vu1Async; $envPlan['PS2X_VU1_ASYNC_VBLANK'] = 'lag' }
 }
 if ($GsThreads -gt 0) { $envPlan['PS2X_GS_THREADS'] = [string]$GsThreads }
+if (-not [Environment]::GetEnvironmentVariable('PS2X_GS_BACKEND', 'Process')) {  # an explicit env value (A/B runs) wins
+    if ($GsBackend -eq 'gpu') { $envPlan['PS2X_GS_BACKEND'] = 'gpu' }
+}
 
 $savedEnv = @{}
 foreach ($name in $envPlan.Keys) {
