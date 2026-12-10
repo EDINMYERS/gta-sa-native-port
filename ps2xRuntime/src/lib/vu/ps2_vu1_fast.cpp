@@ -107,6 +107,7 @@ namespace ps2vu
 }
 
 #include "ps2_vu1_fast_impl.h"
+#include "ps2_vu1_hle.h"
 
 
 ps2vu::FastVu::FastVu(bool vu1) : m_impl(std::make_unique<Impl>(vu1)) { aotTrackEngine(m_impl.get(), true); }
@@ -127,5 +128,22 @@ uint64_t ps2vu::FastVu::cycle() const { return m_impl->cyc; }
 void ps2vu::FastVu::run(VU1State &state, uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize, GS &gs,
                         PS2Memory *memory, uint32_t maxCycles, bool collectStats, RunCounters &out)
 {
+    // VU1 HLE (PS2X_VU1_HLE=1): a whole run of a known microprogram, natively. Only from a clean state: empty
+    // pipelines (after MSCAL or a completed program), nothing stopped.
+    if (m_impl->vu1 && hle::enabled() && !m_impl->stopRequested && !m_impl->pending() && maxCycles > 0u)
+    {
+        uint64_t cycles = 0;
+        if (hle::tryRun(state, code, codeSize, data, dataSize, &gs, memory, memory ? memory->getVU1CodeGeneration() : 0u,
+                        maxCycles, cycles))
+        {
+            m_impl->cyc += cycles;
+            m_impl->workingClip = state.clip;
+            state.cycles = m_impl->cyc;
+            out = RunCounters{};
+            out.cycles = cycles;
+            out.programEnded = true;
+            return;
+        }
+    }
     m_impl->run(state, code, codeSize, data, dataSize, gs, memory, maxCycles, collectStats, out);
 }

@@ -1,0 +1,481 @@
+// VU1 HLE dispatcher, liveness analysis and verification helpers. See ps2_vu1_hle.h.
+
+#include "ps2_vu1_hle_impl.h"
+#include "ps2_vu1_capture.h"
+
+#include <array>
+#include <atomic>
+#include <cfenv>
+#include <cstdio>
+#include <mutex>
+
+namespace ps2vu
+{
+namespace hle
+{
+    namespace
+    {
+        std::atomic<int> g_override{-1};
+        std::atomic<uint64_t> g_runs{0}, g_declined{0}, g_rolledBack{0};
+
+        bool envEnabled()
+        {
+            static const bool on = []()
+            {
+                const char *v = std::getenv("PS2X_VU1_HLE");
+                return v && *v && v[0] != '0';
+            }();
+            return on;
+        }
+
+        using RunFn = Result (*)(Ctx &, uint32_t entryPc, bool mscal);
+
+        // A program is the microcode in [0, regionBytes) (hash64 of those bytes) entered at one of `entries`.
+        struct Program
+        {
+            const char *name;
+            uint32_t regionBytes;
+            uint64_t regionHash;
+            std::array<uint32_t, 4> entries; // MSCAL start pcs / MSCNT resume pcs it handles (~0u: unused)
+            RunFn run;
+        };
+
+        // Hashes of microcode regions, not the microcode: the code itself is game data and stays out of the
+        // repository (tools: ps2x_vu1_dis <code.bin> hash <bytes>).
+        const Program kPrograms[] = {
+            // RenderWare PS2 world pipeline (GTA SA buildings: compressed vertices, day/night prelight, backface
+            // cull, frustum clipper). pc 0: MSCAL (setup + batch), 0x2468: MSCNT (next batch).
+            {"worldA", 0x2648u, 0x429670de61cf32f1ull, {0x0000u, 0x2468u, ~0u, ~0u}, &runWorldA},
+        };
+
+        struct CacheEntry
+        {
+            const uint8_t *code = nullptr;
+            uint64_t generation = 0;
+            uint32_t codeSize = 0;
+            int programMask = 0; // bit i: kPrograms[i] matches the code
+        };
+        thread_local CacheEntry t_cache;
+
+        int matchPrograms(const uint8_t *code, uint32_t codeSize)
+        {
+            int mask = 0;
+            for (size_t i = 0; i < std::size(kPrograms); ++i)
+            {
+                const Program &p = kPrograms[i];
+                if (p.regionBytes <= codeSize && hash64(code, p.regionBytes) == p.regionHash)
+                    mask |= 1 << i;
+            }
+            return mask;
+        }
+    }
+
+    void setOverride(int value) { g_override.store(value, std::memory_order_relaxed); }
+
+    bool enabled()
+    {
+        const int o = g_override.load(std::memory_order_relaxed);
+        if (o >= 0)
+            return o != 0;
+        return envEnabled();
+    }
+
+    Stats stats()
+    {
+        Stats s;
+        s.runs = g_runs.load(std::memory_order_relaxed);
+        s.declined = g_declined.load(std::memory_order_relaxed);
+        s.rolledBack = g_rolledBack.load(std::memory_order_relaxed);
+        return s;
+    }
+
+    void resetStats()
+    {
+        g_runs.store(0);
+        g_declined.store(0);
+        g_rolledBack.store(0);
+    }
+
+    std::vector<std::string> programNames()
+    {
+        std::vector<std::string> out;
+        for (const Program &p : kPrograms)
+        {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "%s (code [0,%#x) hash %016llx)", p.name, p.regionBytes,
+                          static_cast<unsigned long long>(p.regionHash));
+            out.push_back(buf);
+        }
+        return out;
+    }
+
+    bool tryRun(VU1State &state, const uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize, GS *gs,
+                PS2Memory *memory, uint64_t generation, uint32_t maxCycles, uint64_t &cyclesOut)
+    {
+        if (state.branchPending || state.ebit || state.haltAfterDelaySlot || (state.pc & 7u) != 0u || !data ||
+            dataSize != 0x4000u || state.dBitEnabled || state.tBitEnabled)
+            return false;
+        int mask;
+        if (generation != 0u && t_cache.code == code && t_cache.generation == generation && t_cache.codeSize == codeSize)
+            mask = t_cache.programMask;
+        else
+        {
+            mask = matchPrograms(code, codeSize);
+            if (generation != 0u)
+                t_cache = {code, generation, codeSize, mask};
+        }
+        if (!mask)
+            return false;
+        // MSCAL leaves pc = start pc; MSCNT resumes at the pc after the last E-bit. Both arrive here with empty
+        // pipelines (FastVu checks that).
+        for (size_t i = 0; i < std::size(kPrograms); ++i)
+        {
+            if (!(mask & (1 << i)))
+                continue;
+            const Program &p = kPrograms[i];
+            bool entryOk = false;
+            for (uint32_t e : p.entries)
+                entryOk |= e == state.pc;
+            if (!entryOk)
+                continue;
+
+            thread_local std::vector<uint8_t> kicks;
+            thread_local std::vector<uint8_t> dataBackup;
+            kicks.clear();
+            const VU1State saved = state;
+            dataBackup.assign(data, data + dataSize);
+            Ctx ctx{state, data, dataSize, kicks};
+            const int previousRounding = std::fegetround();
+            std::fesetround(FE_TOWARDZERO);
+            const Result r = p.run(ctx, state.pc, false);
+            if (previousRounding != -1)
+                std::fesetround(previousRounding);
+            if (r == Result::Done && ctx.cycles <= maxCycles)
+            {
+                size_t o = 0;
+                while (o + 4u <= kicks.size())
+                {
+                    uint32_t size;
+                    std::memcpy(&size, kicks.data() + o, 4);
+                    submitPath1Packet(gs, memory, kicks.data() + o + 4u, size);
+                    o += 4u + size;
+                }
+                cyclesOut = ctx.cycles;
+                g_runs.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+            state = saved;
+            std::memcpy(data, dataBackup.data(), dataSize);
+            (r == Result::Decline ? g_declined : g_rolledBack).fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        return false;
+    }
+
+    // ---- liveness -------------------------------------------------------------------------------------
+
+    namespace
+    {
+        // vf lanes as 128 bits (reg * 4 + component), then vi (16), acc (4), q p i r mac status clip.
+        struct LiveSet
+        {
+            uint64_t vf[2]{};
+            uint32_t misc = 0; // bits 0-15 vi, 16-19 acc, 20 q, 21 p, 22 i, 23 r, 24 mac, 25 status, 26 clip
+            bool operator==(const LiveSet &o) const { return vf[0] == o.vf[0] && vf[1] == o.vf[1] && misc == o.misc; }
+            void orWith(const LiveSet &o)
+            {
+                vf[0] |= o.vf[0];
+                vf[1] |= o.vf[1];
+                misc |= o.misc;
+            }
+            void setVf(uint32_t reg, uint32_t laneBits) // laneBits: x=8..w=1
+            {
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (laneBits & laneBit(c))
+                    {
+                        const uint32_t b = reg * 4u + c;
+                        vf[b >> 6] |= 1ull << (b & 63u);
+                    }
+            }
+            void clrVf(uint32_t reg, uint32_t laneBits)
+            {
+                for (uint32_t c = 0; c < 4u; ++c)
+                    if (laneBits & laneBit(c))
+                    {
+                        const uint32_t b = reg * 4u + c;
+                        vf[b >> 6] &= ~(1ull << (b & 63u));
+                    }
+            }
+        };
+        enum : uint32_t
+        {
+            kQ = 1u << 20,
+            kP = 1u << 21,
+            kI = 1u << 22,
+            kR = 1u << 23,
+            kMac = 1u << 24,
+            kStatus = 1u << 25,
+            kClip = 1u << 26,
+        };
+
+        bool isBranch(uint8_t k)
+        {
+            return k == LK_B || k == LK_BAL || k == LK_JR || k == LK_JALR || (k >= LK_IBEQ && k <= LK_IBGEZ);
+        }
+    }
+
+    Liveness exitLiveness(const uint8_t *code, uint32_t codeSize)
+    {
+        const uint32_t n = codeSize / 8u;
+        std::vector<DPair> pairs(n);
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            uint64_t raw;
+            std::memcpy(&raw, code + i * 8u, 8);
+            decodePair(pairs[i], raw, true);
+        }
+        // Use/def per pair. Writes whose effect is timing dependent (flags, Q, P) never kill: a later read may
+        // still see the old value. VI writes kill (a branch right after one reads the old value: still a use
+        // of the old register, so the old value is live too - handled by also keeping the reg in `use`).
+        std::vector<LiveSet> use(n), def(n);
+        // JR/JALR targets per register: constants loaded into it (IADDIU vi, vi00, imm: RW jump tables, also via
+        // ISW/ILW of the same register) and BAL/JALR return addresses written to it.
+        std::vector<uint32_t> jumpTargets[16];
+        std::vector<uint32_t> entries{0u};
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const DPair &d = pairs[i];
+            LiveSet &u = use[i], &df = def[i];
+            for (uint32_t k = 0; k < d.nReads; ++k)
+                u.setVf(d.readReg[k], d.readLanes[k]);
+            u.misc |= d.viRead & 0xFFFEu;
+            u.misc |= static_cast<uint32_t>(kRev4[d.accRead & 0xFu]) << 16;
+            if (d.uKind == UK_FMAC || d.uKind == UK_MAXMIN)
+            {
+                if (d.uOp2 == OP2_Q)
+                    u.misc |= kQ;
+                if (d.uOp2 == OP2_I)
+                    u.misc |= kI;
+            }
+            if (d.iBit)
+                df.misc |= kI;
+            switch (d.lKind)
+            {
+            case LK_FMAND: case LK_FMEQ: case LK_FMOR: u.misc |= kMac; break;
+            case LK_FSAND: case LK_FSEQ: case LK_FSOR: u.misc |= kStatus; break;
+            case LK_FCAND: case LK_FCEQ: case LK_FCOR: case LK_FCGET: u.misc |= kClip; break;
+            case LK_MFP: u.misc |= kP; break;
+            case LK_RNEXT: case LK_RGET: case LK_RXOR: u.misc |= kR; break;
+            case LK_RINIT: df.misc |= kR; break;
+            default: break;
+            }
+            if (d.uKind == UK_CLIP)
+                u.misc |= kClip; // shifts the history: older results stay visible
+            if (d.upWReg)
+                df.setVf(d.upWReg, d.upWLanes);
+            if (d.loWReg)
+                df.setVf(d.loWReg, d.loWLanes);
+            if (d.viWReg)
+                df.misc |= 1u << d.viWReg;
+            df.misc |= static_cast<uint32_t>(kRev4[d.accWLanes & 0xFu]) << 16;
+            if (d.lKind == LK_IADDIU && d.lIs == 0u && static_cast<uint32_t>(d.lImm) * 8u < codeSize)
+                jumpTargets[d.lIt].push_back(static_cast<uint32_t>(d.lImm) * 8u);
+            if (d.lKind == LK_BAL || d.lKind == LK_JALR)
+                jumpTargets[d.lIt].push_back((i + 2u) * 8u % codeSize);
+            // A branch reads the VI value from before a write in the pair right before it (viBackup).
+            if (isBranch(d.lKind) && !d.iBit && i > 0u && pairs[i - 1u].delaysBranch && pairs[i - 1u].viWReg &&
+                (d.viRead & (1u << pairs[i - 1u].viWReg)))
+                use[i - 1u].misc |= 1u << pairs[i - 1u].viWReg;
+            if (d.eBit)
+                entries.push_back((i + 2u) * 8u % codeSize);
+        }
+        // Successors.
+        std::vector<std::vector<uint32_t>> succ(n);
+        constexpr uint32_t kEnd = ~0u;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const DPair &d = pairs[i];
+            const uint32_t next = (i + 1u) % n;
+            // E-bit: the pair after it (delay slot) ends the run.
+            if (i > 0u && pairs[i - 1u].eBit)
+            {
+                succ[i].push_back(kEnd);
+                continue;
+            }
+            if (i > 0u && isBranch(pairs[i - 1u].lKind) && !pairs[i - 1u].iBit)
+            {
+                const DPair &b = pairs[i - 1u];
+                const uint32_t bpc = (i - 1u) * 8u;
+                if (b.lKind == LK_JR || b.lKind == LK_JALR)
+                {
+                    // A constant loaded into the register just before (IADDIU vi, vi00, imm within the 3 pairs before
+                    // the jump, not overwritten in between) is the only target: RW's "iaddiu vi15, 0x28 (E-bit) ...
+                    // jr vi15" at an MSCNT entry, where the register still holds what the E-bit pair set.
+                    std::vector<uint32_t> local;
+                    for (uint32_t back = 1; back <= 3u && back <= i - 1u; ++back)
+                    {
+                        const DPair &w = pairs[i - 1u - back];
+                        if (w.iBit || w.viWReg != b.lIs)
+                            continue;
+                        if (w.lKind == LK_IADDIU && w.lIs == 0u && static_cast<uint32_t>(w.lImm) * 8u < codeSize)
+                            local.push_back(static_cast<uint32_t>(w.lImm) * 8u);
+                        break;
+                    }
+                    const auto &targets = local.empty() ? jumpTargets[b.lIs] : local;
+                    if (targets.empty())
+                        for (uint32_t t = 0; t < n; ++t)
+                            succ[i].push_back(t);
+                    for (uint32_t t : targets)
+                        succ[i].push_back(t / 8u);
+                }
+                else
+                {
+                    const uint32_t target = static_cast<uint32_t>(static_cast<int32_t>(bpc) + 8 + b.lImm * 8) & 0x3FFFu;
+                    succ[i].push_back((target % codeSize) / 8u);
+                    if (b.lKind != LK_B && b.lKind != LK_BAL)
+                        succ[i].push_back(next);
+                }
+                continue;
+            }
+            (void)d;
+            succ[i].push_back(next);
+        }
+        // Delayed kills: a MAC write (FMAC with dest), FCSET or DIV/SQRT/RSQRT is committed after its latency, so
+        // it hides the old value from reads at least that many pairs later (each pair takes >= 1 cycle, and a run
+        // ends with all pipelines flushed). It kills when no pair closer than that reads the old value.
+        auto readsWithin = [&](uint32_t from, uint32_t depth, uint32_t bit, auto &&self) -> bool
+        {
+            if (depth == 0u)
+                return false;
+            for (uint32_t s : succ[from])
+            {
+                if (s == kEnd)
+                    continue; // flushed at the end of the run
+                if ((use[s].misc & bit) || self(s, depth - 1u, bit, self))
+                    return true;
+            }
+            return false;
+        };
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const DPair &d = pairs[i];
+            if (d.uKind == UK_FMAC && d.uDest != 0u && !readsWithin(i, 3u, kMac, readsWithin))
+                def[i].misc |= kMac;
+            if (d.lKind == LK_FCSET && !readsWithin(i, 3u, kClip, readsWithin))
+                def[i].misc |= kClip;
+            const uint32_t qLat = d.lKind == LK_RSQRT ? 12u : (d.lKind == LK_DIV || d.lKind == LK_SQRT) ? 6u : 0u;
+            if (qLat && !readsWithin(i, qLat, kQ, readsWithin))
+                def[i].misc |= kQ;
+        }
+        // Backward fixpoint; END -> live-in of every entry point.
+        std::vector<LiveSet> in(n);
+        LiveSet endLive;
+        for (bool changed = true; changed;)
+        {
+            changed = false;
+            for (uint32_t k = n; k-- > 0u;)
+            {
+                LiveSet out;
+                for (uint32_t s : succ[k])
+                    out.orWith(s == kEnd ? endLive : in[s]);
+                LiveSet li = out;
+                li.vf[0] &= ~def[k].vf[0];
+                li.vf[1] &= ~def[k].vf[1];
+                li.misc &= ~(def[k].misc & 0x000FFFFFu); // vi, acc kill; flags/q/p never
+                li.misc &= ~(def[k].misc & (kI | kR | kMac | kClip | kQ));
+                li.orWith(use[k]);
+                if (!(li == in[k]))
+                {
+                    in[k] = li;
+                    changed = true;
+                }
+            }
+            LiveSet e;
+            for (uint32_t pc : entries)
+                e.orWith(in[(pc % codeSize) / 8u]);
+            if (!(e == endLive))
+            {
+                endLive = e;
+                changed = true;
+            }
+        }
+        Liveness l;
+        for (uint32_t reg = 0; reg < 32u; ++reg)
+            for (uint32_t c = 0; c < 4u; ++c)
+            {
+                const uint32_t b = reg * 4u + c;
+                if (endLive.vf[b >> 6] & (1ull << (b & 63u)))
+                    l.vf[reg] = static_cast<uint8_t>(l.vf[reg] | (1u << c));
+            }
+        l.vi = static_cast<uint16_t>(endLive.misc & 0xFFFEu);
+        l.acc = static_cast<uint8_t>((endLive.misc >> 16) & 0xFu); // component bits (x = 1)
+        l.q = endLive.misc & kQ;
+        l.p = endLive.misc & kP;
+        l.i = endLive.misc & kI;
+        l.r = endLive.misc & kR;
+        l.mac = endLive.misc & kMac;
+        l.status = endLive.misc & kStatus;
+        l.clip = endLive.misc & kClip;
+        return l;
+    }
+
+    std::string compareLive(const VU1State &a, const VU1State &b, const Liveness &live)
+    {
+        char buf[160];
+        if (a.pc != b.pc)
+        {
+            std::snprintf(buf, sizeof(buf), "pc %04x/%04x", a.pc, b.pc);
+            return buf;
+        }
+        for (uint32_t reg = 1; reg < 32u; ++reg)
+            for (uint32_t c = 0; c < 4u; ++c)
+                if ((live.vf[reg] & (1u << c)) && std::memcmp(&a.vf[reg][c], &b.vf[reg][c], 4) != 0)
+                {
+                    uint32_t x, y;
+                    std::memcpy(&x, &a.vf[reg][c], 4);
+                    std::memcpy(&y, &b.vf[reg][c], 4);
+                    std::snprintf(buf, sizeof(buf), "vf%02u.%c %08x/%08x", reg, "xyzw"[c], x, y);
+                    return buf;
+                }
+        for (uint32_t reg = 1; reg < 16u; ++reg)
+            if ((live.vi & (1u << reg)) && a.vi[reg] != b.vi[reg])
+            {
+                std::snprintf(buf, sizeof(buf), "vi%02u %d/%d", reg, a.vi[reg], b.vi[reg]);
+                return buf;
+            }
+        for (uint32_t c = 0; c < 4u; ++c)
+            if ((live.acc & (1u << c)) && std::memcmp(&a.acc[c], &b.acc[c], 4) != 0)
+                return std::string("acc.") + "xyzw"[c];
+        auto f32 = [](float f)
+        {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            return u;
+        };
+        if (live.q && f32(a.q) != f32(b.q))
+            return "q";
+        if (live.p && f32(a.p) != f32(b.p))
+            return "p";
+        if (live.i && f32(a.i) != f32(b.i))
+            return "i";
+        if (live.r && a.r != b.r)
+            return "r";
+        if (live.mac && a.mac != b.mac)
+        {
+            std::snprintf(buf, sizeof(buf), "mac %04x/%04x", a.mac, b.mac);
+            return buf;
+        }
+        if (live.status && a.status != b.status)
+        {
+            std::snprintf(buf, sizeof(buf), "status %03x/%03x", a.status, b.status);
+            return buf;
+        }
+        if (live.clip && a.clip != b.clip)
+        {
+            std::snprintf(buf, sizeof(buf), "clip %06x/%06x", a.clip, b.clip);
+            return buf;
+        }
+        return {};
+    }
+}
+}
