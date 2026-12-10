@@ -499,3 +499,9 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 - /arch:AVX2 for VU1 sources: TRIED AND REVERTED. Colours broke (saturated yellow/red, missing geometry) and it was slower (~21 vps). Never build VU code with AVX2/FMA.
 - Agent rwpipe (branch gta-sa-rwpipe): profile VU1 programs, identify RenderWare pipelines, AOT coverage from capture Logs\vu1cap_gameplay (intro cutscene, 3000 records), native bit-exact fast paths behind PS2X_VU1_HLE=1.
 - Queue after it: GPU phase 2 (present from GPU, resolution multiplier, texture cache). PC key prompts: follow the 2005 PC american.gxt wording; do last (user).
+
+### 12-10 18:40 user-reported regressions FIXED
+- PINK SCREEN in boot/intro movies: caused by PS2X_VU1_ASYNC_VBLANK=lag (made default 12-09). The lag shadow display path never captured a frame during the movies (both GPU and CPU backends pink; async=0 fine; async=2 WITHOUT lag fine, movies verified by screenshot). Launcher no longer sets lag. Cost ~5-10% in gameplay. Lesson: every default change must be tested WITH movies on (PS2X_GTA_PLAY_MOVIES unset) as the user runs it.
+- CONTROLS stuck in menu map (F did not enter vehicles, clicks punched, mouse not driving camera): caused by the 12-09 cutscene->menu context (CCutsceneMgr::ms_running 0x66C7F8 stays set in gameplay after the intro). Removed; Space (= Cross on foot) still skips cutscenes. Context log now prints userPause/codePause/cutscene.
+- "Aim inverted": reported while the context was stuck on menu; no default inversion added. F3 toggles mouse Y.
+- 20-min stability run (GPU + audio stretch): 16 min observed, memory flat 450-495 MB, no leak.

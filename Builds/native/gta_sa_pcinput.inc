@@ -68,9 +68,9 @@ namespace detail
         Context c;
         if (rd8(m, kUserPause) != 0 || rd8(m, kCodePause) != 0)
             return c;
-        // Cutscene (CCutsceneMgr::ms_running): menu map, so Enter/Space = Cross skip and Esc = Start, as on PC.
-        if (rd8(m, kCutsceneRunning) != 0)
-            return c;
+        // 12-10: CCutsceneMgr::ms_running is NOT used here any more. Treating it as "menu" left the context stuck
+        // on menu in gameplay after the intro (F did not enter vehicles, clicks punched). Cutscenes are skipped
+        // with Space (= Cross on foot) without it.
         uint32_t n = rd8(m, kPlayerInFocus);
         if (n > 1u)
             n = 0u;
@@ -101,7 +101,9 @@ namespace detail
         {
             s_lastLogged = c.ctx;
             std::cerr << "[gta_sa:pcinput] context "
-                      << (c.ctx == Ctx::Vehicle ? "vehicle" : c.ctx == Ctx::OnFoot ? "on-foot" : "menu") << std::endl;
+                      << (c.ctx == Ctx::Vehicle ? "vehicle" : c.ctx == Ctx::OnFoot ? "on-foot" : "menu")
+                      << " (userPause=" << int(rd8(rdram, kUserPause)) << " codePause=" << int(rd8(rdram, kCodePause))
+                      << " cutscene=" << int(rd8(rdram, kCutsceneRunning)) << ")" << std::endl;
         }
         s_origUpdatePads(rdram, ctx, rt);
     }

@@ -96,7 +96,9 @@ if ($GsSync)     { $envPlan['PS2X_GS_ASYNC']    = '0' }
 if ($GsStats)    { $envPlan['PS2X_GS_STATS']    = '1' }
 if ($TraceCalls) { $envPlan['PS2X_TRACE_CALLS'] = '1' }
 if (-not [Environment]::GetEnvironmentVariable('PS2X_VU1_ASYNC', 'Process')) {   # an explicit env value (A/B runs) wins
-    if ($Vu1Async -ne '0') { $envPlan['PS2X_VU1_ASYNC'] = $Vu1Async; $envPlan['PS2X_VU1_ASYNC_VBLANK'] = 'lag' }
+    # 12-10: no PS2X_VU1_ASYNC_VBLANK=lag. With lag the boot/intro movies showed a pink screen (no display capture
+    # without GS commands after a vblank); async=2 without lag shows them and is within ~5-10% of lag in gameplay.
+    if ($Vu1Async -ne '0') { $envPlan['PS2X_VU1_ASYNC'] = $Vu1Async; $envPlan['PS2X_VU1_ASYNC_VBLANK'] = $null }
 }
 if ($GsThreads -gt 0) { $envPlan['PS2X_GS_THREADS'] = [string]$GsThreads }
 if (-not [Environment]::GetEnvironmentVariable('PS2X_GS_BACKEND', 'Process')) {  # an explicit env value (A/B runs) wins
