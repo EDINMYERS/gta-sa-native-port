@@ -505,3 +505,10 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 - CONTROLS stuck in menu map (F did not enter vehicles, clicks punched, mouse not driving camera): caused by the 12-09 cutscene->menu context (CCutsceneMgr::ms_running 0x66C7F8 stays set in gameplay after the intro). Removed; Space (= Cross on foot) still skips cutscenes. Context log now prints userPause/codePause/cutscene.
 - "Aim inverted": reported while the context was stuck on menu; no default inversion added. F3 toggles mouse Y.
 - 20-min stability run (GPU + audio stretch): 16 min observed, memory flat 450-495 MB, no leak.
+
+### 12-10 19:45 scripted play tests (PS2X_PAD_SCRIPT, new)
+- Two routes + 13-min soak (sprint/jump/punch/camera loop). Movies, HUD, pause/map, on-foot controls, context switches OK.
+- Soak: no crash, memory 373 -> 466 MB (peak 512), no leak. Black frames only in boot/loading (first ~60 s, dispfbp=0), none in gameplay.
+- VU1 budget cut-offs ~1.3-5/s in gameplay; entry pc mostly 0x0, exits 0x440/0x630/0x700/0xa10/0x1070; repro offline in Logs\vu1cap_gameplay (pc=0xc00). Assigned to the VU1 agent.
+- Speed numbers invalid while the agent compiles (CPU 74%): 21-23 vps no screenshots, 15-19 with PS2X_SCREENSHOT_EVERY=2. Re-measure with the CPU free.
+- Release plan draft: Documentation\RELEASE-PLAN_2026-12-10.md.
