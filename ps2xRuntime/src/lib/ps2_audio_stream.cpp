@@ -241,10 +241,10 @@ namespace
     // 250 ms of headroom, 40 ms to restart, playback rate held around 100 ms of queue, and never more
     // than 200 ms behind the game. A 5% rate swing covers the few percent the IOP's emulated 48 kHz
     // drifts from the device (fast at the title, slow when the EE misses vblanks) without cutting audio.
-    constexpr size_t kRingFrames = kSpu2SampleRate / 4u;
+    constexpr size_t kRingFrames = kSpu2SampleRate / 2u; // 500 ms
     constexpr size_t kPrebufferFrames = kSpu2SampleRate / 25u;
-    constexpr size_t kTargetLatencyFrames = kSpu2SampleRate / 10u;
-    constexpr size_t kMaxLatencyFrames = kSpu2SampleRate / 5u;
+    constexpr size_t kTargetLatencyFrames = kSpu2SampleRate * 3u / 20u; // 150 ms: cutscenes stall up to ~150 ms between audio blocks
+    constexpr size_t kMaxLatencyFrames = kSpu2SampleRate * 2u / 5u; // 400 ms
 
     // Declick: 5 ms fade-in on every (re)start, 2 ms ramp to silence on an underrun, 3 ms crossfade
     // across skipped audio. The first start pre-rolls the 100 ms target. Repeated underruns (a guest
@@ -442,7 +442,7 @@ namespace
         void process(const int16_t *samples, size_t frames, double fill, Emit &&emit)
         {
             measure(frames);
-            m_tempo = std::clamp(m_rate * std::clamp(1.0 + 0.5 * (fill - 1.0), 0.8, 1.6), 0.25, 1.0);
+            m_tempo = std::clamp(m_rate * std::clamp(1.0 + 0.6 * (fill - 1.0), 0.7, 1.8), 0.25, 1.0);
             if (!m_stretching)
             {
                 emit(samples, frames);
@@ -534,18 +534,20 @@ namespace
             m_window += frames;
             const auto now = std::chrono::steady_clock::now();
             const double dt = std::chrono::duration<double>(now - m_lastMeasure).count();
-            if (dt < 0.25)
+            if (dt < 0.1) // short windows: cutscenes swing between 20 and 45 vps within a second
                 return;
             const double rate = static_cast<double>(m_window) / dt / 48000.0;
             m_window = 0u;
             m_lastMeasure = now;
             if (dt > 2.0)
                 return; // a stall (loading, debugger): ignore the sample
-            m_rate = m_rateValid ? m_rate * 0.7 + rate * 0.3 : rate;
+            // Fast to slow down (a drop cuts audio at once), slower to speed back up.
+            const double alpha = 0.4;
+            m_rate = m_rateValid ? m_rate * (1.0 - alpha) + rate * alpha : rate;
             m_rateValid = true;
             if (!m_enabled)
                 return;
-            if (!m_stretching && m_rate < 0.92)
+            if (!m_stretching && m_rate < 0.94)
             {
                 m_stretching = true;
                 m_primed = false;
