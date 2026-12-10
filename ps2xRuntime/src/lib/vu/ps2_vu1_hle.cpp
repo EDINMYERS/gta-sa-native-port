@@ -16,7 +16,7 @@ namespace hle
     namespace
     {
         std::atomic<int> g_override{-1};
-        std::atomic<uint64_t> g_runs{0}, g_declined{0}, g_rolledBack{0};
+        std::atomic<uint64_t> g_runs{0}, g_partial{0}, g_declined{0}, g_rolledBack{0};
 
         bool envEnabled()
         {
@@ -84,6 +84,7 @@ namespace hle
     {
         Stats s;
         s.runs = g_runs.load(std::memory_order_relaxed);
+        s.partial = g_partial.load(std::memory_order_relaxed);
         s.declined = g_declined.load(std::memory_order_relaxed);
         s.rolledBack = g_rolledBack.load(std::memory_order_relaxed);
         return s;
@@ -92,6 +93,7 @@ namespace hle
     void resetStats()
     {
         g_runs.store(0);
+        g_partial.store(0);
         g_declined.store(0);
         g_rolledBack.store(0);
     }
@@ -110,7 +112,7 @@ namespace hle
     }
 
     bool tryRun(VU1State &state, const uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize, GS *gs,
-                PS2Memory *memory, uint64_t generation, uint32_t maxCycles, uint64_t &cyclesOut)
+                PS2Memory *memory, uint64_t generation, uint32_t maxCycles, uint64_t &cyclesOut, bool &programEnded)
     {
         if (state.branchPending || state.ebit || state.haltAfterDelaySlot || (state.pc & 7u) != 0u || !data ||
             dataSize != 0x4000u || state.dBitEnabled || state.tBitEnabled)
@@ -150,7 +152,7 @@ namespace hle
             const Result r = p.run(ctx, state.pc, false);
             if (previousRounding != -1)
                 std::fesetround(previousRounding);
-            if (r == Result::Done && ctx.cycles <= maxCycles)
+            if ((r == Result::Done || r == Result::Continue) && ctx.cycles <= maxCycles)
             {
                 size_t o = 0;
                 while (o + 4u <= kicks.size())
@@ -161,7 +163,8 @@ namespace hle
                     o += 4u + size;
                 }
                 cyclesOut = ctx.cycles;
-                g_runs.fetch_add(1u, std::memory_order_relaxed);
+                programEnded = r == Result::Done;
+                (programEnded ? g_runs : g_partial).fetch_add(1u, std::memory_order_relaxed);
                 return true;
             }
             state = saved;
@@ -224,7 +227,7 @@ namespace hle
         }
     }
 
-    Liveness exitLiveness(const uint8_t *code, uint32_t codeSize)
+    static Liveness computeLiveness(const uint8_t *code, uint32_t codeSize, uint32_t atPc)
     {
         const uint32_t n = codeSize / 8u;
         std::vector<DPair> pairs(n);
@@ -399,6 +402,8 @@ namespace hle
                 changed = true;
             }
         }
+        if (atPc != ~0u)
+            endLive = in[(atPc % codeSize) / 8u];
         Liveness l;
         for (uint32_t reg = 0; reg < 32u; ++reg)
             for (uint32_t c = 0; c < 4u; ++c)
@@ -418,6 +423,9 @@ namespace hle
         l.clip = endLive.misc & kClip;
         return l;
     }
+
+    Liveness exitLiveness(const uint8_t *code, uint32_t codeSize) { return computeLiveness(code, codeSize, ~0u); }
+    Liveness livenessAt(const uint8_t *code, uint32_t codeSize, uint32_t pc) { return computeLiveness(code, codeSize, pc); }
 
     std::string compareLive(const VU1State &a, const VU1State &b, const Liveness &live)
     {

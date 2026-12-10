@@ -23,6 +23,7 @@ namespace hle
         Done,     // run finished natively
         Decline,  // nothing was modified: run it on the engine
         Rollback, // state may have been modified: restore it and run it on the engine
+        Continue, // stopped at s.pc with empty pipelines, everything live there exact: the engine runs the rest
     };
 
     // Flags of one FMAC operation (what its FlagEntry would hold).
@@ -138,15 +139,15 @@ namespace hle
         default: return _mm_shuffle_ps(v, v, 0xFF);
         }
     }
-    VU_INLINE __m128 ld(const float *v) { return _mm_load_ps(v); }
-    VU_INLINE void st(float *v, __m128 x) { _mm_store_ps(v, x); }
+    VU_INLINE __m128 ld(const float *v) { return _mm_loadu_ps(v); }
+    VU_INLINE void st(float *v, __m128 x) { _mm_storeu_ps(v, x); }
     // dst lanes in compMask = src.
     VU_INLINE __m128 blend(__m128 dst, __m128 src, uint32_t compMask)
     {
         const __m128 m = _mm_load_ps(reinterpret_cast<const float *>(kCompMask[compMask]));
         return _mm_or_ps(_mm_and_ps(m, src), _mm_andnot_ps(m, dst));
     }
-    VU_INLINE void wr(float *reg, __m128 v, uint32_t compMask) { _mm_store_ps(reg, blend(_mm_load_ps(reg), v, compMask)); }
+    VU_INLINE void wr(float *reg, __m128 v, uint32_t compMask) { _mm_storeu_ps(reg, blend(_mm_loadu_ps(reg), v, compMask)); }
 
     VU_NOINLINE inline __m128 fmacExactPath(uint32_t arith, __m128 left, __m128 right, __m128 a, __m128 r, uint32_t destC,
                                             bool product, FmacFlags *flags)

@@ -464,10 +464,10 @@ int main(int argc, char **argv)
                 }
             }
             const ps2vu::hle::Stats &hs = engines[e].hleStats;
-            std::printf("%s vs %s: %zu/%zu records identical (data, PATH1, end pc, live registers/flags); HLE ran %llu, declined %llu, rolled back %llu; "
+            std::printf("%s vs %s: %zu/%zu records identical (data, PATH1, end pc, live registers/flags); HLE ran %llu, partial %llu, declined %llu, rolled back %llu; "
                         "cycles differ in %llu, dead registers differ in %llu\n",
                         engines[0].name, engines[e].name, records.size() - mismatches, records.size(),
-                        static_cast<unsigned long long>(hs.runs), static_cast<unsigned long long>(hs.declined),
+                        static_cast<unsigned long long>(hs.runs), static_cast<unsigned long long>(hs.partial), static_cast<unsigned long long>(hs.declined),
                         static_cast<unsigned long long>(hs.rolledBack), static_cast<unsigned long long>(cyclesDiffer),
                         static_cast<unsigned long long>(deadRegsDiffer));
             if (mismatches)

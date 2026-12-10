@@ -37,9 +37,11 @@ namespace hle
 
     // Runs the microprogram natively when one is registered for this code and entry state. On success the
     // state, data memory and cyclesOut are updated and PATH1 packets were submitted (submitPath1Packet).
+    // programEnded = false: the native part stopped at state.pc with empty pipelines (every register live there
+    // exact) and the engine runs the rest.
     // `generation` identifies the code contents (PS2Memory VU1 code generation), 0 = unknown (hash every time).
     bool tryRun(VU1State &state, const uint8_t *code, uint32_t codeSize, uint8_t *data, uint32_t dataSize, GS *gs,
-                PS2Memory *memory, uint64_t generation, uint32_t maxCycles, uint64_t &cyclesOut);
+                PS2Memory *memory, uint64_t generation, uint32_t maxCycles, uint64_t &cyclesOut, bool &programEnded);
 
     // What the microcode can observe after a run ends (see above). vf: lane bits per register
     // (bit c = component c, x = 0).
@@ -51,12 +53,15 @@ namespace hle
         bool q = false, p = false, i = false, r = false, mac = false, status = false, clip = false;
     };
     Liveness exitLiveness(const uint8_t *code, uint32_t codeSize);
+    // Registers live on entry to the pair at pc (what a hand-off to the engine there must have exact).
+    Liveness livenessAt(const uint8_t *code, uint32_t codeSize, uint32_t pc);
     // Describes the first difference of the live state, or empty when equal (pc included).
     std::string compareLive(const VU1State &a, const VU1State &b, const Liveness &live);
 
     struct Stats
     {
         uint64_t runs = 0;     // runs executed natively
+        uint64_t partial = 0;  // runs started natively and finished on the engine
         uint64_t declined = 0; // registered program, run declined before starting
         uint64_t rolledBack = 0;
     };

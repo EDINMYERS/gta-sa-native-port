@@ -133,15 +133,24 @@ void ps2vu::FastVu::run(VU1State &state, uint8_t *code, uint32_t codeSize, uint8
     if (m_impl->vu1 && hle::enabled() && !m_impl->stopRequested && !m_impl->pending() && maxCycles > 0u)
     {
         uint64_t cycles = 0;
+        bool ended = false;
         if (hle::tryRun(state, code, codeSize, data, dataSize, &gs, memory, memory ? memory->getVU1CodeGeneration() : 0u,
-                        maxCycles, cycles))
+                        maxCycles, cycles, ended))
         {
             m_impl->cyc += cycles;
             m_impl->workingClip = state.clip;
             state.cycles = m_impl->cyc;
-            out = RunCounters{};
-            out.cycles = cycles;
-            out.programEnded = true;
+            if (ended || cycles >= maxCycles)
+            {
+                out = RunCounters{};
+                out.cycles = cycles;
+                out.programEnded = ended;
+                return;
+            }
+            // The rest of the run on the engine, from state.pc with empty pipelines.
+            m_impl->run(state, code, codeSize, data, dataSize, gs, memory, maxCycles - static_cast<uint32_t>(cycles),
+                        collectStats, out);
+            out.cycles += cycles;
             return;
         }
     }
