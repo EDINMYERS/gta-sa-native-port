@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 Spu2FrameRing::Spu2FrameRing(size_t capacityFrames, size_t prebufferFrames, size_t maxLatencyFrames, size_t targetLatencyFrames,
                              const Spu2RingShaping &shaping)
@@ -413,15 +415,176 @@ namespace
     };
 }
 
+namespace
+{
+    // Time-stretch for a guest slower than real time (PCSX2's approach, SoundTouch-style WSOLA): when the
+    // game produces audio at, say, 30/60 of real time, the ring would run dry every few hundred ms and
+    // the sound is cut. Instead the measured tempo stretches the audio (same pitch) to fill real time, so
+    // it plays continuously at the game's speed. Above ~97% of real time it is a pass-through and the
+    // ring's +-5% servo handles drift as before. PS2X_AUDIO_STRETCH=0 turns it off.
+    class Spu2TimeStretch
+    {
+    public:
+        Spu2TimeStretch()
+        {
+            const char *v = std::getenv("PS2X_AUDIO_STRETCH");
+            m_enabled = !(v && v[0] == '0');
+            m_mid.assign(kOverlap * 2u, 0.0f);
+            m_lastMeasure = std::chrono::steady_clock::now();
+        }
+
+        bool enabled() const { return m_enabled; }
+
+        // Feeds `frames` input frames; calls emit(samples, frames) with the (possibly stretched) output.
+        // `fill` = host ring queue / its target latency: a full queue speeds the tempo up (less output),
+        // an empty one slows it down, so stretched output tracks the device instead of overflowing.
+        template <typename Emit>
+        void process(const int16_t *samples, size_t frames, double fill, Emit &&emit)
+        {
+            measure(frames);
+            m_tempo = std::clamp(m_rate * std::clamp(1.0 + 0.5 * (fill - 1.0), 0.8, 1.6), 0.25, 1.0);
+            if (!m_stretching)
+            {
+                emit(samples, frames);
+                return;
+            }
+            const size_t old = m_in.size();
+            m_in.resize(old + frames * 2u);
+            for (size_t i = 0; i < frames * 2u; ++i)
+                m_in[old + i] = static_cast<float>(samples[i]);
+            run(emit);
+        }
+
+    private:
+        static constexpr size_t kSeg = 1536u;    // 32 ms segment
+        static constexpr size_t kOverlap = 384u; // 8 ms crossfade
+        static constexpr size_t kSeek = 384u;    // +-8 ms alignment search
+
+        template <typename Emit>
+        void run(Emit &&emit)
+        {
+            const size_t step = kSeg - kOverlap; // output frames per segment
+            for (int guard = 0; guard < 256; ++guard) // a block never needs more; never loop unbounded on the EE thread
+            {
+                const double nominal = m_pos;
+                const size_t lo = nominal > kSeek ? static_cast<size_t>(nominal) - kSeek : 0u;
+                const size_t hi = static_cast<size_t>(nominal) + kSeek;
+                if ((hi + kSeg) * 2u > m_in.size())
+                    break;
+                // Best alignment of the candidate's head with the previous segment's tail (mono, every 2nd frame).
+                size_t best = static_cast<size_t>(nominal);
+                if (m_primed)
+                {
+                    double bestScore = -1e300;
+                    for (size_t k = lo; k <= hi; k += 2u)
+                    {
+                        double corr = 0.0, energy = 1e-9;
+                        const float *c = &m_in[k * 2u];
+                        for (size_t i = 0; i < kOverlap; i += 2u)
+                        {
+                            const float a = m_mid[i * 2u] + m_mid[i * 2u + 1u];
+                            const float b = c[i * 2u] + c[i * 2u + 1u];
+                            corr += static_cast<double>(a) * b;
+                            energy += static_cast<double>(b) * b;
+                        }
+                        const double score = corr / std::sqrt(energy);
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            best = k;
+                        }
+                    }
+                }
+                m_out.resize(step * 2u);
+                const float *c = &m_in[best * 2u];
+                for (size_t i = 0; i < kOverlap; ++i)
+                {
+                    const float g = m_primed ? static_cast<float>(i) / static_cast<float>(kOverlap) : 1.0f;
+                    for (size_t ch = 0; ch < 2u; ++ch)
+                        m_out[i * 2u + ch] = toS16(m_mid[i * 2u + ch] * (1.0f - g) + c[i * 2u + ch] * g);
+                }
+                for (size_t i = kOverlap; i < step; ++i)
+                    for (size_t ch = 0; ch < 2u; ++ch)
+                        m_out[i * 2u + ch] = toS16(c[i * 2u + ch]);
+                std::memcpy(m_mid.data(), c + step * 2u, kOverlap * 2u * sizeof(float));
+                m_primed = true;
+                emit(m_out.data(), step);
+
+                // The nominal position advances on its own (as in SoundTouch): advancing from `best` could
+                // pick the same spot again and never consume input.
+                m_pos = nominal + static_cast<double>(step) * m_tempo;
+                // Drop input that no later search can reach.
+                const size_t drop = m_pos > kSeek ? static_cast<size_t>(m_pos) - kSeek : 0u;
+                if (drop != 0u)
+                {
+                    m_in.erase(m_in.begin(), m_in.begin() + static_cast<std::ptrdiff_t>(std::min(drop * 2u, m_in.size())));
+                    m_pos -= static_cast<double>(drop);
+                }
+            }
+        }
+
+        static int16_t toS16(float v)
+        {
+            return static_cast<int16_t>(std::clamp(std::lrint(v), -32768L, 32767L));
+        }
+
+        // Input rate against the wall clock, smoothed; hysteresis between pass-through and stretching.
+        void measure(size_t frames)
+        {
+            m_window += frames;
+            const auto now = std::chrono::steady_clock::now();
+            const double dt = std::chrono::duration<double>(now - m_lastMeasure).count();
+            if (dt < 0.25)
+                return;
+            const double rate = static_cast<double>(m_window) / dt / 48000.0;
+            m_window = 0u;
+            m_lastMeasure = now;
+            if (dt > 2.0)
+                return; // a stall (loading, debugger): ignore the sample
+            m_rate = m_rateValid ? m_rate * 0.7 + rate * 0.3 : rate;
+            m_rateValid = true;
+            if (!m_enabled)
+                return;
+            if (!m_stretching && m_rate < 0.92)
+            {
+                m_stretching = true;
+                m_primed = false;
+                m_in.clear();
+                m_pos = 0.0;
+            }
+            else if (m_stretching && m_rate > 0.97)
+            {
+                m_stretching = false; // the next blocks pass through; the ring's crossfade covers the seam
+                m_in.clear();
+            }
+        }
+
+        bool m_enabled = true;
+        bool m_stretching = false;
+        bool m_primed = false;
+        bool m_rateValid = false;
+        double m_rate = 1.0;
+        double m_tempo = 1.0;
+        double m_pos = 0.0;
+        size_t m_window = 0u;
+        std::chrono::steady_clock::time_point m_lastMeasure;
+        std::vector<float> m_in;  // interleaved stereo input not yet consumed
+        std::vector<float> m_mid; // tail of the previous segment (kOverlap frames)
+        std::vector<int16_t> m_out;
+    };
+}
+
 void Spu2AudioOutput::submit(const int16_t *samples, size_t frames)
 {
     static Spu2WavCapture capture;
+    static Spu2TimeStretch stretch;
     capture.append(samples, frames);
     if (!m_impl->started && !m_impl->unavailable)
         m_impl->start();
     if (m_impl->started)
     {
-        g_pushedFrames.fetch_add(frames, std::memory_order_relaxed);
-        m_impl->ring.push(samples, frames);
+        g_pushedFrames.fetch_add(frames, std::memory_order_relaxed); // guest rate, as the perf log reports
+        const double fill = static_cast<double>(m_impl->ring.available()) / static_cast<double>(kTargetLatencyFrames);
+        stretch.process(samples, frames, fill, [this](const int16_t *s, size_t n) { m_impl->ring.push(s, n); });
     }
 }
