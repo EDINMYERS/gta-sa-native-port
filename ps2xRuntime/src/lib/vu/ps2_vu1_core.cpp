@@ -1854,8 +1854,23 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         const bool fastStats = m_unit == Unit::VU1 && vu1StatsEnabled();
         const int64_t fastStartNs = fastStats ? vu1StatsNowNs() : 0;
         ps2vu::RunCounters counters;
+        const uint32_t entryPc = m_state.pc;
         fastFor(this, m_unit == Unit::VU1, m_state)
             .run(m_state, vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles, fastStats, counters);
+        if (counters.budgetHit)
+        {
+            // Which microprogram ran away: entry PC plus the VI registers it loops on (12-10 diagnosis of the
+            // ~5/s VU1 budget cut-offs seen in gameplay; the fast engine's own message only has the exit PC).
+            static std::atomic<uint32_t> s_entryLogs[2] = {};
+            const uint32_t n = s_entryLogs[m_unit == Unit::VU1 ? 1 : 0].fetch_add(1u, std::memory_order_relaxed);
+            if (n < 16u || (n & 0xFFu) == 0u)
+            {
+                std::fprintf(stderr, "[VU%c budget] entry pc=0x%x exit pc=0x%x vi1..6=%d,%d,%d,%d,%d,%d vi12..15=%d,%d,%d,%d (n=%u)\n",
+                             m_unit == Unit::VU1 ? '1' : '0', entryPc, m_state.pc,
+                             m_state.vi[1], m_state.vi[2], m_state.vi[3], m_state.vi[4], m_state.vi[5], m_state.vi[6],
+                             m_state.vi[12], m_state.vi[13], m_state.vi[14], m_state.vi[15], n + 1u);
+            }
+        }
         if (fastStats)
         {
             Vu1StatCounters &s = vu1Stats();

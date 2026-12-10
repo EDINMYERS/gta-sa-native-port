@@ -3,12 +3,14 @@
 #include "runtime/pc_keymap.h"
 #include "ps2_host_backend.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 // Live PS2 pad mapping (Pad.cpp's own keyboard/gamepad mapping is only a fallback that is never reached).
 //
@@ -99,6 +101,126 @@ namespace
     std::atomic<uint8_t> g_activeDevice{static_cast<uint8_t>(Device::KeyboardMouse)};
     std::atomic<bool> g_mouseLocked{false};
     std::atomic<bool> g_mouseFlipY{false}; // F3 toggle: invert the mouse's vertical axis everywhere
+
+    // PS2X_PAD_SCRIPT=<file>: scripted pad for unattended play tests. Times count from the first frame the game
+    // context is on foot (gameplay start; a game without a context source starts at the first pad read).
+    // Each line: <start_s> <duration_s> <token>...   tokens: CROSS SQUARE TRIANGLE CIRCLE L1 R1 L2 R2 L3 R3
+    // START SELECT UP DOWN LEFT RIGHT, LX=n LY=n RX=n RY=n (0..255, 128 = centre). '#' starts a comment.
+    // Steps may overlap (buttons OR together, the later step's sticks win). Merged on top of the real devices.
+    class PadScript
+    {
+    public:
+        PadScript()
+        {
+            const char *path = std::getenv("PS2X_PAD_SCRIPT");
+            if (!path || !*path)
+                return;
+            std::FILE *f = std::fopen(path, "r");
+            if (!f)
+            {
+                std::printf("[padscript] cannot open %s\n", path);
+                return;
+            }
+            char line[512];
+            while (std::fgets(line, sizeof(line), f))
+            {
+                if (char *hash = std::strchr(line, '#'))
+                    *hash = '\0';
+                Step s;
+                char *save = nullptr;
+                char *tok = strtok_s(line, " \t\r\n", &save);
+                if (!tok)
+                    continue;
+                s.start = std::atof(tok);
+                tok = strtok_s(nullptr, " \t\r\n", &save);
+                if (!tok)
+                    continue;
+                s.end = s.start + std::atof(tok);
+                while ((tok = strtok_s(nullptr, " \t\r\n", &save)) != nullptr)
+                    parseToken(tok, s);
+                m_steps.push_back(s);
+            }
+            std::fclose(f);
+            m_enabled = !m_steps.empty();
+            std::printf("[padscript] %zu steps from %s (clock starts on foot)\n", m_steps.size(), path);
+        }
+
+        bool enabled() const { return m_enabled; }
+
+        void apply(VirtualPad &pad, bool gameplay)
+        {
+            using clock = std::chrono::steady_clock;
+            if (!m_started)
+            {
+                if (!gameplay)
+                    return;
+                m_started = true;
+                m_t0 = clock::now();
+                std::printf("[padscript] clock started\n");
+            }
+            const double t = std::chrono::duration<double>(clock::now() - m_t0).count();
+            for (size_t i = 0; i < m_steps.size(); ++i)
+            {
+                const Step &s = m_steps[i];
+                if (t < s.start || t >= s.end)
+                    continue;
+                if (i >= m_logged)
+                {
+                    m_logged = i + 1;
+                    std::printf("[padscript] t=%.1f step %zu\n", t, i);
+                }
+                pad.pressed |= s.buttons;
+                if (s.lx >= 0) pad.lx = static_cast<uint8_t>(s.lx);
+                if (s.ly >= 0) pad.ly = static_cast<uint8_t>(s.ly);
+                if (s.rx >= 0) pad.rx = static_cast<uint8_t>(s.rx);
+                if (s.ry >= 0) pad.ry = static_cast<uint8_t>(s.ry);
+            }
+        }
+
+    private:
+        struct Step
+        {
+            double start = 0.0, end = 0.0;
+            uint16_t buttons = 0;
+            int lx = -1, ly = -1, rx = -1, ry = -1;
+        };
+
+        static void parseToken(const char *tok, Step &s)
+        {
+            static const struct { const char *name; uint16_t bit; } kNames[] = {
+                {"CROSS", btn::Cross}, {"SQUARE", btn::Square}, {"TRIANGLE", btn::Triangle}, {"CIRCLE", btn::Circle},
+                {"L1", btn::L1}, {"R1", btn::R1}, {"L2", btn::L2}, {"R2", btn::R2}, {"L3", btn::L3}, {"R3", btn::R3},
+                {"START", btn::Start}, {"SELECT", btn::Select}, {"UP", btn::Up}, {"DOWN", btn::Down},
+                {"LEFT", btn::Left}, {"RIGHT", btn::Right}};
+            for (const auto &n : kNames)
+                if (std::strcmp(tok, n.name) == 0)
+                {
+                    s.buttons |= n.bit;
+                    return;
+                }
+            int *axis = nullptr;
+            if (std::strncmp(tok, "LX=", 3) == 0) axis = &s.lx;
+            else if (std::strncmp(tok, "LY=", 3) == 0) axis = &s.ly;
+            else if (std::strncmp(tok, "RX=", 3) == 0) axis = &s.rx;
+            else if (std::strncmp(tok, "RY=", 3) == 0) axis = &s.ry;
+            if (axis)
+                *axis = std::clamp(std::atoi(tok + 3), 0, 255);
+            else
+                std::printf("[padscript] unknown token '%s'\n", tok);
+        }
+
+        std::vector<Step> m_steps;
+        bool m_enabled = false;
+        bool m_started = false;
+        size_t m_logged = 0;
+        std::chrono::steady_clock::time_point m_t0;
+    };
+
+    PadScript &padScript()
+    {
+        static PadScript s;
+        return s;
+    }
     std::atomic<bool> g_kbmPulse{false}; // a runtime hotkey (F2) counts as keyboard use
     std::mutex g_trackerMutex;
     ActiveDeviceTracker g_tracker{Device::KeyboardMouse};
@@ -409,7 +531,9 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
         g_activeDevice.store(static_cast<uint8_t>(active), std::memory_order_relaxed);
     }
 
-    const VirtualPad merged = merge(pad, kbm);
+    VirtualPad merged = merge(pad, kbm);
+    if (padScript().enabled())
+        padScript().apply(merged, !pcKeys || ctx != GameContext::Menu);
     const uint16_t btns = static_cast<uint16_t>(~merged.pressed); // active-low on the wire
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
