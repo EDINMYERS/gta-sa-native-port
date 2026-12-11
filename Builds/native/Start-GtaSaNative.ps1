@@ -28,7 +28,7 @@ param(
     [int]   $GsThreads = 0, # PS2X_GS_THREADS=N raster threads (0 = runtime default; 4 measured no gain 12-09)
     [ValidateSet('0','1','2')][string]$Vu1Async = '2', # PS2X_VU1_ASYNC: 2 = VU1 stage + GS stage threads (default 12-09, ~+15%), 0 = off
     [switch]$TraceCalls,    # PS2X_TRACE_CALLS=1: per-function enter/exit trace to <RunDir>\ps2_log.txt (very slow, huge)
-    [switch]$PcPrompts      # 12-11 WIP (not verified in game yet): PC key names in prompts via TEXT\AMERICAN_PCKEYS.GXT
+    [switch]$Ps2Prompts     # keep PS2 pad buttons in prompts (default 12-12: 2005 PC wording with PC keys, TEXT\AMERICAN_PCKEYS.GXT)
 )
 
 Set-StrictMode -Version 2
@@ -111,7 +111,7 @@ if ($GsThreads -gt 0) { $envPlan['PS2X_GS_THREADS'] = [string]$GsThreads }
 # Tools\gxt\New-PcKeysGxt.ps1. Generated here once if missing and the PC game is installed.
 $pcKeysGxt = Join-Path $RunDir 'TEXT\AMERICAN_PCKEYS.GXT'
 $envPlan['PS2X_VFS_REDIRECT'] = $null
-if ($PcPrompts) {
+if (-not $Ps2Prompts) {
     $gen = Join-Path $PSScriptRoot '..\..\Tools\gxt\New-PcKeysGxt.ps1'
     $pcGxt = 'C:\Program Files (x86)\Rockstar Games\GTA San Andreas\text\american.gxt'
     if (-not (Test-Path -LiteralPath $pcKeysGxt) -and (Test-Path -LiteralPath $gen) -and (Test-Path -LiteralPath $pcGxt)) {

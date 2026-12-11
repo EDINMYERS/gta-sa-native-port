@@ -1,4 +1,4 @@
-# Builds TEXT\AMERICAN_PCKEYS.GXT: the PS2 AMERICAN.GXT where every prompt that shows PS2 pad buttons takes the
+﻿# Builds TEXT\AMERICAN_PCKEYS.GXT: the PS2 AMERICAN.GXT where every prompt that shows PS2 pad buttons takes the
 # 2005 PC wording (PC american.gxt, same key), with ~k~~ACTION~ written out as the port's PC default key.
 # Inputs are read-only; the PS2 file is not modified. The launcher serves the result via PS2X_VFS_REDIRECT.
 param(
@@ -22,7 +22,7 @@ $keyName = @{
     PED_SNIPER_ZOOM_OUT = 'PGDN'; PED_LOOKBEHIND = 'MMB'; PED_DUCK = 'C'; VEHICLE_TURRETUP = 'NUM 2'
     VEHICLE_TURRETDOWN = 'NUM 8'; VEHICLE_TURRETLEFT = 'NUM 4'; VEHICLE_TURRETRIGHT = 'NUM 6'
     VEHICLE_RADIO_STATION_UP = 'INS'; VEHICLE_RADIO_STATION_DOWN = 'R'; CAMERA_CHANGE_VIEW_ALL_SITUATIONS = 'V'
-    VEHICLE_LOOKBEHIND = 'MMB'; PED_CYCLE_TARGET_LEFT = '['; PED_CYCLE_TARGET_RIGHT = ']'; PED_WALK = 'LALT'
+    VEHICLE_LOOKBEHIND = 'MMB'; PED_CYCLE_TARGET_LEFT = '['; PED_CYCLE_TARGET_RIGHT = ']'; PED_WALK = 'LALT'; SNEAK_ABOUT = 'LALT'
 }
 
 function Read-Gxt([string]$p) {
@@ -58,7 +58,6 @@ $glyph = '~[XTOoqKJMVACudLR<>]~'
 $changed = 0; $missing = [Collections.Generic.HashSet[string]]::new()
 foreach ($t in $ps2.Tables) {
     foreach ($e in $t.Entries) {
-        if ($e.Text -cnotmatch $glyph) { continue }
         $pcVal = $pcText["$($t.Name):$($e.Crc)"]
         if (-not $pcVal -or $pcVal -notmatch '~k~') { continue }
         $e.Text = [regex]::Replace($pcVal, '~k~~([A-Z0-9_]+)~', {
@@ -89,6 +88,12 @@ $ms.Position = $tablPos
 for ($i = 0; $i -lt $ps2.Tables.Count; $i++) {
     $nb = [byte[]]::new(8); [Text.Encoding]::ASCII.GetBytes($ps2.Tables[$i].Name).CopyTo($nb, 0); $w.Write($nb); $w.Write([uint32]$offsets[$i])
 }
-$w.Flush(); [IO.File]::WriteAllBytes($Out, $ms.ToArray())
+$w.Flush()
+# Same length as the PS2 file: the game reads the text by disc sector with the original size, and the folder disc
+# keeps every LSN. Zero padding after the last table is never read as text.
+$origLen = (Get-Item -LiteralPath $Ps2Gxt).Length
+if ($ms.Length -gt $origLen) { throw "PC-keys GXT is $($ms.Length - $origLen) bytes longer than the PS2 file; shorten key names" }
+$ms.Position = $ms.Length; $w.Write([byte[]]::new($origLen - $ms.Length)); $w.Flush()
+[IO.File]::WriteAllBytes($Out, $ms.ToArray())
 "wrote $Out ($($ms.Length) bytes), $changed prompts use PC keys"
 if ($missing.Count) { "actions without a key name: $($missing -join ', ')" }

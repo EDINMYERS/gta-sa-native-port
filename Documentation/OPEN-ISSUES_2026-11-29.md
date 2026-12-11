@@ -530,3 +530,5 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 - skinhle merged; launcher default PS2X_VU1_HLE=1. Movies-on bike route: gameplay 23 -> 28 vps (+20%), 88k native runs, 0 rollbacks, image identical.
 - Launcher paths relative to the script.
 
+- 12-12 PC prompts DONE (default): IOP folder-disc redirect, GXT padded to the original size, 480 prompts (every PS2 text whose PC 2005 version uses keys, incl. 'left analog stick' wording). In game: 'Use W, S, A and D to move Carl.', 'To pedal hold down W.'. Movies-on default run clean. -Ps2Prompts keeps PS2 buttons.
+
