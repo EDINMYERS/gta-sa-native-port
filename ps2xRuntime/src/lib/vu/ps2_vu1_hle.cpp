@@ -295,6 +295,14 @@ namespace hle
             if (d.eBit)
                 entries.push_back((i + 2u) * 8u % codeSize);
         }
+        // Pairs some branch jumps to (a jump right after a constant load can also be reached without it).
+        std::vector<bool> isTarget(n, false);
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const DPair &b = pairs[i];
+            if (isBranch(b.lKind) && b.lKind != LK_JR && b.lKind != LK_JALR && !b.iBit)
+                isTarget[((static_cast<uint32_t>(static_cast<int32_t>(i * 8u) + 8 + b.lImm * 8) & 0x3FFFu) % codeSize) / 8u] = true;
+        }
         // Successors.
         std::vector<std::vector<uint32_t>> succ(n);
         constexpr uint32_t kEnd = ~0u;
@@ -324,7 +332,19 @@ namespace hle
                         if (w.iBit || w.viWReg != b.lIs)
                             continue;
                         if (w.lKind == LK_IADDIU && w.lIs == 0u && static_cast<uint32_t>(w.lImm) * 8u < codeSize)
+                        {
                             local.push_back(static_cast<uint32_t>(w.lImm) * 8u);
+                            // A branch into the pairs after the load reaches the jump with another value.
+                            for (uint32_t k = i - back; k <= i - 1u; ++k)
+                                if (isTarget[k])
+                                {
+                                    local.insert(local.end(), jumpTargets[b.lIs].begin(), jumpTargets[b.lIs].end());
+                                    if (jumpTargets[b.lIs].empty())
+                                        for (uint32_t t = 0; t < n; ++t)
+                                            local.push_back(t * 8u);
+                                    break;
+                                }
+                        }
                         break;
                     }
                     const auto &targets = local.empty() ? jumpTargets[b.lIs] : local;
