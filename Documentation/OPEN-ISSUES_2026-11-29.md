@@ -524,3 +524,9 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 
 - NEXT SESSION (user, 12-11): start with a full project audit (fails, unnoticed issues, best-port strategies) -> Analysis\AUDIT_<date>.md, then fix by player impact.
 
+
+### 12-12 audit + skin HLE default
+- Audit: Analysis\AUDIT_2026-12-12.md (local). PCSX2 patches for our exact ELF (v3.00, CRC 2C6BE434) found: 60 FPS flag, PC look (no colour filter / ghosting), widescreen (code patches -> need hooks in a recompiled port).
+- skinhle merged; launcher default PS2X_VU1_HLE=1. Movies-on bike route: gameplay 23 -> 28 vps (+20%), 88k native runs, 0 rollbacks, image identical.
+- Launcher paths relative to the script.
+

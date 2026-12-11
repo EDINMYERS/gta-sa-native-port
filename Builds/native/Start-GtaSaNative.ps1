@@ -101,6 +101,11 @@ if (-not [Environment]::GetEnvironmentVariable('PS2X_VU1_ASYNC', 'Process')) {  
     # without GS commands after a vblank); async=2 without lag shows them and is within ~5-10% of lag in gameplay.
     if ($Vu1Async -ne '0') { $envPlan['PS2X_VU1_ASYNC'] = $Vu1Async; $envPlan['PS2X_VU1_ASYNC_VBLANK'] = $null }
 }
+if (-not [Environment]::GetEnvironmentVariable('PS2X_VU1_HLE', 'Process')) {      # an explicit env value (A/B runs) wins
+    # 12-12: native VU1 skin/ped pipeline (skinhle fd3706d, bit-exact on 3 captures). Movies-on bike route:
+    # gameplay 23 -> 28 vps, ~88k native runs, 0 rollbacks, image identical. PS2X_VU1_HLE=0 turns it off.
+    $envPlan['PS2X_VU1_HLE'] = '1'
+}
 if ($GsThreads -gt 0) { $envPlan['PS2X_GS_THREADS'] = [string]$GsThreads }
 # 12-11: prompts with PC key names (2005 PC wording), built from the player's own PS2 + PC text by
 # Tools\gxt\New-PcKeysGxt.ps1. Generated here once if missing and the PC game is installed.
