@@ -61,6 +61,7 @@ namespace ps2vu
         double coverage = 1.0;
         uint32_t files = 16;
         uint64_t minPairs = 1; // variants that ran fewer pairs are skipped
+        uint32_t maxBlockPairs = 100; // longer blocks are skipped: their generated functions get stack frames big enough to overflow a 1 MiB thread stack
     };
     bool aotEmit(const std::string &dir, const AotEmitOptions &options, std::string &summary);
 }

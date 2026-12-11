@@ -2,7 +2,7 @@
 // the trace engine, which compiles every block per entry timing state, then emits the most executed
 // compiled blocks as C++ (see src/lib/vu/ps2_vu1_aot.h):
 //
-//   ps2x_vu1_aot <outDir> <captureDir> [<captureDir>...] [--coverage F] [--files N] [--min-pairs N] [--limit N]
+//   ps2x_vu1_aot <outDir> <captureDir> [<captureDir>...] [--coverage F] [--files N] [--min-pairs N] [--max-block-pairs N] [--limit N]
 //
 // --coverage: fraction of the traced pairs the emitted blocks must cover (default 1.0: every block that ran).
 // Configure the runtime with -DPS2X_VU1_AOT_DIR=<outDir> to compile the output in, and run with
@@ -104,7 +104,7 @@ int main(int argc, char **argv)
     if (argc < 3)
     {
         std::fprintf(stderr, "usage: ps2x_vu1_aot <outDir> <captureDir> [<captureDir>...] [--coverage F] [--files N] "
-                             "[--min-pairs N] [--limit N]\n");
+                             "[--min-pairs N] [--max-block-pairs N] [--limit N]\n");
         return 2;
     }
     const std::string outDir = argv[1];
@@ -118,6 +118,8 @@ int main(int argc, char **argv)
             options.coverage = std::atof(argv[++i]);
         else if (a == "--files" && i + 1 < argc)
             options.files = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
+        else if (a == "--max-block-pairs" && i + 1 < argc)
+            options.maxBlockPairs = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         else if (a == "--min-pairs" && i + 1 < argc)
             options.minPairs = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--limit" && i + 1 < argc)
