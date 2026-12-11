@@ -521,3 +521,6 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 - PC key prompts WIP: Tools\gxt\New-PcKeysGxt.ps1 builds TEXT\AMERICAN_PCKEYS.GXT from the PS2 GXT + the installed PC 2005 american.gxt (317 prompts, ~k~ written out as PC keys). Runtime PS2X_VFS_REDIRECT (VFS, EE CD stub, IOP cdvd). The first two hooks never fired (the game reads text via IOP cdvd); the IOP hook is built, test pending. Launcher: -PcPrompts (opt-in until verified).
 - AOT v3 (aot_v3.sh in rwpipe worktree) was started; check its output (vu1aot_v3, replay bit-exact + gameplay no crash) before using it in the game.
 - Agent running: native skinned/ped VU1 pipeline (worktree PS2Recomp-wt\skinhle, branch gta-sa-skinhle), report Analysis\agent-reports\skinhle_2026-12-11.md.
+
+- NEXT SESSION (user, 12-11): start with a full project audit (fails, unnoticed issues, best-port strategies) -> Analysis\AUDIT_<date>.md, then fix by player impact.
+

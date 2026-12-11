@@ -18,10 +18,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Exe        = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS\Builds\native\build\Release\gta_sa_native.exe',
-    [string]$RunDir     = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS\Runtime\run_2026-11-28',
+    [string]$Exe        = (Join-Path $PSScriptRoot 'build\Release\gta_sa_native.exe'),
+    [string]$RunDir     = (Join-Path $PSScriptRoot '..\..\Runtime\run_2026-11-28'),
     [int]   $TimeoutSec = 0,
-    [string]$LogDir     = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS\Logs',
+    [string]$LogDir     = (Join-Path $PSScriptRoot '..\..\Logs'),
     [switch]$GsSync,        # PS2X_GS_ASYNC=0: rasterize on the game thread (slower, simpler crash attribution)
     [switch]$GsStats,       # PS2X_GS_STATS=1: GS time breakdown every 5 s (noisy)
     [ValidateSet('gpu','cpu')][string]$GsBackend = 'gpu', # PS2X_GS_BACKEND: gpu = OpenGL renderer (default 12-10, gameplay 13-18 -> 30 vps; falls back to cpu if GL 4.5 fails)
