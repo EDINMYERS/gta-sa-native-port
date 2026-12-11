@@ -512,3 +512,12 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 - VU1 budget cut-offs ~1.3-5/s in gameplay; entry pc mostly 0x0, exits 0x440/0x630/0x700/0xa10/0x1070; repro offline in Logs\vu1cap_gameplay (pc=0xc00). Assigned to the VU1 agent.
 - Speed numbers invalid while the agent compiles (CPU 74%): 21-23 vps no screenshots, 15-19 with PS2X_SCREENSHOT_EVERY=2. Re-measure with the CPU free.
 - Release plan draft: Documentation\RELEASE-PLAN_2026-12-10.md.
+
+### 12-11 session
+- VU1 agent work merged (f63d5f3): budget 65536 -> 4M cycles (PS2X_VU1_BUDGET). In game 11 min incl. first mission: 0 VU1 cut-offs (was ~5/s). HLE framework merged, off by default.
+- Speed measured with CPU free: 17-30 vps in streets (downtown bike ~17). Main gap remains speed.
+- Saves (OI-24) still untested: no SA save on PCSX2 cards; the first mission's bike chase is impractical to drive by screenshot at 37% speed. Retest once faster or by the user.
+- Cutscene skip: Space skipped the intro but not the "Big Smoke" mission cutscene (two 0.6-0.8 s holds). To check.
+- PC key prompts WIP: Tools\gxt\New-PcKeysGxt.ps1 builds TEXT\AMERICAN_PCKEYS.GXT from the PS2 GXT + the installed PC 2005 american.gxt (317 prompts, ~k~ written out as PC keys). Runtime PS2X_VFS_REDIRECT (VFS, EE CD stub, IOP cdvd). The first two hooks never fired (the game reads text via IOP cdvd); the IOP hook is built, test pending. Launcher: -PcPrompts (opt-in until verified).
+- AOT v3 (aot_v3.sh in rwpipe worktree) was started; check its output (vu1aot_v3, replay bit-exact + gameplay no crash) before using it in the game.
+- Agent running: native skinned/ped VU1 pipeline (worktree PS2Recomp-wt\skinhle, branch gta-sa-skinhle), report Analysis\agent-reports\skinhle_2026-12-11.md.
