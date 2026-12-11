@@ -333,6 +333,7 @@ namespace hle
 
     // Program implementations.
     Result runWorldA(Ctx &ctx, uint32_t entryPc, bool mscal);
+    Result runSkin(Ctx &ctx, uint32_t entryPc, bool mscal);
 }
 }
 

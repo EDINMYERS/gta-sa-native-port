@@ -265,6 +265,7 @@ int main(int argc, char **argv)
         // engine one cycle at a time. Also prints the end pc of every run (which E-bit it left through).
         ps2vu::setEngineOverride(ps2vu::Engine::Fast);
         std::map<uint32_t, uint64_t> hist;
+        std::map<uint32_t, uint64_t> cyc; // cycles (issue + stall) per pc
         std::map<uint32_t, uint64_t> ends;
         std::vector<uint8_t> gifOut;
         const char *seqEnv = std::getenv("PS2X_PCTRACE_SEQ"); // per-cycle issue log of the Nth matching run (1 = first)
@@ -306,6 +307,7 @@ int main(int argc, char **argv)
                 fv.run(st, mem.getVU1Code(), r.header.codeSize, mem.getVU1Data(), r.header.dataSize, gs, &mem, 1u, false, rc);
                 if (rc.pairs)
                     ++hist[pc];
+                ++cyc[pc];
                 if (seqDump && matched == seqRun)
                     std::printf("seq %5u %s %04x mac %04x vi05 %d vi06 %d\n", step, rc.pairs ? "issue" : "stall", pc, st.mac & 0xFFFFu, st.vi[5], st.vi[6]);
                 if (rc.programEnded)
@@ -320,7 +322,7 @@ int main(int argc, char **argv)
         for (const auto &[pc, n] : ends)
             std::printf("end %04x %llu\n", pc, static_cast<unsigned long long>(n));
         for (const auto &[pc, n] : hist)
-            std::printf("%04x %llu\n", pc, static_cast<unsigned long long>(n));
+            std::printf("%04x %llu cyc %llu\n", pc, static_cast<unsigned long long>(n), static_cast<unsigned long long>(cyc[pc]));
         return 0;
     }
 
