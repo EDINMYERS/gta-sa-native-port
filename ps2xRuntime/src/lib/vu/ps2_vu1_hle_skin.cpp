@@ -44,6 +44,147 @@ namespace hle
             const char *v = std::getenv("PS2X_HLE_SKIN_OFF"); // debugging aid: comma list of stages to leave to the engine
             return v && std::strstr(v, name) != nullptr;
         }
+
+        const __m128 kVf00 = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+
+        // 0x350 - 0xfc0: prelight colours. Light records from 980 (979 = vf11), type in the int16 of .w:
+        //   1    directional (2 qwords): colour * 1020.z, direction through the 976-978 matrix (scaled by 976.w);
+        //   2    ambient (1 qword):      colour * 1020.x;
+        //   0x80-0x82 point/spot (handed to the engine at 0x3e0);
+        //   anything else ends the list: colour = min(colour, 255) * 1019 (xyzw).
+        // Every light pass works on blocks of 4 vertices (vi01 .. vi11, step 16): up to 3 slots past the batch are
+        // written too, as the microcode does.
+        Result runLights(Ctx &ctx, int32_t top, int32_t vi10, int32_t vi11)
+        {
+            VU1State &s = ctx.s;
+            const __m128 vf00 = kVf00;
+            const __m128 zero = _mm_setzero_ps();
+            const int32_t blocks = (vi16(vi11 - top) & 0xFFFF) / 16;
+
+            // 0x350 - 0x3d8
+            s.vi[6] = ctx.ilw(1012, 0);
+            s.vi[7] = ctx.ilw(1012, 1);
+            s.vi[8] = ctx.ilw(1012, 2);
+            s.vi[9] = ctx.ilw(1012, 3);
+            s.vf[15][3] = lane(fmac<AR_SUB>(vf00, vf00, zero, 0x8u), 3);       // sub.w vf15, vf00, vf00
+            const __m128 vf03 = ctx.load(1020);
+            __m128 vf25 = blend(fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 0x7u),    // addw.xyz vf25, vf00, vf00w
+                                fmac<AR_ADD>(vf00, bc(vf00, 0), zero, 0x8u), 0x8u); // addx.w vf25, vf00, vf00x
+            __m128 vf08 = ctx.load(976), vf09 = ctx.load(977);
+            s.vf[24][3] = lane(fmac<AR_ADD>(vf03, bc(vf00, 0), zero, 0x8u), 3); // addx.w vf24, vf03, vf00x
+            __m128 vf27 = blend(ld(s.vf[27]), vf00, 0x6u);                       // move.yz vf27, vf00
+            vf27 = blend(vf27, fmac<AR_SUB>(vf00, bc(vf03, 3), zero, 0x8u), 0x8u); // subw.w vf27, vf00, vf03w
+            vf27 = blend(vf27, fmac<AR_ADD>(vf00, bc(vf03, 3), zero, 0x1u), 0x1u); // addw.x vf27, vf00, vf03w
+            st(s.vf[3], vf03);
+            st(s.vf[25], vf25);
+            st(s.vf[27], vf27);
+            s.vi[4] = 1;
+            s.i = 1.0f / 128.0f;
+            if (ctx.ilw(980, 3) == 0)
+            {
+                // ibeq vi03, vi00 -> 0xfc0 (no lights)
+                st(s.vf[8], vf08);
+                st(s.vf[9], vf09);
+                s.vi[3] = 0;
+                s.pc = 0xFC0u;
+                ctx.cycles += 12u;
+                return Result::Continue;
+            }
+            __m128 vf10 = ctx.load(978);
+            vf08 = blend(vf08, fmac<AR_MUL>(vf08, bc(vf08, 3), zero, 0x7u), 0x7u);
+            vf09 = blend(vf09, fmac<AR_MUL>(vf09, bc(vf08, 3), zero, 0x7u), 0x7u);
+            vf10 = blend(vf10, fmac<AR_MUL>(vf10, bc(vf08, 3), zero, 0x7u), 0x7u);
+            st(s.vf[26], fmac<AR_MUL>(vf27, _mm_set1_ps(1.0f / 128.0f), zero, 0xFu)); // muli.xyzw vf26, vf27
+            const __m128 vf11 = ctx.load(979);
+            st(s.vf[8], vf08);
+            st(s.vf[9], vf09);
+            st(s.vf[10], vf10);
+            st(s.vf[11], vf11);
+            s.vi[5] = 2;
+            int32_t vi02 = 980;
+            ctx.cycles += 20u;
+
+            for (;;)
+            {
+                // 0x3e0: dispatch on the type
+                const int32_t type = ctx.ilw(vi02, 3);
+                if (type == 0x80 || type == 0x81 || type == 0x82)
+                {
+                    // Point/spot lights: the engine runs this light and the rest of the list.
+                    s.vi[2] = vi02;
+                    s.pc = 0x3E0u;
+                    return Result::Continue;
+                }
+                const __m128 vf05 = ctx.load(vi02 + 1);
+                __m128 vf04 = ctx.load(vi02);
+                s.vi[6] = 0x80;
+                if (type == 2)
+                {
+                    // 0x608: ambient. vf04.xyz *= vf03.x; colour.xyz += vf04
+                    vf04 = fmac<AR_MUL>(vf04, bc(vf03, 0), zero, 0x7u);
+                    for (int32_t v = 0; v < 4 * blocks; ++v)
+                    {
+                        const int32_t q = top + 4 * v + 2;
+                        ctx.store(q, fmac<AR_ADD>(ctx.load(q), vf04, zero, 0x7u), 0x7u);
+                    }
+                    vi02 = vi16(vi02 + 1);
+                    ctx.cycles += 12u + 9u * static_cast<uint32_t>(blocks);
+                    continue;
+                }
+                // 0x408 - 0x418: vf07.xyz = direction through the matrix
+                __m128 acc = fmac<AR_MUL>(vf08, bc(vf05, 0), zero, 0x7u);
+                acc = fmac<AR_MADD>(vf09, bc(vf05, 1), acc, 0x7u);
+                __m128 vf07 = fmac<AR_MADD>(vf10, bc(vf05, 2), acc, 0x7u);
+                s.vi[7] = 0x81;
+                if (type == 1)
+                {
+                    // 0x4e8: directional. d = -vf07; L = vf04 * vf03.z; colour.xyz += L * max(dot(n, d), 0)
+                    // with the microcode's per-slot summation order of the products.
+                    vf07 = fmac<AR_SUB>(vf00, vf07, zero, 0x7u);
+                    vf04 = fmac<AR_MUL>(vf04, bc(vf03, 2), zero, 0x7u);
+                    for (int32_t b = 0; b < blocks; ++b)
+                    {
+                        const int32_t B = top + 16 * b;
+                        const __m128 p0 = fmac<AR_MUL>(ctx.load(B + 3), vf07, zero, 0x7u);
+                        const __m128 p1 = fmac<AR_MUL>(ctx.load(B + 7), vf07, zero, 0x7u);
+                        const __m128 p2 = fmac<AR_MUL>(ctx.load(B + 11), vf07, zero, 0x7u);
+                        const __m128 p3 = fmac<AR_MUL>(ctx.load(B + 15), vf07, zero, 0x7u);
+                        // vf24.x = (p0.x + p0.z) + p0.y; .y = (p1.y + p1.x) + p1.z; .z = (p2.z + p2.y) + p2.x;
+                        // .w = p3.x + (p3.y + p3.z)
+                        const __m128 a = _mm_setr_ps(lane(p0, 0), lane(p1, 1), lane(p2, 2), lane(p3, 1));
+                        const __m128 b1 = _mm_setr_ps(lane(p0, 2), lane(p1, 0), lane(p2, 1), lane(p3, 2));
+                        const __m128 b2 = _mm_setr_ps(lane(p0, 1), lane(p1, 2), lane(p2, 0), lane(p3, 0));
+                        const __m128 sum = fmac<AR_ADD>(fmac<AR_ADD>(a, b1, zero, 0xFu), b2, zero, 0xFu);
+                        const __m128 dot = vmax(sum, zero);
+                        for (uint32_t j = 0; j < 4u; ++j)
+                        {
+                            const int32_t q = B + 4 * static_cast<int32_t>(j) + 2;
+                            const __m128 c = fmac<AR_ADD>(ctx.load(q), vf00, zero, 0x7u); // adda.xyz ACC, col, vf00
+                            ctx.store(q, fmac<AR_MADD>(vf04, bc(dot, j), c, 0x7u), 0x7u);
+                        }
+                    }
+                    vi02 = vi16(vi02 + 2);
+                    ctx.cycles += 30u + 19u * static_cast<uint32_t>(blocks);
+                    continue;
+                }
+                // 0x448: end of the list. colour = min(colour, 255) * 1019 (xyzw)
+                const __m128 vf20 = ctx.load(1019);
+                const __m128 i255 = _mm_set1_ps(255.0f);
+                for (int32_t v = 0; v < 4 * blocks; ++v)
+                {
+                    const int32_t q = top + 4 * v + 2;
+                    ctx.store(q, fmac<AR_MUL>(vmin(ctx.load(q), i255), vf20, zero, 0xFu), 0xFu);
+                }
+                s.vi[2] = vi02;
+                s.vi[3] = vi16(vi11 + 16);
+                s.vi[6] = 0x82;
+                s.i = 255.0f;
+                s.pc = 0xFC0u;
+                ctx.cycles += 16u + 9u * static_cast<uint32_t>(blocks);
+                (void)vi10;
+                return Result::Continue;
+            }
+        }
     }
 
     Result runSkin(Ctx &ctx, uint32_t entryPc, bool mscal)
@@ -128,9 +269,14 @@ namespace hle
         s.vi[10] = vi10;
         s.vi[11] = vi11;
         s.vi[15] = ctx.ilw(1023, 1);
-        s.pc = 0x350u;
         ctx.cycles += 30u + 24u * static_cast<uint32_t>(itop);
-        return Result::Continue;
+        static const bool lightsOff = stageDisabled("lights");
+        if (lightsOff)
+        {
+            s.pc = 0x350u;
+            return Result::Continue;
+        }
+        return runLights(ctx, top, vi10, vi11);
     }
 }
 }
