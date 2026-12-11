@@ -388,12 +388,490 @@ namespace hle
             return ctx.kick(static_cast<int32_t>(static_cast<uint16_t>(c)));
         }
 
+        // ---- 0x1888 - 0x21c8: guard-band clipper ------------------------------------------------------------
+        //
+        // Per triangle of the strip (vertex window vf03/vf04/vf05, screen-transformed; vf01/vf23/vf25 the same scaled
+        // by the guard band 1022.xy, z = 1021.z + 1022.z * w): CLIPW of the three (plus a zero CLIP of vf00, the
+        // FCAND/FCOR masks look at 4 entries) and then:
+        //   - culled by the strip cull (int16 w of the last vertex != 0) or every vertex outside one plane: next triangle;
+        //   - all inside: 0x20b0 (emitted as is);
+        //   - otherwise a Sutherland-Hodgman polygon in scratch at vi14 (pairs pos, barycentric weight), one pass per
+        //     plane: near (w vs 1022.w, at 0x19d8, CLIPs the new vertices), far (w vs 1021.w, 0x1ae8), then
+        //     +-y (1022.y) and +-x (1021.x) at 0x1be0 / 0x1ce0 / 0x1de0 / 0x1ee0. Each pass is skipped when no vertex
+        //     is outside its plane (FCAND of the last 4 CLIP entries). An empty polygon: next triangle; a non-empty
+        //     one is emitted at 0x1f88 (vertices rebuilt from the weights, projected by the 0x2f48 routine).
+        // Native here: everything up to a triangle that would be drawn. Such a run is put back as it was at 0x1888
+        // (data stores journalled, registers saved) and handed to the engine there.
+        //
+        // Flag timing as the engines see it: each FMAND reads the MAC flags of the ADD/SUB that set vf07.xy four pairs
+        // earlier (no stall in between on any path), every FCAND/FCOR the CLIPs issued at least 4 pairs before, and
+        // every MULQ the DIV of its own iteration (8 pairs earlier).
+        struct ClipJournal
+        {
+            uint64_t saved[16];         // qwords already journalled (first store only)
+            uint16_t q[1024];
+            alignas(16) float v[1024][4];
+            uint32_t n = 0;
+        };
+
+        VU_INLINE uint32_t clipFlags(__m128 v, __m128 wv)
+        {
+            alignas(16) float a[4], b[4];
+            _mm_store_ps(a, v);
+            _mm_store_ps(b, wv);
+            uint32_t wBits;
+            std::memcpy(&wBits, &b[3], 4);
+            const int32_t limit = (wBits & 0x7F800000u) != 0u ? static_cast<int32_t>(wBits & 0x7FFFFFFFu) : 0x007FFFFF;
+            uint32_t f = 0u;
+            for (uint32_t c = 0; c < 3u; ++c)
+            {
+                uint32_t bits;
+                std::memcpy(&bits, &a[c], 4);
+                if (static_cast<int32_t>(bits) > limit)
+                    f |= 1u << (2u * c);
+                if (static_cast<int32_t>(bits ^ 0x80000000u) > limit)
+                    f |= 2u << (2u * c);
+            }
+            return f;
+        }
+
+        // Returns Done (run ended at the E-bit) or Continue (state and data put back as at 0x1888: engine).
+        Result runClip(Ctx &ctx)
+        {
+            VU1State &s = ctx.s;
+            thread_local VU1State saved;
+            thread_local ClipJournal jr;
+            saved = s;
+            jr.n = 0;
+            std::memset(jr.saved, 0, sizeof(jr.saved));
+            auto sq = [&](int32_t q, __m128 v)
+            {
+                const uint32_t i = ctx.byteAddr(q) / 16u;
+                if (!(jr.saved[i >> 6] & (1ull << (i & 63u))))
+                {
+                    jr.saved[i >> 6] |= 1ull << (i & 63u);
+                    jr.q[jr.n] = static_cast<uint16_t>(i);
+                    std::memcpy(jr.v[jr.n], ctx.qf(static_cast<int32_t>(i)), 16);
+                    ++jr.n;
+                }
+                ctx.store(q, v, 0xFu);
+            };
+            auto bail = [&]() -> Result
+            {
+                while (jr.n)
+                {
+                    --jr.n;
+                    std::memcpy(ctx.qf(jr.q[jr.n]), jr.v[jr.n], 16);
+                }
+                s = saved;
+                s.pc = 0x1888u;
+                return Result::Continue;
+            };
+
+            const __m128 vf00 = kVf00;
+            const __m128 Z = _mm_setzero_ps();
+            const __m128 one = _mm_set1_ps(1.0f);
+            const __m128 x0 = Z; // vf00x broadcast
+            auto ADD = [&](__m128 a, __m128 b, uint32_t d, FmacFlags *f = nullptr) { return fmac<AR_ADD>(a, b, Z, d, f); };
+            auto SUB = [&](__m128 a, __m128 b, uint32_t d, FmacFlags *f = nullptr) { return fmac<AR_SUB>(a, b, Z, d, f); };
+            auto MUL = [&](__m128 a, __m128 b, uint32_t d) { return fmac<AR_MUL>(a, b, Z, d); };
+            auto MADD = [&](__m128 a, __m128 b, __m128 acc, uint32_t d) { return fmac<AR_MADD>(a, b, acc, d); };
+            auto MSUB = [&](__m128 a, __m128 b, __m128 acc, uint32_t d) { return fmac<AR_MSUB>(a, b, acc, d); };
+
+            const __m128 vf28 = ld(s.vf[28]), vf29 = ld(s.vf[29]), vf30 = ld(s.vf[30]), vf31 = ld(s.vf[31]);
+            __m128 v01 = ld(s.vf[1]), v03 = ld(s.vf[3]), v04 = ld(s.vf[4]), v05 = ld(s.vf[5]), v06 = ld(s.vf[6]);
+            __m128 v07 = ld(s.vf[7]), v08 = ld(s.vf[8]), v09 = ld(s.vf[9]), v15 = ld(s.vf[15]), v16 = ld(s.vf[16]);
+            __m128 v17 = ld(s.vf[17]), v18 = ld(s.vf[18]), v19 = ld(s.vf[19]), v20 = ld(s.vf[20]), v21 = ld(s.vf[21]);
+            __m128 v22 = ld(s.vf[22]), v23 = ld(s.vf[23]), v24 = ld(s.vf[24]), v25 = ld(s.vf[25]), v26 = ld(s.vf[26]);
+            __m128 v27 = ld(s.vf[27]), acc = ld(s.acc);
+            float Q = s.q;
+            uint32_t clip = 0u;
+            int32_t vi01 = s.vi[1], vi02 = s.vi[2], vi03 = s.vi[3], vi04 = s.vi[4], vi05 = s.vi[5];
+            int32_t vi07 = s.vi[7], vi08 = s.vi[8], vi09 = s.vi[9], vi11 = s.vi[11];
+            const int32_t vi10 = s.vi[10], vi14 = s.vi[14];
+            uint32_t tris = 0, edges = 0;
+
+            auto push = [&](uint32_t f) { clip = ((clip << 6) | f) & 0xFFFFFFu; };
+            auto fcand = [&](uint32_t m) { return (clip & m) != 0u ? 1 : 0; };
+            auto fcor = [&](uint32_t m) { return (clip | m) == 0xFFFFFFu ? 1 : 0; };
+            // mulaw.xyzw ACC, vf31, vf00w; maddax.xyw ACC, vf28, vx; madday.xyw ACC, vf29, vy; maddz.xyzw r, vf30, vz
+            auto xf = [&](__m128 v)
+            {
+                __m128 a = MUL(vf31, one, 0xFu);
+                a = blend(a, MADD(vf28, bc(v, 0), a, 0xBu), 0xBu);
+                a = blend(a, MADD(vf29, bc(v, 1), a, 0xBu), 0xBu);
+                acc = a;
+                return MADD(vf30, bc(v, 2), a, 0xFu);
+            };
+            // Generic plane pass (0x1be0 and the three after it): d(v) = v.w +- k.c * v.l (madd / msub of ACC = w).
+            struct Plane
+            {
+                uint32_t candA, corB, candC;
+                bool viaK27; // k = vf27 (y planes) or vf26 (x planes)
+                uint32_t lane;
+                bool sub;
+            };
+            static const Plane kPlanes[4] = {
+                {0x3cf3cfu, 0xdf7df7u, 0x208208u, true, 1u, false},
+                {0x1c71c7u, 0xefbefbu, 0x104104u, true, 1u, true},
+                {0x0c30c3u, 0xf7df7du, 0x082082u, false, 0u, false},
+                {0x041041u, 0xfbefbeu, 0x041041u, false, 0u, true},
+            };
+
+            // 0x1888 - 0x1950: setup
+            v23 = blend(v23, SUB(vf00, vf00, 0x8u), 0x8u);
+            clip = 0u; // fcset 0
+            v25 = blend(v25, SUB(vf00, vf00, 0x8u), 0x8u);
+            vi04 = 0;
+            v17 = blend(v17, SUB(vf00, vf00, 0xDu), 0xDu);
+            v26 = ctx.load(1021);
+            v17 = blend(v17, ADD(vf00, bc(vf00, 3), 0x2u), 0x2u);
+            v03 = ctx.load(vi11);
+            v19 = blend(v19, ADD(vf00, bc(vf00, 3), 0x4u), 0x4u);
+            v27 = ctx.load(1022);
+            v19 = blend(v19, SUB(vf00, vf00, 0xBu), 0xBu);
+            v04 = ctx.load(vi11 + 4);
+            v05 = ctx.load(vi11 + 8);
+            v26 = blend(v26, bc(v26, 1), 0x1u);                          // mr32.x vf26, vf26
+            v24 = blend(v24, bc(v26, 1), 0x1u);                          // mr32.x vf24, vf26
+            v24 = blend(v24, ctx.load(1022), 0x6u);                      // lq.yz vf24, 1022
+            v27 = blend(v27, bc(v27, 1), 0x1u);                          // mr32.x vf27, vf27
+            v03 = xf(v03);
+            v04 = xf(v04);
+            v05 = xf(v05);
+            vi02 = 0xC0;
+            v16 = v03;
+            v18 = v04;
+            acc = blend(acc, ADD(vf00, v26, 0x4u), 0x4u);
+            vi09 = 0;
+            v01 = blend(v01, MUL(v03, v24, 0x3u), 0x3u);
+            vi07 = 0x242;
+            v01 = blend(v01, MADD(v24, bc(v03, 3), acc, 0x4u), 0x4u);
+            vi11 = vi16(vi11 + 8);
+            v23 = blend(v23, MUL(v04, v24, 0x3u), 0x3u);
+            vi05 = 1;
+            v23 = blend(v23, MADD(v24, bc(v04, 3), acc, 0x4u), 0x4u);
+            sq(vi14 + 3, vf00);
+            v25 = blend(v25, MUL(v05, v24, 0x3u), 0x3u);
+            sq(vi14 + 5, v17);
+            v25 = blend(v25, MADD(v24, bc(v05, 3), acc, 0x4u), 0x4u);
+            sq(vi14 + 1, v19);
+            push(clipFlags(vf00, vf00));
+            v15 = ctx.load(vi11 + 4);
+
+            for (;;) // 0x1958: one triangle
+            {
+                ++tris;
+                bool b;
+                push(clipFlags(v01, v03));
+                sq(vi14 + 4, v03);
+                push(clipFlags(v23, v04));
+                sq(vi14 + 0, v04);
+                push(clipFlags(v25, v05));
+                sq(vi14 + 2, v05);
+                vi01 = ctx.ilw(vi11, 3);
+                v01 = v23; // move (1978)
+                vi08 = vi16(vi14 + 6);
+                vi03 = vi14;
+                v15 = xf(v15);
+                b = vi01 != 0;                                       // 0x1990 ibne -> 0x2170
+                v23 = ADD(v25, x0, 0xFu);                             // 0x1998 (delay slot)
+                vi01 = fcand(0xFFFFFFu);
+                if (b)
+                    goto next;
+                v16 = ADD(v03, x0, 0xFu);                             // 0x19a0
+                b = vi01 == 0;
+                vi01 = fcor(0x7DF7DFu);                               // 0x19a8
+                if (b)
+                    return bail(); // 0x20b0: all inside, drawn
+                v06 = blend(v06, ADD(vf00, bc(v18, 3), 0x2u), 0x2u); // 0x19b0
+                b = vi01 != 0;
+                v06 = blend(v06, ADD(vf00, bc(v03, 3), 0x1u), 0x1u); // 0x19b8
+                vi01 = fcand(0x820820u);
+                if (b)
+                    goto next;
+                b = vi01 == 0;                                        // 0x19c0 -> 0x1aa8
+                v20 = blend(v20, SUB(v18, bc(v16, 3), 0x8u), 0x8u);  // 0x19c8
+                v17 = ctx.load(vi08 - 1);
+                if (!b)
+                {
+                    // 0x19d0: near plane pass
+                    push(clipFlags(vf00, vf00));
+                    vi04 = vi08;
+                    do
+                    {
+                        ++edges;
+                        FmacFlags f{};
+                        v07 = blend(v07, SUB(v06, bc(v27, 3), 0x3u, &f), 0x3u); // 0x19d8
+                        v08 = ctx.load(vi03 + 2);
+                        v06 = blend(v06, ADD(vf00, bc(v06, 1), 0x1u), 0x1u);
+                        v19 = ctx.load(vi03 + 1);
+                        v09 = blend(v09, MUL(v18, v24, 0x3u), 0x3u);
+                        vi03 = vi16(vi03 + 2);
+                        acc = blend(acc, ADD(vf00, v26, 0x4u), 0x4u);
+                        Q = vdiv(1.0f, lane(v20, 3));
+                        v06 = blend(v06, ADD(vf00, bc(v08, 3), 0x2u), 0x2u); // 0x19f8
+                        vi01 = static_cast<int32_t>(f.mac & static_cast<uint16_t>(vi02));
+                        v09 = blend(v09, MADD(v24, bc(v18, 3), acc, 0x4u), 0x4u); // 0x1a00
+                        const bool bothOut = vi01 == vi02;
+                        acc = MUL(v16, bc(v07, 1), 0xFu); // 0x1a08
+                        v16 = v18;
+                        if (!bothOut)
+                        {
+                            v22 = MSUB(v18, bc(v07, 0), acc, 0xFu); // 0x1a10
+                            const bool bothIn = vi01 == 0;
+                            acc = MUL(v17, bc(v07, 1), 0xFu); // 0x1a18
+                            bool emitCur = true;
+                            if (!bothIn)
+                            {
+                                const __m128 q = _mm_set1_ps(Q);
+                                v21 = MSUB(v19, bc(v07, 0), acc, 0xFu);
+                                v22 = blend(v22, MUL(v22, q, 0xBu), 0xBu);
+                                v20 = blend(v20, SUB(vf00, bc(v27, 3), 0x4u), 0x4u);
+                                v21 = MUL(v21, q, 0xFu);
+                                vi02 = 0x40;
+                                v20 = blend(v20, MUL(v22, v24, 0x3u), 0x3u);
+                                sq(vi08, v22);
+                                vi08 = vi16(vi08 + 1);
+                                sq(vi08, v21);
+                                vi08 = vi16(vi08 + 1);
+                                emitCur = vi01 != vi02; // 0x1a68
+                                push(clipFlags(v20, v22));
+                                vi02 = 0xC0;
+                            }
+                            if (emitCur)
+                            {
+                                sq(vi08, v18); // 0x1a78
+                                vi08 = vi16(vi08 + 1);
+                                push(clipFlags(v09, v18));
+                                sq(vi08, v19);
+                                vi08 = vi16(vi08 + 1);
+                            }
+                        }
+                        v18 = ADD(v08, x0, 0xFu); // 0x1a88
+                        b = vi03 != vi04;
+                        v20 = blend(v20, SUB(v08, bc(v16, 3), 0x8u), 0x8u); // 0x1a90
+                        v17 = v19;
+                    } while (b);
+                    b = vi08 == vi04; // 0x1a98
+                    v16 = ctx.load(vi08 - 2);
+                    if (b)
+                        goto next;
+                }
+                // 0x1aa8
+                vi01 = fcand(0x7DF7DFu);
+                b = vi01 == 0;
+                v06 = blend(v06, SUB(vf00, bc(v18, 3), 0x2u), 0x2u); // 0x1ab8
+                vi01 = fcor(0xBEFBEFu);
+                if (b)
+                    goto done;
+                v06 = blend(v06, SUB(vf00, bc(v16, 3), 0x1u), 0x1u); // 0x1ac0
+                b = vi01 != 0;
+                vi01 = fcand(0x410410u);
+                if (b)
+                    goto next;
+                b = vi01 == 0; // 0x1ad0 -> 0x1ba0
+                v17 = ctx.load(vi08 - 1);
+                if (!b)
+                {
+                    // 0x1ae0: far plane pass
+                    v20 = blend(v20, SUB(v06, bc(v06, 0), 0x2u), 0x2u);
+                    vi04 = vi08;
+                    do
+                    {
+                        ++edges;
+                        FmacFlags f{};
+                        v07 = blend(v07, ADD(v06, bc(v26, 3), 0x3u, &f), 0x3u); // 0x1ae8
+                        v08 = ctx.load(vi03 + 2);
+                        v22 = ADD(v16, x0, 0xFu);
+                        v19 = ctx.load(vi03 + 1);
+                        v16 = ADD(v18, x0, 0xFu);
+                        vi03 = vi16(vi03 + 2);
+                        v06 = blend(v06, ADD(vf00, bc(v06, 1), 0x1u), 0x1u); // 0x1b00
+                        Q = vdiv(1.0f, lane(v20, 1));
+                        v06 = blend(v06, SUB(vf00, bc(v08, 3), 0x2u), 0x2u); // 0x1b08
+                        vi01 = static_cast<int32_t>(f.mac & static_cast<uint16_t>(vi02));
+                        acc = MUL(v22, bc(v07, 1), 0xFu); // 0x1b10
+                        const bool bothOut = vi01 == vi02;
+                        {
+                            const __m128 old = v22; // 0x1b18
+                            v22 = MSUB(v16, bc(v07, 0), acc, 0xFu);
+                            sq(vi08, old);
+                        }
+                        if (!bothOut)
+                        {
+                            acc = MUL(v17, bc(v07, 1), 0xFu); // 0x1b20
+                            sq(vi08 + 1, v17);
+                            v21 = MSUB(v19, bc(v07, 0), acc, 0xFu); // 0x1b28
+                            const bool bothIn = vi01 == 0;
+                            vi08 = vi16(vi08 + 2);
+                            if (!bothIn)
+                            {
+                                const __m128 q = _mm_set1_ps(Q);
+                                v22 = MUL(v22, q, 0xFu);
+                                vi02 = 0x40;
+                                v21 = MUL(v21, q, 0xFu);
+                                const bool curOut = vi01 == vi02;
+                                vi02 = 0xC0;
+                                if (!curOut)
+                                    vi08 = vi16(vi08 - 2);
+                                sq(vi08, v22);
+                                vi08 = vi16(vi08 + 1);
+                                sq(vi08, v21);
+                                vi08 = vi16(vi08 + 1);
+                            }
+                        }
+                        v18 = ADD(v08, x0, 0xFu); // 0x1b78
+                        b = vi03 != vi04;
+                        v20 = blend(v20, SUB(v06, bc(v06, 0), 0x2u), 0x2u); // 0x1b80
+                        v17 = v19;
+                    } while (b);
+                    v16 = ctx.load(vi08 - 2); // 0x1b88
+                    if (vi08 == vi04)
+                        goto next;
+                }
+                // 0x1ba0, 0x1ca0, 0x1da0, 0x1ea0: y and x planes
+                for (uint32_t pi = 0; pi < 4u; ++pi)
+                {
+                    const Plane &P = kPlanes[pi];
+                    const __m128 K = P.viaK27 ? v27 : v26;
+                    const uint32_t l = P.lane;
+                    auto plane = [&](__m128 a, __m128 v, uint32_t d)
+                    { return P.sub ? MSUB(K, bc(v, l), a, d) : MADD(K, bc(v, l), a, d); };
+                    acc = blend(acc, ADD(vf00, bc(v18, 3), 0x2u), 0x2u);
+                    vi01 = fcand(P.candA);
+                    v06 = blend(v06, plane(acc, v18, 0x2u), 0x2u);
+                    b = vi01 == 0;
+                    acc = blend(acc, ADD(vf00, bc(v16, 3), 0x1u), 0x1u);
+                    vi01 = fcor(P.corB);
+                    if (b)
+                        goto done;
+                    v06 = blend(v06, plane(acc, v16, 0x1u), 0x1u);
+                    b = vi01 != 0;
+                    vi01 = fcand(P.candC);
+                    if (b)
+                        goto next;
+                    b = vi01 == 0;
+                    v17 = ctx.load(vi08 - 1);
+                    if (b)
+                    {
+                        if (pi == 3u)
+                            goto done;
+                        continue;
+                    }
+                    v20 = blend(v20, SUB(v06, bc(v06, 0), 0x2u), 0x2u);
+                    vi04 = vi08;
+                    do
+                    {
+                        ++edges;
+                        FmacFlags f{};
+                        v07 = blend(v07, ADD(v06, vf00, 0x3u, &f), 0x3u); // add.xy vf07, vf06, vf00
+                        v08 = ctx.load(vi03 + 2);
+                        v22 = ADD(v16, x0, 0xFu);
+                        v19 = ctx.load(vi03 + 1);
+                        v16 = ADD(v18, x0, 0xFu);
+                        vi03 = vi16(vi03 + 2);
+                        v06 = blend(v06, ADD(vf00, bc(v06, 1), 0x1u), 0x1u);
+                        Q = vdiv(1.0f, lane(v20, 1));
+                        acc = blend(acc, ADD(vf00, bc(v08, 3), 0x2u), 0x2u);
+                        vi01 = static_cast<int32_t>(f.mac & static_cast<uint16_t>(vi02));
+                        v06 = blend(v06, plane(acc, v08, 0x2u), 0x2u);
+                        sq(vi08, v22);
+                        acc = MUL(v22, bc(v07, 1), 0xFu);
+                        const bool bothOut = vi01 == vi02;
+                        v22 = MSUB(v16, bc(v07, 0), acc, 0xFu);
+                        sq(vi08 + 1, v17);
+                        if (!bothOut)
+                        {
+                            acc = MUL(v17, bc(v07, 1), 0xFu);
+                            const bool bothIn = vi01 == 0;
+                            v21 = MSUB(v19, bc(v07, 0), acc, 0xFu);
+                            vi08 = vi16(vi08 + 2);
+                            if (!bothIn)
+                            {
+                                const __m128 q = _mm_set1_ps(Q);
+                                v22 = MUL(v22, q, 0xFu);
+                                vi02 = 0x40;
+                                v21 = MUL(v21, q, 0xFu);
+                                const bool curOut = vi01 == vi02;
+                                vi02 = 0xC0;
+                                if (!curOut)
+                                    vi08 = vi16(vi08 - 2);
+                                sq(vi08, v22);
+                                vi08 = vi16(vi08 + 1);
+                                sq(vi08, v21);
+                                vi08 = vi16(vi08 + 1);
+                            }
+                        }
+                        v18 = ADD(v08, x0, 0xFu);
+                        b = vi03 != vi04;
+                        v20 = blend(v20, SUB(v06, bc(v06, 0), 0x2u), 0x2u);
+                        v17 = v19;
+                    } while (b);
+                    if (pi == 3u)
+                        goto done; // 0x1f80 falls into 0x1f88
+                    v16 = ctx.load(vi08 - 2);
+                    if (vi08 == vi04)
+                        goto next;
+                }
+            done:
+                // 0x1f88: loi 2047; addi.w vf01, vf00; ibeq vi08, vi04 -> 0x2170 (empty polygon)
+                s.i = 2047.0f;
+                v01 = blend(v01, ADD(vf00, _mm_set1_ps(2047.0f), 0x8u), 0x8u);
+                if (vi08 != vi04)
+                    return bail(); // a polygon to draw
+            next:
+                // 0x2170
+                v25 = blend(v25, MUL(v24, bc(v15, 3), 0x4u), 0x4u);
+                vi05 = 1;
+                v03 = ADD(v04, x0, 0xFu);
+                vi01 = vi16(vi07 - 0x29A);
+                v04 = ADD(v05, x0, 0xFu);
+                vi11 = vi16(vi11 + 4);
+                v25 = blend(v25, MUL(v15, v24, 0x3u), 0x3u);
+                if (vi01 >= 0)
+                    return bail(); // output buffer full (never without drawn triangles)
+                v05 = ADD(v15, x0, 0xFu);
+                v15 = ctx.load(vi11 + 4);
+                v25 = blend(v25, ADD(v25, v26, 0x4u), 0x4u);
+                b = vi11 != vi10;
+                push(clipFlags(vf00, vf00)); // 0x21a0
+                v18 = v04;
+                if (!b)
+                    break;
+            }
+            // 0x21a8 - 0x21c8, then the E-bit pair at 0x2f28
+            vi05 = vi16(vi09 - 3);
+            v01 = blend(v01, ctx.load(1018), 0xEu);
+            if (vi05 >= 0)
+                return bail();
+            static const bool bailTest = stageDisabled("clipbail"); // test of the hand-back path
+            if (bailTest)
+                return bail();
+            vi01 = 0x242;
+
+            st(s.vf[1], v01); st(s.vf[3], v03); st(s.vf[4], v04); st(s.vf[5], v05); st(s.vf[6], v06);
+            st(s.vf[7], v07); st(s.vf[8], v08); st(s.vf[9], v09); st(s.vf[15], v15); st(s.vf[16], v16);
+            st(s.vf[17], v17); st(s.vf[18], v18); st(s.vf[19], v19); st(s.vf[20], v20); st(s.vf[21], v21);
+            st(s.vf[22], v22); st(s.vf[23], v23); st(s.vf[24], v24); st(s.vf[25], v25); st(s.vf[26], v26);
+            st(s.vf[27], v27); st(s.acc, acc);
+            s.q = Q;
+            s.clip = clip;
+            s.vi[1] = vi01; s.vi[2] = vi02; s.vi[3] = vi03; s.vi[4] = vi04; s.vi[5] = vi05;
+            s.vi[7] = vi07; s.vi[8] = vi08; s.vi[9] = vi09; s.vi[11] = vi11;
+            s.vi[15] = 0x28;
+            s.pc = 0x2F38u;
+            ctx.cycles += 30u + 40u * tris + 30u * edges;
+            return Result::Done;
+        }
+
         // 0xfc0 - end of the run: cull dispatch, strip cull, path by vi15 (1023.y).
         Result runTail(Ctx &ctx, int32_t top, int32_t itop)
         {
             VU1State &s = ctx.s;
             static const bool cullOff = stageDisabled("cull");
             static const bool projOff = stageDisabled("proj");
+            static const bool clipOff = stageDisabled("clip");
             if (cullOff)
                 return Result::Continue; // s.pc = 0xfc0
             // 0xfc0: vi15 = 1023.y, vi02 = 1023.x, vi01 = 4 & vi02, xtop vi11
@@ -434,6 +912,8 @@ namespace hle
                 s.pc = 0x2F38u;
                 return Result::Done;
             }
+            if (next == 0x1888u && !clipOff)
+                return runClip(ctx);
             if (next >= 0x3110u)
                 return Result::Rollback;
             s.pc = next;
