@@ -1604,6 +1604,218 @@ namespace hle
             ctx.cycles += 60u + 10u * verts;
         }
 
+        // 0x03d0 - 0x06e8: lights (pair by pair). Light records from 980 (979 = vf11), type in the int16 of .w:
+        // 1 directional (0x548), 2 ambient (0x668), 0x80-0x82 point/spot (engine), anything else ends the list with
+        // colour = min(colour, 255) * 1019 (0x4a8). Every pass works on blocks of 4 vertices [vi01, vi11) and reads
+        // a block past the end. Returns the pc the engine goes on at: 0x1020 (jr vi15) or 0x440 (a point/spot light).
+        uint32_t runLitLights(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            const V vf00 = x.r(0);
+            const V Z = x.Z;
+            float &I = x.g.i;
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            V &acc = x.g.acc;
+            auto ld = [&](int32_t q) { return ctx.load(q); };
+            auto st = [&](int32_t q, V v, uint32_t m) { ctx.store(q, v, m); };
+            auto iv = [&]() { return _mm_set1_ps(I); };
+            int32_t *vi = x.g.vi;
+            const int32_t vi01 = vi[1], vi11 = vi[11];
+            const uint32_t blocks = static_cast<uint32_t>(static_cast<uint16_t>(vi16(vi11 - vi01))) / 16u;
+
+            x.set(15, x.SUB(vf00, vf00, 0x8u), 0x8u);  // 0x3d0
+            x.set(27, vf00, 0x6u);                      // move.yz vf27, vf00
+            R(3) = ld(1020);                            // 0x3d8
+            x.set(25, x.ADD(vf00, bc(vf00, 0), 0x8u), 0x8u); // 0x3e0
+            vi[3] = ctx.ilw(980, 3);
+            x.set(25, x.ADD(vf00, bc(vf00, 3), 0x7u), 0x7u); // 0x3e8
+            I = 1.0f / 128.0f;
+            R(8) = ld(976);                             // 0x3f0
+            x.set(24, x.ADD(R(3), bc(vf00, 0), 0x8u), 0x8u); // 0x3f8
+            R(9) = ld(977);
+            x.set(27, x.SUB(vf00, bc(R(3), 3), 0x8u), 0x8u); // 0x400 ibeq vi03, vi00 -> 0x1020
+            const bool none = vi[3] == 0;
+            x.set(27, x.ADD(vf00, bc(R(3), 3), 0x1u), 0x1u); // 0x408
+            vi[4] = 1;
+            ctx.cycles += 12u;
+            if (none)
+                return 0x1020u;
+            R(10) = ld(978);                            // 0x410
+            // 0x418 fmand vi03, vi04: dead (vi03 is loaded again at 0x440 before any read)
+            x.set(8, x.MUL(R(8), bc(R(8), 3), 0x7u), 0x7u); // 0x420
+            vi[5] = 2;
+            x.set(9, x.MUL(R(9), bc(R(8), 3), 0x7u), 0x7u); // 0x428
+            int32_t vi02 = 0x3D3;
+            x.set(10, x.MUL(R(10), bc(R(8), 3), 0x7u), 0x7u); // 0x430
+            R(26) = x.MUL(R(27), iv(), 0xFu);           // 0x438
+            R(11) = ld(vi02);
+            vi02 = vi16(vi02 + 1);
+            ctx.cycles += 8u;
+            for (;;)
+            {
+                // 0x440: dispatch on the type
+                const int32_t type = ctx.ilw(vi02, 3);
+                vi[3] = type;
+                if (type == 0x80 || type == 0x81 || type == 0x82)
+                {
+                    vi[2] = vi02;
+                    return 0x440u;
+                }
+                R(5) = ld(vi02 + 1);
+                R(6) = ld(vi02 + 2);
+                R(4) = ld(vi02);
+                ctx.cycles += 8u;
+                acc = blend(acc, x.MUL(R(8), bc(R(5), 0), 0x7u), 0x7u); // 0x468
+                vi[6] = 0x80;
+                if (type == 2)
+                {
+                    // 0x668: ambient
+                    x.set(4, x.MUL(R(4), bc(R(3), 0), 0x7u), 0x7u);
+                    x.set(12, ld(vi01 + 2), 0x7u);
+                    x.set(13, ld(vi01 + 6), 0x7u);
+                    x.set(14, ld(vi01 + 10), 0x7u);
+                    x.set(15, ld(vi01 + 14), 0x7u);
+                    int32_t vi03 = vi16(vi01 + 16);
+                    for (;;)
+                    {
+                        x.set(16, x.ADD(R(12), R(4), 0x7u), 0x7u);
+                        x.set(12, ld(vi03 + 2), 0x7u);
+                        x.set(17, x.ADD(R(13), R(4), 0x7u), 0x7u);
+                        x.set(13, ld(vi03 + 6), 0x7u);
+                        x.set(18, x.ADD(R(14), R(4), 0x7u), 0x7u);
+                        x.set(14, ld(vi03 + 10), 0x7u);
+                        x.set(19, x.ADD(R(15), R(4), 0x7u), 0x7u);
+                        x.set(15, ld(vi03 + 14), 0x7u);
+                        st(vi03 - 14, R(16), 0x7u);
+                        st(vi03 - 10, R(17), 0x7u);
+                        st(vi03 - 6, R(18), 0x7u);
+                        st(vi03 - 2, R(19), 0x7u);
+                        const bool more = vi03 != vi11; // 0x6d0
+                        vi03 = vi16(vi03 + 16);
+                        if (!more)
+                            break;
+                    }
+                    vi[3] = vi03;
+                    vi02 = vi16(vi02 + 1);
+                    ctx.cycles += 16u + 10u * blocks;
+                    continue;
+                }
+                acc = blend(acc, x.MADD(R(9), bc(R(5), 1), acc, 0x7u), 0x7u); // 0x470
+                x.set(7, x.MADD(R(10), bc(R(5), 2), acc, 0x7u), 0x7u);       // 0x478
+                vi[7] = 0x81;
+                if (type == 1)
+                {
+                    // 0x548: directional
+                    x.set(7, x.SUB(vf00, R(7), 0x7u), 0x7u);
+                    x.set(12, ld(vi01 + 3), 0x7u);
+                    x.set(4, x.MUL(R(4), bc(R(3), 2), 0x7u), 0x7u); // 0x550
+                    x.set(13, ld(vi01 + 7), 0x7u);
+                    x.set(14, ld(vi01 + 11), 0x7u);
+                    x.set(15, ld(vi01 + 15), 0x7u);
+                    x.set(12, x.MUL(R(12), R(7), 0x7u), 0x7u); // 0x568
+                    x.set(13, x.MUL(R(13), R(7), 0x7u), 0x7u);
+                    x.set(14, x.MUL(R(14), R(7), 0x7u), 0x7u);
+                    x.set(15, x.MUL(R(15), R(7), 0x7u), 0x7u);
+                    x.set(12, x.ADD(R(12), bc(R(12), 2), 0x1u), 0x1u); // 0x588
+                    x.set(13, x.ADD(R(13), bc(R(13), 0), 0x2u), 0x2u);
+                    x.set(14, x.ADD(R(14), bc(R(14), 1), 0x4u), 0x4u); // 0x598
+                    int32_t vi03 = vi01;
+                    {
+                        const V old = R(15);                   // 0x5a0 addz.y vf15 | mr32 vf26, vf15
+                        x.set(15, x.ADD(R(15), bc(R(15), 2), 0x2u), 0x2u);
+                        R(26) = _mm_shuffle_ps(old, old, _MM_SHUFFLE(0, 3, 2, 1));
+                    }
+                    for (;;)
+                    {
+                        x.set(24, x.ADD(R(12), bc(R(12), 1), 0x1u), 0x1u); // 0x5a8
+                        x.set(12, ld(vi03 + 19), 0x7u);
+                        x.set(24, x.ADD(R(13), bc(R(13), 2), 0x2u), 0x2u); // 0x5b0
+                        x.set(13, ld(vi03 + 23), 0x7u);
+                        x.set(24, x.ADD(R(14), bc(R(14), 0), 0x4u), 0x4u); // 0x5b8
+                        x.set(14, ld(vi03 + 27), 0x7u);
+                        x.set(24, x.ADD(R(26), bc(R(15), 1), 0x8u), 0x8u); // 0x5c0
+                        x.set(15, ld(vi03 + 31), 0x7u);
+                        x.set(16, ld(vi03 + 2), 0x7u);          // 0x5c8
+                        x.set(12, x.MUL(R(12), R(7), 0x7u), 0x7u); // 0x5d0
+                        x.set(17, ld(vi03 + 6), 0x7u);
+                        x.set(13, x.MUL(R(13), R(7), 0x7u), 0x7u); // 0x5d8
+                        x.set(18, ld(vi03 + 10), 0x7u);
+                        R(24) = vmax(R(24), Z);                  // 0x5e0 maxx.xyzw vf24, vf24, vf00x
+                        x.set(14, x.MUL(R(14), R(7), 0x7u), 0x7u); // 0x5e8
+                        x.set(19, ld(vi03 + 14), 0x7u);
+                        x.set(15, x.MUL(R(15), R(7), 0x7u), 0x7u); // 0x5f0
+                        acc = blend(acc, x.ADD(R(16), vf00, 0x7u), 0x7u); // 0x5f8
+                        x.set(20, x.MADD(R(4), bc(R(24), 0), acc, 0x7u), 0x7u);
+                        acc = blend(acc, x.ADD(R(17), vf00, 0x7u), 0x7u); // 0x608
+                        x.set(21, x.MADD(R(4), bc(R(24), 1), acc, 0x7u), 0x7u);
+                        acc = blend(acc, x.ADD(R(18), vf00, 0x7u), 0x7u); // 0x618
+                        vi03 = vi16(vi03 + 16);
+                        x.set(22, x.MADD(R(4), bc(R(24), 2), acc, 0x7u), 0x7u); // 0x620
+                        st(vi03 - 14, R(20), 0x7u);
+                        acc = blend(acc, x.ADD(R(19), vf00, 0x7u), 0x7u); // 0x628
+                        R(26) = _mm_shuffle_ps(R(15), R(15), _MM_SHUFFLE(0, 3, 2, 1));
+                        x.set(23, x.MADD(R(4), bc(R(24), 3), acc, 0x7u), 0x7u); // 0x630
+                        st(vi03 - 10, R(21), 0x7u);
+                        x.set(12, x.ADD(R(12), bc(R(12), 2), 0x1u), 0x1u); // 0x638
+                        x.set(13, x.ADD(R(13), bc(R(13), 0), 0x2u), 0x2u); // 0x640
+                        st(vi03 - 6, R(22), 0x7u);
+                        x.set(14, x.ADD(R(14), bc(R(14), 1), 0x4u), 0x4u); // 0x648 ibne vi03, vi11 -> 0x5a8
+                        const bool more = vi03 != vi11;
+                        x.set(15, x.ADD(R(15), bc(R(15), 2), 0x2u), 0x2u); // 0x650
+                        st(vi03 - 2, R(23), 0x7u);
+                        if (!more)
+                            break;
+                    }
+                    vi[3] = vi03;
+                    vi02 = vi16(vi02 + 2);
+                    ctx.cycles += 24u + 22u * blocks;
+                    continue;
+                }
+                acc = blend(acc, x.MADD(R(10), bc(R(5), 2), acc, 0x7u), 0x7u); // 0x480
+                x.set(5, x.MADD(R(11), bc(vf00, 3), acc, 0x7u), 0x7u);        // 0x488
+                vi[6] = 0x82;
+                I = 255.0f;                                                   // 0x498
+                // 0x4a8: end of the list
+                R(12) = ld(vi01 + 2);
+                R(13) = ld(vi01 + 6);
+                R(14) = ld(vi01 + 10);
+                R(15) = ld(vi01 + 14);
+                R(16) = vmin(R(12), iv());                                    // 0x4c8
+                R(20) = ld(1019);
+                R(17) = vmin(R(13), iv());
+                int32_t vi03 = vi16(vi01 + 16);
+                R(18) = vmin(R(14), iv());
+                R(19) = vmin(R(15), iv());
+                for (;;)
+                {
+                    R(16) = x.MUL(R(16), R(20), 0xFu);  // 0x4e8
+                    R(12) = ld(vi03 + 2);
+                    R(17) = x.MUL(R(17), R(20), 0xFu);
+                    R(13) = ld(vi03 + 6);
+                    R(18) = x.MUL(R(18), R(20), 0xFu);
+                    R(14) = ld(vi03 + 10);
+                    R(19) = x.MUL(R(19), R(20), 0xFu);
+                    R(15) = ld(vi03 + 14);
+                    st(vi03 - 14, R(16), 0xFu);         // 0x508
+                    st(vi03 - 10, R(17), 0xFu);
+                    R(16) = vmin(R(12), iv());          // 0x518
+                    st(vi03 - 6, R(18), 0xFu);
+                    R(17) = vmin(R(13), iv());          // 0x520
+                    st(vi03 - 2, R(19), 0xFu);
+                    R(18) = vmin(R(14), iv());          // 0x528 ibne vi03, vi11 -> 0x4e8
+                    const bool more = vi03 != vi11;
+                    R(19) = vmin(R(15), iv());          // 0x530
+                    vi03 = vi16(vi03 + 16);
+                    if (!more)
+                        break;
+                }
+                vi[2] = vi02;
+                vi[3] = vi03;
+                ctx.cycles += 16u + 12u * blocks;
+                return 0x1020u;
+            }
+        }
+
         bool litStageDisabled(const char *name)
         {
             const char *v = std::getenv("PS2X_HLE_LIT_OFF"); // debugging aid: comma list (all)
@@ -1615,6 +1827,9 @@ namespace hle
     {
         (void)mscal;
         static const bool allOff = litStageDisabled("all");
+        static const bool lightsOff = litStageDisabled("lights");
+        static const bool projOff = litStageDisabled("proj");
+        (void)projOff;
         VU1State &s = ctx.s;
         if (allOff)
             return Result::Decline;
@@ -1640,6 +1855,9 @@ namespace hle
             runLitDispatch(x);
         }
         runLitDecompress(x);
+        uint32_t pc = 0x3D0u;
+        if (!lightsOff)
+            pc = runLitLights(x);
         for (uint32_t i = 1; i < 32u; ++i)
             st(s.vf[i], g.r[i]);
         st(s.acc, g.acc);
@@ -1647,7 +1865,7 @@ namespace hle
         s.i = g.i;
         for (uint32_t i = 1; i < 16u; ++i)
             s.vi[i] = vi16(g.vi[i]);
-        s.pc = 0x3D0u;
+        s.pc = pc;
         return Result::Continue;
     }
 }
