@@ -309,7 +309,7 @@ int main(int argc, char **argv)
                     ++hist[pc];
                 ++cyc[pc];
                 if (seqDump && matched == seqRun)
-                    std::printf("seq %5u %s %04x mac %04x vi05 %d vi06 %d\n", step, rc.pairs ? "issue" : "stall", pc, st.mac & 0xFFFFu, st.vi[5], st.vi[6]);
+                    std::printf("seq %5u %s %04x mac %04x vi05 %d vi06 %d vi01 %d vi02 %d\n", step, rc.pairs ? "issue" : "stall", pc, st.mac & 0xFFFFu, st.vi[5], st.vi[6], st.vi[1], st.vi[2]);
                 if (rc.programEnded)
                 {
                     ++ends[pc];
@@ -438,7 +438,7 @@ int main(int argc, char **argv)
 
     // Verification: every engine against the first one, and against the game capture.
     int status = 0;
-    std::map<uint64_t, ps2vu::hle::Liveness> liveness; // per microcode
+    std::map<std::pair<uint64_t, uint32_t>, ps2vu::hle::Liveness> liveness; // per microcode and end pc
     for (size_t e = 1; e < engines.size(); ++e)
     {
         size_t mismatches = 0;
@@ -450,11 +450,14 @@ int main(int argc, char **argv)
             for (size_t i = 0; i < records.size(); ++i)
             {
                 const Result &a = engines[0].results[i], &b = engines[e].results[i];
-                auto it = liveness.find(records[i].header.codeHash);
+                // What the next run can read: an MSCAL at pc 0 or an MSCNT where this run ended (reference end pc;
+                // a different HLE end pc is a mismatch by itself).
+                const std::pair<uint64_t, uint32_t> key{records[i].header.codeHash, a.state.pc};
+                auto it = liveness.find(key);
                 if (it == liveness.end())
                 {
                     const auto &c = code[records[i].header.codeHash];
-                    it = liveness.emplace(records[i].header.codeHash, ps2vu::hle::exitLiveness(c.data(), static_cast<uint32_t>(c.size()))).first;
+                    it = liveness.emplace(key, ps2vu::hle::exitLivenessAt(c.data(), static_cast<uint32_t>(c.size()), a.state.pc)).first;
                 }
                 const std::string regs = ps2vu::hle::compareLive(a.state, b.state, it->second);
                 cyclesDiffer += a.cycles != b.cycles;

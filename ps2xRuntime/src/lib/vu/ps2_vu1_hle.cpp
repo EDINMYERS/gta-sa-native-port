@@ -49,6 +49,10 @@ namespace hle
             // RenderWare PS2 skinned pipeline (GTA SA peds/characters: 4-bone matrix blend, lights, cull/clip,
             // projection). Two variants loaded by the game share [0, 0x3110). pc 0: MSCAL, 0x2f38: MSCNT.
             {"skin", 0x3110u, 0x0be158e9500054e5ull, {0x2f38u, ~0u, ~0u, ~0u}, &runSkin},
+            // RenderWare PS2 day/night building pipeline (GTA SA buildings with two prelight colours blended by
+            // 974: decompression, strip cull, projection). Several variants share [0, 0x27c8) (they differ in the
+            // clipper's output routine). pc 0: MSCAL, 0x25e8: MSCNT.
+            {"buildingDN", 0x27c8u, 0xea80a4f8dc5e4b4cull, {0x0000u, 0x25e8u, ~0u, ~0u}, &runBuildingDN},
         };
 
         struct CacheEntry
@@ -230,7 +234,14 @@ namespace hle
         }
     }
 
-    static Liveness computeLiveness(const uint8_t *code, uint32_t codeSize, uint32_t atPc)
+    enum class LiveMode
+    {
+        AnyExit, // after a run, whichever E-bit it ended at: live-in of pc 0 and of every resume pc
+        At,      // live-in at pc
+        Exit,    // after a run that ended with the engine at pc (the resume pc): live-in of pc 0 and of pc
+    };
+
+    static Liveness computeLiveness(const uint8_t *code, uint32_t codeSize, uint32_t atPc, LiveMode mode)
     {
         const uint32_t n = codeSize / 8u;
         std::vector<DPair> pairs(n);
@@ -393,9 +404,9 @@ namespace hle
             if (qLat && !readsWithin(i, qLat, kQ, readsWithin))
                 def[i].misc |= kQ;
         }
-        // Backward fixpoint; END -> live-in of every entry point.
+        // Backward fixpoint. The end of a run (the delay slot of an E-bit pair) is followed by the next run: an MSCAL
+        // at pc 0 or an MSCNT at the pc after that delay slot, so END -> live-in of pc 0 and of that resume pc.
         std::vector<LiveSet> in(n);
-        LiveSet endLive;
         for (bool changed = true; changed;)
         {
             changed = false;
@@ -403,7 +414,15 @@ namespace hle
             {
                 LiveSet out;
                 for (uint32_t s : succ[k])
-                    out.orWith(s == kEnd ? endLive : in[s]);
+                {
+                    if (s == kEnd)
+                    {
+                        out.orWith(in[0]);
+                        out.orWith(in[(k + 1u) % n]);
+                    }
+                    else
+                        out.orWith(in[s]);
+                }
                 LiveSet li = out;
                 li.vf[0] &= ~def[k].vf[0];
                 li.vf[1] &= ~def[k].vf[1];
@@ -416,17 +435,17 @@ namespace hle
                     changed = true;
                 }
             }
-            LiveSet e;
-            for (uint32_t pc : entries)
-                e.orWith(in[(pc % codeSize) / 8u]);
-            if (!(e == endLive))
-            {
-                endLive = e;
-                changed = true;
-            }
         }
-        if (atPc != ~0u)
+        LiveSet endLive;
+        if (mode == LiveMode::AnyExit)
+            for (uint32_t pc : entries)
+                endLive.orWith(in[(pc % codeSize) / 8u]);
+        else
+        {
             endLive = in[(atPc % codeSize) / 8u];
+            if (mode == LiveMode::Exit)
+                endLive.orWith(in[0]);
+        }
         Liveness l;
         for (uint32_t reg = 0; reg < 32u; ++reg)
             for (uint32_t c = 0; c < 4u; ++c)
@@ -447,8 +466,12 @@ namespace hle
         return l;
     }
 
-    Liveness exitLiveness(const uint8_t *code, uint32_t codeSize) { return computeLiveness(code, codeSize, ~0u); }
-    Liveness livenessAt(const uint8_t *code, uint32_t codeSize, uint32_t pc) { return computeLiveness(code, codeSize, pc); }
+    Liveness exitLiveness(const uint8_t *code, uint32_t codeSize) { return computeLiveness(code, codeSize, 0u, LiveMode::AnyExit); }
+    Liveness exitLivenessAt(const uint8_t *code, uint32_t codeSize, uint32_t endPc)
+    {
+        return computeLiveness(code, codeSize, endPc, LiveMode::Exit);
+    }
+    Liveness livenessAt(const uint8_t *code, uint32_t codeSize, uint32_t pc) { return computeLiveness(code, codeSize, pc, LiveMode::At); }
 
     std::string compareLive(const VU1State &a, const VU1State &b, const Liveness &live)
     {
