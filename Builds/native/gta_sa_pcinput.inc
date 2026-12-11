@@ -32,6 +32,9 @@
 #define GTA_PCINPUT_HAVE_KEYMAP 1
 #endif
 
+#include <atomic>
+extern std::atomic<int> g_ps2xGameWidescreen, g_ps2xLetterboxRows; // ps2_runtime.cpp
+
 namespace gta_sa_pcinput
 {
 namespace detail
@@ -41,6 +44,7 @@ namespace detail
     constexpr uint32_t kPlayerInFocus = 0x0066C1F4u;
     constexpr uint32_t kUserPause = 0x0066C1BCu, kCodePause = 0x0066C1C0u;
     constexpr uint32_t kCutsceneRunning = 0x0066C7F8u; // CCutsceneMgr::ms_running (u8), see gta_sa_wheels.inc
+    constexpr uint32_t kMenuWidescreen = 0x007004EFu;  // FrontEndMenuManager widescreen (u8), menu map + PCSX2 v3.00 patch
     constexpr uint32_t kPedInVehFlag = 0x4A5u, kPedVehicle = 0x5CCu;
     constexpr uint32_t kPedWeapons = 0x5E0u, kWeaponStride = 0x1Cu, kPedActiveSlot = 0x758u;
     constexpr uint32_t kWeaponSniper = 34u, kWeaponCamera = 43u;
@@ -95,6 +99,13 @@ namespace detail
 
     void updatePadsWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
+        // Display menu "Widescreen" (CMenuManager +0x4F, 0x7004EF): the window follows it (16:9 / 4:3).
+        // PS2X_GTA_WIDESCREEN=1 keeps it on (like the PCSX2 v3.00 widescreen patch), =0 keeps it off.
+        static const int s_force = []() { const char *e = std::getenv("PS2X_GTA_WIDESCREEN"); return e && *e ? (e[0] == '0' ? 0 : 1) : -1; }();
+        if (s_force >= 0)
+            rdram[kMenuWidescreen] = static_cast<uint8_t>(s_force);
+        g_ps2xLetterboxRows.store(44, std::memory_order_relaxed); // SA widescreen bars: rows 0-43 and 404-447
+        g_ps2xGameWidescreen.store(rd8(rdram, kMenuWidescreen) != 0 ? 1 : 0, std::memory_order_relaxed);
         const Context c = readContext(rdram);
         ps2x::input::publishGameContext(static_cast<ps2x::input::GameContext>(c.ctx), c.zoomWeapon);
         if (s_log && c.ctx != s_lastLogged)
