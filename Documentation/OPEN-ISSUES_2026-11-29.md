@@ -535,3 +535,5 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 - 12-12 widescreen: SA PS2 'Widescreen' (Display menu, 0x7004EF) is a LETTERBOX (bars rows 0-43 / 404-447). The window now follows it: bars cropped, inner 640x360 shown at its true shape (~1.66:1), nothing stretched. PS2X_GTA_WIDESCREEN=1/0 forces it; PS2X_ASPECT still overrides. Not yet seen in the real window (screenshots are the game buffer) -> user check. True anamorphic 16:9 + HUD fix = PCSX2 v3.00 code patches -> hooks, later.
 - 12-12 profile (soak route, HLE on): 15-33 vps; VU1 worker 88% busy, 59 us/program, EE waits ~50% at vblank -> VU1 still the bottleneck. Agent vu1hle2 started (skin clipper, pipelines 58194d09/987a390f/286af1f8, worldA).
 
+- 12-12 vu1hle2 merged (skin clipper + building 58194d09 no-clip path; bit-exact 3 captures; replay gameplay 98.5 -> 47.0 us/program). In game, movies on: bike 26.0 -> 31.9 vps, soak 23.4 -> 30.7 vps (HLE 0 vs 1), 0 errors, 0 rollbacks, image correct. Next: 58194d09/987a390f clip path (~18%), 286af1f8 (18.2%), worldA.
+
