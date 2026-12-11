@@ -46,6 +46,9 @@ namespace hle
             // RenderWare PS2 world pipeline (GTA SA buildings: compressed vertices, day/night prelight, backface
             // cull, frustum clipper). pc 0: MSCAL (setup + batch), 0x2468: MSCNT (next batch).
             {"worldA", 0x2648u, 0x429670de61cf32f1ull, {0x0000u, 0x2468u, ~0u, ~0u}, &runWorldA},
+            // RenderWare PS2 skinned pipeline (GTA SA peds/characters: 4-bone matrix blend, lights, cull/clip,
+            // projection). Two variants loaded by the game share [0, 0x3110). pc 0: MSCAL, 0x2f38: MSCNT.
+            {"skin", 0x3110u, 0x0be158e9500054e5ull, {0x2f38u, ~0u, ~0u, ~0u}, &runSkin},
         };
 
         struct CacheEntry
