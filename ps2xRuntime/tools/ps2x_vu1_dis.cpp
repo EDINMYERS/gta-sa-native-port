@@ -194,9 +194,14 @@ int main(int argc, char **argv)
         // hash64 of the first N bytes (how ps2_vu1_hle.cpp identifies a program), then the exit liveness.
         const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(std::strtoul(argv[3], nullptr, 0)), static_cast<uint32_t>(code.size()));
         std::printf("hash64[0,%#x) = %016llx\n", n, static_cast<unsigned long long>(ps2vu::hash64(code.data(), n)));
+        // [pc]: live-in at pc; [pc exit]: after a run that ended at pc (pc 0 and pc).
         const bool atPc = argc > 4;
-        const ps2vu::hle::Liveness l = atPc ? ps2vu::hle::livenessAt(code.data(), static_cast<uint32_t>(code.size()), static_cast<uint32_t>(std::strtoul(argv[4], nullptr, 16)))
-                                            : ps2vu::hle::exitLiveness(code.data(), static_cast<uint32_t>(code.size()));
+        const bool exitAt = argc > 5 && std::string(argv[5]) == "exit";
+        const uint32_t pcArg = atPc ? static_cast<uint32_t>(std::strtoul(argv[4], nullptr, 16)) : 0u;
+        const uint32_t size = static_cast<uint32_t>(code.size());
+        const ps2vu::hle::Liveness l = exitAt ? ps2vu::hle::exitLivenessAt(code.data(), size, pcArg)
+                                       : atPc ? ps2vu::hle::livenessAt(code.data(), size, pcArg)
+                                              : ps2vu::hle::exitLiveness(code.data(), size);
         std::printf(atPc ? "live in at %s:" : "live after a run:", atPc ? argv[4] : "");
         for (uint32_t r = 0; r < 32u; ++r)
             if (l.vf[r])

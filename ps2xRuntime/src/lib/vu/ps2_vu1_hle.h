@@ -9,7 +9,8 @@
 // level, with no pipeline bookkeeping, and must leave exactly what the cycle-exact engines leave:
 //   - VU data memory, PATH1 (XGKICK) packets in order, the end pc;
 //   - every register and flag that the microcode can observe afterwards: the live-in state of its entry
-//     points (pc 0 and the pc after each E-bit), computed by exitLiveness() from the microcode.
+//     points (pc 0 for an MSCAL, the pc the run ended at for an MSCNT), computed by exitLivenessAt() from the
+//     microcode.
 //     Registers no entry point can read before writing them (loop temporaries) are not reproduced.
 // The cycle count is an estimate (nothing in the guest can see VU1 cycles; pipelines are empty after
 // an E-bit, so later runs do not depend on it).
@@ -52,7 +53,11 @@ namespace hle
         uint8_t acc = 0;
         bool q = false, p = false, i = false, r = false, mac = false, status = false, clip = false;
     };
+    // Union over every way a run can end (pc 0 and the pc after every E-bit).
     Liveness exitLiveness(const uint8_t *code, uint32_t codeSize);
+    // After a run that ended at endPc (the pc after its E-bit delay slot): the next run starts at pc 0 (MSCAL) or
+    // there (MSCNT). This is what replay compares.
+    Liveness exitLivenessAt(const uint8_t *code, uint32_t codeSize, uint32_t endPc);
     // Registers live on entry to the pair at pc (what a hand-off to the engine there must have exact).
     Liveness livenessAt(const uint8_t *code, uint32_t codeSize, uint32_t pc);
     // Describes the first difference of the live state, or empty when equal (pc included).
