@@ -37,6 +37,11 @@
 #include <unordered_map>
 #include <sstream>
 
+// Game glue reports the game's own widescreen option: 1 on, 0 off, -1 no signal. The window then shows 16:9 or 4:3
+// (unless PS2X_ASPECT forces one). Declared extern by the glue; kept out of the headers on purpose.
+std::atomic<int> g_ps2xGameWidescreen{-1};
+std::atomic<int> g_ps2xLetterboxRows{0}; // bar height in a 448-row frame while the game letterboxes (0 = none)
+
 namespace ps2_stubs
 {
     void resetSifState();
@@ -2960,19 +2965,36 @@ void PS2Runtime::run()
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
         // Display aspect: the PS2 shows its 640x448 frame on a 4:3 TV, so pixels are not square.
-        // PS2X_ASPECT=4:3 (default), 16:9, or "pixel" (square pixels, the old behaviour).
+        // PS2X_ASPECT=4:3, 16:9, or "pixel" (square pixels, the old behaviour) forces one. Unset: 4:3, or 16:9 while
+        // the game reports its own widescreen option on (g_ps2xGameWidescreen, set by game glue; -1 = no signal).
         static const float s_aspect = []() -> float {
             const char *a = std::getenv("PS2X_ASPECT");
-            if (a == nullptr || *a == '\0' || std::strcmp(a, "4:3") == 0)
+            if (a == nullptr || *a == '\0')
+                return -1.0f; // follow the game
+            if (std::strcmp(a, "4:3") == 0)
                 return 4.0f / 3.0f;
             if (std::strcmp(a, "16:9") == 0)
                 return 16.0f / 9.0f;
             return 0.0f; // pixel
         }();
-        const float srcAspect = (s_aspect > 0.0f) ? s_aspect : (srcWidth / srcHeight);
+        // A game in letterbox widescreen (glue sets g_ps2xGameWidescreen=1 and the bar height in rows) is shown
+        // without its bars: the inner picture at its true shape (4:3 * full height / inner height).
+        float cropRows = 0.0f;
+        float wantAspect = s_aspect;
+        if (s_aspect < 0.0f)
+        {
+            wantAspect = 4.0f / 3.0f;
+            const int rows = g_ps2xLetterboxRows.load(std::memory_order_relaxed);
+            if (g_ps2xGameWidescreen.load(std::memory_order_relaxed) == 1 && rows > 0 && rows * 4 < static_cast<int>(srcHeight))
+            {
+                cropRows = static_cast<float>(rows) * srcHeight / 448.0f;
+                wantAspect = (4.0f / 3.0f) * srcHeight / (srcHeight - 2.0f * cropRows);
+            }
+        }
+        const float srcAspect = (wantAspect > 0.0f) ? wantAspect : (srcWidth / srcHeight);
         const float dstHeight = std::min(screenHeight, screenWidth / srcAspect);
         const float dstWidth = dstHeight * srcAspect;
-        const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
+        const Rectangle srcRect{0.0f, cropRows, srcWidth, srcHeight - 2.0f * cropRows};
         const Rectangle dstRect{
             (screenWidth - dstWidth) * 0.5f,
             (screenHeight - dstHeight) * 0.5f,
