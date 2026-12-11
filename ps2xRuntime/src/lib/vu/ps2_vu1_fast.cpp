@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cfenv>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -134,8 +135,20 @@ void ps2vu::FastVu::run(VU1State &state, uint8_t *code, uint32_t codeSize, uint8
     {
         uint64_t cycles = 0;
         bool ended = false;
-        if (hle::tryRun(state, code, codeSize, data, dataSize, &gs, memory, memory ? memory->getVU1CodeGeneration() : 0u,
-                        maxCycles, cycles, ended))
+        const bool handled = hle::tryRun(state, code, codeSize, data, dataSize, &gs, memory,
+                                         memory ? memory->getVU1CodeGeneration() : 0u, maxCycles, cycles, ended);
+        {
+            static std::atomic<uint64_t> s_calls{0};
+            if (((s_calls.fetch_add(1, std::memory_order_relaxed) + 1u) & 0xFFFFu) == 0u)
+            {
+                const hle::Stats s = hle::stats();
+                std::fprintf(stderr, "[vu1 hle] calls=%llu runs=%llu partial=%llu declined=%llu rolledBack=%llu\n",
+                             static_cast<unsigned long long>(s_calls.load()), static_cast<unsigned long long>(s.runs),
+                             static_cast<unsigned long long>(s.partial), static_cast<unsigned long long>(s.declined),
+                             static_cast<unsigned long long>(s.rolledBack));
+            }
+        }
+        if (handled)
         {
             m_impl->cyc += cycles;
             m_impl->workingClip = state.clip;
