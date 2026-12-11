@@ -61,8 +61,17 @@ namespace hle
             int32_t &vi(uint32_t n) { return g.vi[n]; }
         };
 
-        // 0x0000 - 0x0138 (MSCAL init). Returns vi15 (also stored to 1023.y).
-        void runInit(Run &x)
+        // Constants of the MSCAL init (the RW pipelines share its code and differ in these).
+        struct InitConsts
+        {
+            int32_t vi12, vi14Clip, vi14NoClip; // output buffers (vi13 below)
+            int32_t vi13Clip, vi13NoClip;
+            int32_t path[6]; // vi15: flags & 2: [0] (&4, !&8) [1] (&4, &8) [2] (!&4, !&8) [3] (!&4, &8); else [4] !&1, [5] &1
+        };
+        constexpr InitConsts kBuildingInit = {0x1E6, 0x1E6, 0x1E6, 0x289, 0x2DA, {0x487, 0x369, 0x32E, 0x1FD, 0x128, 0x16C}};
+
+        // 0x0000 - 0x0138 (MSCAL init). Sets vi15 (also stored to 1023.y).
+        void runInit(Run &x, const InitConsts &k = kBuildingInit)
         {
             Ctx &ctx = x.ctx;
             const V vf00 = x.r(0);
@@ -100,8 +109,7 @@ namespace hle
             x.set(30, x.MUL(x.r(30), x.r(5), 0x3u), 0x3u);
             x.set(31, x.MUL(x.r(31), x.r(5), 0x7u), 0x7u);
             x.set(2, x.ADD(x.r(2), x.r(3), 0x3u), 0x3u);
-            x.vi(12) = 0x1E6;
-            x.vi(14) = 0x1E6;
+            x.vi(12) = k.vi12;
             int32_t vi15;
             if (vi03 != 0)
             {
@@ -109,18 +117,20 @@ namespace hle
                 const int32_t vi06 = vi02 & 8;
                 x.vi(5) = vi05;
                 x.vi(6) = vi06;
-                x.vi(13) = 0x289;
+                x.vi(13) = k.vi13Clip;
+                x.vi(14) = k.vi14Clip;
                 if (vi05 != 0)
-                    vi15 = vi06 == 0 ? 0x487 : 0x369;
+                    vi15 = vi06 == 0 ? k.path[0] : k.path[1];
                 else
-                    vi15 = vi06 == 0 ? 0x32E : 0x1FD;
+                    vi15 = vi06 == 0 ? k.path[2] : k.path[3];
             }
             else
             {
                 const int32_t vi04 = vi02 & 1;
                 x.vi(4) = vi04;
-                x.vi(13) = 0x2DA;
-                vi15 = vi04 == 0 ? 0x128 : 0x16C;
+                x.vi(13) = k.vi13NoClip;
+                x.vi(14) = k.vi14NoClip;
+                vi15 = vi04 == 0 ? k.path[4] : k.path[5];
             }
             x.vi(15) = vi15;
             ctx.isw(1023, vi15, 0x2u);
@@ -1412,6 +1422,233 @@ namespace hle
         writeBack();
         s.pc = 0x25E8u;
         return kicked ? Result::Done : Result::Rollback;
+    }
+
+    // ---- litFX: lit RW pipeline with a per-material extra pass (gameplay 286af1f8) --------------------------------
+    //
+    // Layout (pcs in bytes):
+    //   0x0000  MSCAL init (the buildingDN init code with other buffers / paths), then 0x140: the extra-pass routine
+    //           chosen from 969.w (0 -> 0x2f08 (none), 4 -> 0x2fb8, else by bits 0 / 2) is stored back to 969.w.
+    //   0x2c98  MSCNT entry: jr vi15 (vi15 = 0x3d, set by the E-bit pair at 0x2c88) -> 0x1e8.
+    //   0x01e8  decompression in place, 4 qwords per vertex: pos.xyz / 1024, uv (xyzw) / 4096, colour = (0, 0, 0, 255),
+    //           normal / 128.
+    //   0x03d0  lights (the skin pipeline's light code, list at 980) -> 0x1020: jr vi15 (path).
+    //   0x12c0  projection without clipping (path 0x258), XGKICKs, bal 0x2ef8 (extra pass: jr 969.w), end at 0x2c88.
+    namespace
+    {
+        constexpr InitConsts kLitInit = {0x1C0, 0x2A6, 0x312, 0x233, 0x269, {0x552, 0x423, 0x3E2, 0x2A4, 0x206, 0x258}};
+
+        // 0x0140 - 0x01e0: extra-pass routine from 969.w (MSCAL only).
+        void runLitDispatch(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            const int32_t vi08 = ctx.ilw(969, 3);
+            int32_t vi15;
+            x.vi(4) = 4;
+            x.vi(1) = 1;
+            x.vi(2) = 2;
+            if (vi08 == 0)
+                vi15 = 0x5E1;
+            else if (vi08 == 4)
+                vi15 = 0x5F7;
+            else
+            {
+                const int32_t vi05 = vi08 & 1, vi06 = vi08 & 4;
+                x.vi(5) = vi05;
+                x.vi(6) = vi06;
+                if (vi05 != 0)
+                    vi15 = vi06 == 0 ? 0x5E3 : 0x601;
+                else
+                    vi15 = vi06 == 0 ? 0x5ED : 0x615;
+            }
+            x.vi(8) = vi08;
+            x.vi(15) = vi15;
+            ctx.isw(969, vi15, 0x8u);
+        }
+
+        // 0x01e8 - 0x03c8: decompression (pair by pair, software pipelined).
+        void runLitDecompress(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            const V vf00 = x.r(0);
+            float &I = x.g.i;
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            auto ld = [&](int32_t q) { return ctx.load(q); };
+            auto st = [&](int32_t q, V v, uint32_t m) { ctx.store(q, v, m); };
+            auto itof0 = [](V v) { return itof(v, 0); };
+            auto iv = [&]() { return _mm_set1_ps(I); };
+
+            const int32_t vi01 = static_cast<int32_t>(ctx.s.top & 0x3FFu);
+            const int32_t vi09 = static_cast<int32_t>(ctx.s.itop & 0x3FFu);
+            const int32_t n4 = vi16(vi16(vi16(vi09 + vi09) + vi09) + vi09);
+            const int32_t vi11 = vi16(vi01 + vi16(vi16(n4 + 12) & 0x7FF0));
+            const int32_t vi10 = vi16(vi01 + n4);
+            x.vi(1) = vi01;
+            x.vi(8) = 0x7FF0;
+            x.vi(9) = vi09;
+            x.vi(10) = vi10;
+            x.vi(11) = vi11;
+            x.vi(15) = ctx.ilw(1023, 1);
+            int32_t vi02 = vi01, vi03 = x.vi(3);
+            x.set(10, ld(vi02), 0x7u);
+            R(7) = ld(vi02 + 1);
+            I = 1.0f / 1024.0f;
+            x.set(4, x.ADD(vf00, iv(), 0x2u), 0x2u);
+            R(8) = ld(vi02 + 3);
+            x.set(11, itof0(R(10)), 0x7u);
+            R(7) = itof0(R(7));
+            I = 1.0f / 4096.0f;
+            x.set(3, x.ADD(vf00, iv(), 0x1u), 0x1u);
+            R(8) = itof0(R(8));
+            I = 255.0f;
+            R(1) = x.MUL(vf00, iv(), 0xFu);
+            R(10) = ld(vi02 + 5);
+            x.set(6, x.MUL(R(11), bc(R(4), 1), 0x7u), 0x7u);
+            x.set(9, ld(vi02 + 4), 0x7u);
+            R(7) = x.MUL(R(7), bc(R(3), 0), 0xFu);
+            I = 1.0f / 128.0f;
+            R(8) = x.MUL(R(8), iv(), 0xFu);
+            R(11) = ld(vi02 + 7);
+            R(5) = vmax(R(1), R(1));
+            uint32_t verts = 0;
+            for (;;)
+            {
+                st(vi02, R(6), 0x7u);                           // 0x2b0
+                x.set(13, itof0(R(9)), 0x7u);                   // 0x2b8
+                st(vi02 + 1, R(7), 0xFu);
+                st(vi02 + 3, R(8), 0xFu);                       // 0x2c0
+                R(14) = itof0(R(10));                           // 0x2c8
+                vi03 = vi16(vi02 + 4);
+                R(15) = itof0(R(11));                           // 0x2d0
+                x.set(16, ld(vi02 + 8), 0x7u);
+                x.set(13, x.MUL(R(13), bc(R(4), 1), 0x7u), 0x7u); // 0x2d8
+                R(17) = ld(vi02 + 9);
+                R(12) = vmax(R(1), R(1));                       // 0x2e0
+                R(18) = ld(vi02 + 11);
+                R(14) = x.MUL(R(14), bc(R(3), 0), 0xFu);        // 0x2e8 ibeq vi03, vi10 -> 0x3d0
+                bool ex = vi03 == vi10;
+                R(15) = x.MUL(R(15), iv(), 0xFu);               // 0x2f0
+                st(vi02 + 2, R(5), 0xFu);
+                ++verts;
+                if (ex)
+                    break;
+                st(vi03, R(13), 0x7u);                          // 0x2f8
+                x.set(6, itof0(R(16)), 0x7u);                   // 0x300
+                st(vi03 + 2, R(12), 0xFu);
+                st(vi03 + 1, R(14), 0xFu);                      // 0x308
+                R(7) = itof0(R(17));                            // 0x310
+                vi02 = vi16(vi03 + 4);
+                R(8) = itof0(R(18));                            // 0x318
+                x.set(9, ld(vi03 + 8), 0x7u);
+                x.set(6, x.MUL(R(6), bc(R(4), 1), 0x7u), 0x7u); // 0x320
+                R(10) = ld(vi03 + 9);
+                R(5) = vmax(R(1), R(1));                        // 0x328
+                R(11) = ld(vi03 + 11);
+                R(7) = x.MUL(R(7), bc(R(3), 0), 0xFu);          // 0x330 ibeq vi02, vi10 -> 0x3d0
+                ex = vi02 == vi10;
+                R(8) = x.MUL(R(8), iv(), 0xFu);                 // 0x338
+                st(vi03 + 3, R(15), 0xFu);
+                ++verts;
+                if (ex)
+                    break;
+                x.set(17, itof0(R(9)), 0x7u);                   // 0x340
+                st(vi02, R(6), 0x7u);
+                R(13) = itof0(R(11));                           // 0x348
+                st(vi02 + 2, R(5), 0xFu);
+                R(14) = itof0(R(10));                           // 0x350
+                st(vi02 + 1, R(7), 0xFu);
+                vi03 = vi16(vi02 + 4);                          // 0x358
+                x.set(16, x.MUL(R(17), bc(R(4), 1), 0x7u), 0x7u); // 0x360
+                x.set(12, ld(vi02 + 8), 0x7u);
+                {
+                    const V t = x.MUL(R(13), iv(), 0xFu);       // 0x368 muli vf18, vf13 | lq vf13
+                    R(13) = ld(vi02 + 9);
+                    R(18) = t;
+                }
+                {
+                    const V t = x.MUL(R(14), bc(R(3), 0), 0xFu); // 0x370 mulx vf17, vf14 | lq vf14
+                    R(14) = ld(vi02 + 11);
+                    R(17) = t;
+                }
+                R(15) = vmax(R(1), R(1));                       // 0x378 ibeq vi03, vi10 -> 0x3d0
+                ex = vi03 == vi10;
+                st(vi02 + 3, R(8), 0xFu);                       // 0x380
+                ++verts;
+                if (ex)
+                    break;
+                R(11) = ld(vi03 + 11);                          // 0x388
+                x.set(10, itof0(R(12)), 0x7u);                  // 0x390
+                st(vi03, R(16), 0x7u);
+                R(7) = itof0(R(13));                            // 0x398
+                st(vi03 + 2, R(15), 0xFu);
+                R(8) = itof0(R(14));                            // 0x3a0
+                st(vi03 + 1, R(17), 0xFu);
+                vi02 = vi16(vi03 + 4);                          // 0x3a8
+                {
+                    const V t = x.MUL(R(10), bc(R(4), 1), 0x7u); // 0x3b0 muly.xyz vf06, vf10 | lq vf10
+                    R(10) = ld(vi03 + 9);
+                    x.set(6, t, 0x7u);
+                }
+                R(7) = x.MUL(R(7), bc(R(3), 0), 0xFu);          // 0x3b8
+                x.set(9, ld(vi03 + 8), 0x7u);
+                R(8) = x.MUL(R(8), iv(), 0xFu);                 // 0x3c0 ibne vi02, vi10 -> 0x2b0
+                ex = vi02 != vi10;
+                R(5) = vmax(R(1), R(1));                        // 0x3c8
+                st(vi03 + 3, R(18), 0xFu);
+                ++verts;
+                if (!ex)
+                    break;
+            }
+            x.vi(2) = vi02;
+            x.vi(3) = vi03;
+            ctx.cycles += 60u + 10u * verts;
+        }
+
+        bool litStageDisabled(const char *name)
+        {
+            const char *v = std::getenv("PS2X_HLE_LIT_OFF"); // debugging aid: comma list (all)
+            return v && std::strstr(v, name) != nullptr;
+        }
+    }
+
+    Result runLitFX(Ctx &ctx, uint32_t entryPc, bool mscal)
+    {
+        (void)mscal;
+        static const bool allOff = litStageDisabled("all");
+        VU1State &s = ctx.s;
+        if (allOff)
+            return Result::Decline;
+        const bool init = entryPc == 0u;
+        if (!init && (entryPc != 0x2C98u || s.vi[15] != 0x3D))
+            return Result::Decline;
+        if ((s.itop & 0x3FFu) == 0u)
+            return Result::Decline; // the loops would not stop
+
+        thread_local Regs g;
+        for (uint32_t i = 0; i < 32u; ++i)
+            g.r[i] = ld(s.vf[i]);
+        g.r[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        g.acc = ld(s.acc);
+        g.q = s.q;
+        g.i = s.i;
+        for (uint32_t i = 0; i < 16u; ++i)
+            g.vi[i] = s.vi[i];
+        Run x{ctx, g};
+        if (init)
+        {
+            runInit(x, kLitInit);
+            runLitDispatch(x);
+        }
+        runLitDecompress(x);
+        for (uint32_t i = 1; i < 32u; ++i)
+            st(s.vf[i], g.r[i]);
+        st(s.acc, g.acc);
+        s.q = g.q;
+        s.i = g.i;
+        for (uint32_t i = 1; i < 16u; ++i)
+            s.vi[i] = vi16(g.vi[i]);
+        s.pc = 0x3D0u;
+        return Result::Continue;
     }
 }
 }
