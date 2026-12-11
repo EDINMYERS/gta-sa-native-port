@@ -5,9 +5,9 @@
 #   generated\gta_sa_override.cpp                  (game override: overlay window + table registration)
 # Only reads the Recompiled\ folders; writes only under Builds\native\generated.
 param(
-    [string]$Main = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS\Recompiled\main-ovl-stubs_2026-11-28',
-    [string]$OvlRoot = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS\Recompiled\overlays-v2_2026-11-28',
-    [string]$MainX = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS\Recompiled\mainx_2026-11-28',
+    [string]$Main = (Join-Path $PSScriptRoot '..\..\Recompiled\main-ovl-stubs_2026-11-28'),
+    [string]$OvlRoot = (Join-Path $PSScriptRoot '..\..\Recompiled\overlays-v2_2026-11-28'),
+    [string]$MainX = (Join-Path $PSScriptRoot '..\..\Recompiled\mainx_2026-11-28'),
     [string]$Out = (Join-Path $PSScriptRoot 'generated')
 )
 $ErrorActionPreference = 'Stop'

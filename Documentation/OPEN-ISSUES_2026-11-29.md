@@ -537,3 +537,6 @@ Method: `git cherry` of every unmerged branch vs gta-sa-local (patch-id), board 
 
 - 12-12 vu1hle2 merged (skin clipper + building 58194d09 no-clip path; bit-exact 3 captures; replay gameplay 98.5 -> 47.0 us/program). In game, movies on: bike 26.0 -> 31.9 vps, soak 23.4 -> 30.7 vps (HLE 0 vs 1), 0 errors, 0 rollbacks, image correct. Next: 58194d09/987a390f clip path (~18%), 286af1f8 (18.2%), worldA.
 
+- 12-12 vu1hle3 merged (building clip path, litFX 286af1f8; bit-exact; replay gameplay 47.0 -> 31.9 us/program). In game movies on: bike 31.5, soak 31.2 avg / min 22.4 -> 25.6, 0 errors. Both routes plateau ~31 vps -> next limit is not VU1. EE sampler (PS2X_EE_SAMPLER=1, gta_sa_sampler.cpp) added to find it.
+- Build paths relative (CMakeLists, Generate-NativeGlue).
+

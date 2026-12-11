@@ -34,6 +34,7 @@
 
 #include <atomic>
 extern std::atomic<int> g_ps2xGameWidescreen, g_ps2xLetterboxRows; // ps2_runtime.cpp
+void gtaSamplerTick(const void *const *functionTable); // gta_sa_sampler.cpp (PS2X_EE_SAMPLER=1)
 
 namespace gta_sa_pcinput
 {
@@ -99,6 +100,7 @@ namespace detail
 
     void updatePadsWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
+        gtaSamplerTick(reinterpret_cast<const void *const *>(g_ps2RecompiledFunctionTable));
         // Display menu "Widescreen" (CMenuManager +0x4F, 0x7004EF): the window follows it (16:9 / 4:3).
         // PS2X_GTA_WIDESCREEN=1 keeps it on (like the PCSX2 v3.00 widescreen patch), =0 keeps it off.
         static const int s_force = []() { const char *e = std::getenv("PS2X_GTA_WIDESCREEN"); return e && *e ? (e[0] == '0' ? 0 : 1) : -1; }();

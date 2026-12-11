@@ -4,9 +4,9 @@
 cmake_minimum_required(VERSION 3.21)
 project(gta_sa_native C CXX)
 
-set(PS2RECOMP_ROOT "C:/PS2-NATIVE-PORTS/RESEARCH/Tools/PS2Recomp" CACHE PATH "PS2Recomp checkout")
-set(GTA_MAIN_GEN "C:/PS2-NATIVE-PORTS/GTA-SAN-ANDREAS/Recompiled/main-ovl-stubs_2026-11-28" CACHE PATH "main recompile output")
-set(GTA_OVL_GEN "C:/PS2-NATIVE-PORTS/GTA-SAN-ANDREAS/Recompiled/overlays-v2_2026-11-28" CACHE PATH "overlay recompile outputs")
+set(PS2RECOMP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../RESEARCH/Tools/PS2Recomp" CACHE PATH "PS2Recomp checkout")
+set(GTA_MAIN_GEN "${CMAKE_CURRENT_SOURCE_DIR}/../../Recompiled/main-ovl-stubs_2026-11-28" CACHE PATH "main recompile output")
+set(GTA_OVL_GEN "${CMAKE_CURRENT_SOURCE_DIR}/../../Recompiled/overlays-v2_2026-11-28" CACHE PATH "overlay recompile outputs")
 set(GTA_UNITY_BATCH 64 CACHE STRING "unity build batch size for generated code")
 
 # Offline: reuse sources fetched earlier into out/build-rt/_deps; never download.
@@ -55,7 +55,7 @@ foreach(OVL IN ITEMS MPEG CREDITS INIT CLOTHES JPEG FILELOAD MC CUTSCENE)
 endforeach()
 # MAINX: main-ELF functions missing from the main build (pointer-only/leaf functions), recompiled
 # separately with MAINX_ names; registered into empty main-table slots by the GTA override.
-set(GTA_MAINX_GEN "C:/PS2-NATIVE-PORTS/GTA-SAN-ANDREAS/Recompiled/mainx_2026-11-28" CACHE PATH "MAINX recompile output")
+set(GTA_MAINX_GEN "${CMAKE_CURRENT_SOURCE_DIR}/../../Recompiled/mainx_2026-11-28" CACHE PATH "MAINX recompile output")
 file(GLOB MAINX_SRC CONFIGURE_DEPENDS "${GTA_MAINX_GEN}/*.cpp")
 list(FILTER MAINX_SRC EXCLUDE REGEX "register_functions\\.cpp$")
 if(MAINX_SRC)
@@ -83,6 +83,7 @@ add_executable(gta_sa_native
     "${PS2RECOMP_ROOT}/ps2xRuntime/src/lib/ps2_debug_panel.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/generated/overlay_tables.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/generated/gta_sa_override.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gta_sa_sampler.cpp"
     ${GTA_MAIN_SOURCES}
 )
 target_include_directories(gta_sa_native BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated/include")
@@ -98,6 +99,7 @@ set_source_files_properties(
     "${PS2RECOMP_ROOT}/ps2xRuntime/src/lib/ps2_debug_panel.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/generated/overlay_tables.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/generated/gta_sa_override.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gta_sa_sampler.cpp"
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON)
 target_precompile_headers(gta_sa_native PRIVATE
     "${PS2RECOMP_ROOT}/ps2xRuntime/include/ps2_runtime_macros.h"
