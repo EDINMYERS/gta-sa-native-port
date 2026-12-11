@@ -4,7 +4,11 @@
 #include "runtime/ee_scheduler.h"
 #include "ps2x/iop/cd_iso9660.h"
 
+#include <cctype>
+#include <cstdlib>
 #include <fstream>
+#include <utility>
+#include <vector>
 #include <map>
 #include <memory>
 
@@ -775,7 +779,7 @@ namespace ps2_stubs
     {
         uint32_t fileAddr = getRegU32(ctx, 4);
         uint32_t pathAddr = getRegU32(ctx, 5);
-        const std::string path = readPs2CStringBounded(rdram, pathAddr, 260);
+        std::string path = readPs2CStringBounded(rdram, pathAddr, 260);
         const std::string normalizedPath = normalizeCdPathNoPrefix(path);
         static uint32_t traceCount = 0;
         const uint32_t callerRa = getRegU32(ctx, 31);
@@ -864,6 +868,63 @@ namespace ps2_stubs
             }
             setReturnS32(ctx, 1);
             return;
+        }
+
+        // PS2X_VFS_REDIRECT="TEXT/AMERICAN.GXT=TEXT/AMERICAN_PCKEYS.GXT;...": hand out another file of the CD
+        // root folder (if it exists) for a disc path. The GTA SA launcher uses it for PC key names in prompts.
+        {
+            static const std::vector<std::pair<std::string, std::string>> rules = []()
+            {
+                std::vector<std::pair<std::string, std::string>> out;
+                const char *env = std::getenv("PS2X_VFS_REDIRECT");
+                std::string all = env ? env : "";
+                size_t start = 0;
+                while (start < all.size())
+                {
+                    size_t end = all.find(';', start);
+                    if (end == std::string::npos)
+                        end = all.size();
+                    const std::string item = all.substr(start, end - start);
+                    const size_t eq = item.find('=');
+                    if (eq != std::string::npos && eq > 0 && eq + 1 < item.size())
+                    {
+                        std::string from = item.substr(0, eq);
+                        for (char &c : from)
+                            c = (c == '\\') ? '/' : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                        out.emplace_back(from, item.substr(eq + 1));
+                    }
+                    start = end + 1;
+                }
+                return out;
+            }();
+            if (!rules.empty())
+            {
+                std::string key = path;
+                for (char &c : key)
+                    c = (c == '\\') ? '/' : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                if (key.rfind("CDROM0:", 0) == 0)
+                    key.erase(0, 7);
+                while (!key.empty() && key.front() == '/')
+                    key.erase(0, 1);
+                if (const size_t semi = key.find(';'); semi != std::string::npos)
+                    key.erase(semi);
+                for (const auto &rule : rules)
+                {
+                    std::error_code ec;
+                    if (key == rule.first && std::filesystem::exists(getCdRootPath() / rule.second, ec))
+                    {
+                        static uint32_t logs = 0;
+                        if (logs++ < 8u)
+                            std::cerr << "[vfs] cd redirect " << key << " -> " << rule.second << std::endl;
+                        std::string replacement = "\\" + rule.second + ";1";
+                        for (char &c : replacement)
+                            if (c == '/')
+                                c = '\\';
+                        path = replacement;
+                        break;
+                    }
+                }
+            }
         }
 
         CdFileEntry entry;

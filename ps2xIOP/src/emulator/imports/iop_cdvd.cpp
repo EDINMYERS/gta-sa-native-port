@@ -969,6 +969,61 @@ namespace ps2x::iop::detail
 
         // ---------------------------------------------------------------- search
 
+        // PS2X_VFS_REDIRECT="TEXT/AMERICAN.GXT=TEXT/AMERICAN_PCKEYS.GXT;...": a disc path is served by another
+        // file of the folder disc when that file exists (GTA SA launcher: PC key names in prompts).
+        std::string redirectPath(const std::string &path)
+        {
+            static const std::vector<std::pair<std::string, std::string>> rules = []()
+            {
+                std::vector<std::pair<std::string, std::string>> out;
+                const char *env = std::getenv("PS2X_VFS_REDIRECT");
+                const std::string all = env ? env : "";
+                size_t start = 0;
+                while (start < all.size())
+                {
+                    size_t end = all.find(';', start);
+                    if (end == std::string::npos)
+                        end = all.size();
+                    const std::string item = all.substr(start, end - start);
+                    const size_t eq = item.find('=');
+                    if (eq != std::string::npos && eq > 0 && eq + 1 < item.size())
+                        out.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+                    start = end + 1;
+                }
+                return out;
+            }();
+            if (rules.empty())
+                return path;
+            const auto key = [](std::string s)
+            {
+                for (char &c : s)
+                    c = (c == '\\') ? '/' : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                while (!s.empty() && s.front() == '/')
+                    s.erase(0, 1);
+                if (const size_t semi = s.find(';'); semi != std::string::npos)
+                    s.erase(semi);
+                return s;
+            };
+            const std::string k = key(path);
+            for (const auto &rule : rules)
+            {
+                if (k != key(rule.first))
+                    continue;
+                const char sep = path.find('\\') != std::string::npos ? '\\' : '/';
+                std::string target = (!path.empty() && (path.front() == '/' || path.front() == '\\')) ? std::string(1, sep) : std::string();
+                for (char c : rule.second)
+                    target += (c == '/' || c == '\\') ? sep : c;
+                if (findVirtualIsoNode(target))
+                {
+                    static uint32_t logs = 0;
+                    if (logs++ < 8u)
+                        log(LogLevel::Info, "[IOP:cdvd] redirect %s", path + " -> " + target);
+                    return target;
+                }
+            }
+            return path;
+        }
+
         bool searchFile(uint32_t resultAddress, uint32_t nameAddress)
         {
             if (resultAddress == 0u || nameAddress == 0u)
@@ -1007,7 +1062,7 @@ namespace ps2x::iop::detail
             }
             else if (backend == Backend::Folder)
             {
-                const IsoNode *node = findVirtualIsoNode(parsed.path);
+                const IsoNode *node = findVirtualIsoNode(redirectPath(parsed.path));
                 if (!node)
                 {
                     logSearchMiss(guestPath);

@@ -4,6 +4,11 @@
 #include "runtime/ps2_rom_device.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdlib>
+#include <string>
+#include <vector>
 #include <chrono>
 #include <cerrno>
 #include <cstdio>
@@ -278,6 +283,8 @@ bool PS2Vfs::stat(std::string_view path, const PS2VfsMounts &mounts, const PS2Ro
     return true;
 }
 
+static std::filesystem::path redirectCdPath(const std::filesystem::path &relative, const std::filesystem::path &base);
+
 bool PS2Vfs::resolveHostPath(std::string_view path, const PS2VfsMounts &mounts, std::filesystem::path &result) const
 {
     result.clear();
@@ -308,8 +315,69 @@ bool PS2Vfs::resolveHostPath(std::string_view path, const PS2VfsMounts &mounts, 
     std::filesystem::path relative;
     if (base.empty() || !safeRelativePath(parsed.path, relative))
         return false;
+    if (parsed.device == ps2x::iop::Ps2PathDevice::Cdrom)
+        relative = redirectCdPath(relative, base);
     result = (base / relative).lexically_normal();
     return true;
+}
+
+// PS2X_VFS_REDIRECT="TEXT/AMERICAN.GXT=TEXT/AMERICAN_PCKEYS.GXT;A/B=C/D": serve another file (relative to
+// the cdrom0: root, case-insensitive) in place of a disc file, if that file exists. Used by the GTA SA launcher
+// to show PC key names in prompts without touching the original data.
+static std::filesystem::path redirectCdPath(const std::filesystem::path &relative, const std::filesystem::path &base)
+{
+    struct Rule
+    {
+        std::string from;
+        std::filesystem::path to;
+    };
+    static const std::vector<Rule> rules = []()
+    {
+        std::vector<Rule> out;
+        const char *env = std::getenv("PS2X_VFS_REDIRECT");
+        if (!env)
+            return out;
+        std::string all(env);
+        size_t start = 0;
+        while (start < all.size())
+        {
+            size_t end = all.find(';', start);
+            if (end == std::string::npos)
+                end = all.size();
+            const std::string item = all.substr(start, end - start);
+            const size_t eq = item.find('=');
+            if (eq != std::string::npos && eq > 0 && eq + 1 < item.size())
+            {
+                std::string from = item.substr(0, eq);
+                for (char &c : from)
+                    c = (c == '\\') ? '/' : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                std::filesystem::path to;
+                if (safeRelativePath(item.substr(eq + 1), to))
+                    out.push_back({from, to});
+            }
+            start = end + 1;
+        }
+        return out;
+    }();
+    if (rules.empty())
+        return relative;
+    std::string key = relative.generic_string();
+    for (char &c : key)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    for (const Rule &rule : rules)
+    {
+        if (key != rule.from)
+            continue;
+        std::error_code error;
+        if (std::filesystem::exists(base / rule.to, error))
+        {
+            static std::atomic<uint32_t> s_logs{0};
+            if (s_logs.fetch_add(1u) < 8u)
+                std::fprintf(stderr, "[vfs] redirect %s -> %s\n", key.c_str(), rule.to.generic_string().c_str());
+            return rule.to;
+        }
+    }
+    return relative;
 }
 
 std::vector<PS2VfsDescriptorInfo> PS2Vfs::descriptors() const
