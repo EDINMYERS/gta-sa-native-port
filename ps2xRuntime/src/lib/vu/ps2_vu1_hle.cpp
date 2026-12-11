@@ -53,6 +53,9 @@ namespace hle
             // 974: decompression, strip cull, projection). Several variants share [0, 0x27c8) (they differ in the
             // clipper's output routine). pc 0: MSCAL, 0x25e8: MSCNT.
             {"buildingDN", 0x27c8u, 0xea80a4f8dc5e4b4cull, {0x0000u, 0x25e8u, ~0u, ~0u}, &runBuildingDN},
+            // RenderWare PS2 lit pipeline with a per-material extra pass chosen from 969.w (GTA SA gameplay, probably
+            // vehicles: decompression, light list, projection). pc 0: MSCAL, 0x2c98: MSCNT.
+            {"litFX", 0x2f18u, 0xe58bc1a9f982740cull, {0x0000u, 0x2c98u, ~0u, ~0u}, &runLitFX},
         };
 
         struct CacheEntry
