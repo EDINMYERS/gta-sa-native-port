@@ -617,6 +617,7 @@ namespace hle
         (void)mscal;
         static const bool allOff = stageDisabled("all");
         static const bool cullOff = stageDisabled("cull");
+        static const bool pathOff = stageDisabled("paths"); // only the no-clip path 0x16c
         VU1State &s = ctx.s;
         if (allOff)
             return Result::Decline;
@@ -629,8 +630,9 @@ namespace hle
         const int32_t flags = ctx.ilw(1023, 0);
         const int32_t path = init ? initPath(flags) : ctx.ilw(1023, 1);
         const int32_t cull = ctx.ilw(1023, 3);
-        if (path != 0x16C)
-            return Result::Decline; // clip and other paths: engine
+        const bool project = path == 0x16C;
+        if (!project && (pathOff || (path != 0x128 && path != 0x1FD && path != 0x32E && path != 0x369 && path != 0x487)))
+            return Result::Decline;
         if (cull != 0 && ((flags & 4) != 0 || itop < 3 || cullOff))
             return Result::Decline; // list cull / short strip
 
@@ -657,19 +659,29 @@ namespace hle
         {
             // All culled (vi02 != 0): 0x928 sets vi15 = 0x4bb and 0x930 jr vi15 follows it at once, so the jump reads
             // the old vi15 (the branch-after-integer-write rule the engine models) and the batch is drawn anyway.
-            (void)runStripCull(x);
-            g.vi[15] = 0x4BB;
+            if (runStripCull(x) != 0)
+                g.vi[15] = 0x4BB;
             g.vi[11] = static_cast<int32_t>(s.top & 0x3FFu);
         }
+        auto writeBack = [&]()
+        {
+            for (uint32_t i = 1; i < 32u; ++i)
+                st(s.vf[i], g.r[i]);
+            st(s.acc, g.acc);
+            s.q = g.q;
+            s.i = g.i;
+            for (uint32_t i = 1; i < 16u; ++i)
+                s.vi[i] = vi16(g.vi[i]);
+        };
+        if (!project)
+        {
+            // Other paths (clipper 0xfe8 and the rest): the engine runs them from the jr target.
+            writeBack();
+            s.pc = static_cast<uint32_t>(path) * 8u;
+            return Result::Continue;
+        }
         const bool kicked = runProject(x);
-
-        for (uint32_t i = 1; i < 32u; ++i)
-            st(s.vf[i], g.r[i]);
-        st(s.acc, g.acc);
-        s.q = g.q;
-        s.i = g.i;
-        for (uint32_t i = 1; i < 16u; ++i)
-            s.vi[i] = vi16(g.vi[i]);
+        writeBack();
         s.pc = 0x25E8u;
         return kicked ? Result::Done : Result::Rollback;
     }
