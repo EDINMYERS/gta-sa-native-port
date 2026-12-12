@@ -106,6 +106,12 @@ if (-not [Environment]::GetEnvironmentVariable('PS2X_VU1_HLE', 'Process')) {    
     # gameplay 23 -> 28 vps, ~88k native runs, 0 rollbacks, image identical. PS2X_VU1_HLE=0 turns it off.
     $envPlan['PS2X_VU1_HLE'] = '1'
 }
+if (-not [Environment]::GetEnvironmentVariable('PS2X_VSYNC_CATCHUP', 'Process')) { # an explicit env value (A/B runs) wins
+    # 12-12: vsync catch-up on. A VBlank more than one period late in host time fires anyway, so game time, audio
+    # and the clock run at real speed while frames are slow. Soak route, movies on: game time 55% -> 80% of real
+    # speed (audio_rate 26.5k -> 38.7k), 0 errors, opening cutscene matches PCSX2. PS2X_VSYNC_CATCHUP=0 turns it off.
+    $envPlan['PS2X_VSYNC_CATCHUP'] = '1'
+}
 if ($GsThreads -gt 0) { $envPlan['PS2X_GS_THREADS'] = [string]$GsThreads }
 # 12-11: prompts with PC key names (2005 PC wording), built from the player's own PS2 + PC text by
 # Tools\gxt\New-PcKeysGxt.ps1. Generated here once if missing and the PC game is installed.
