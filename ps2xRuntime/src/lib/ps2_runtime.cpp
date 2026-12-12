@@ -1846,11 +1846,13 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     // The callee unwound toward the scheduler: keep unwinding, whatever pc it left.
     if (ps2x_unwind::g_guestUnwinding)
     {
+        // getenv once: it locks and scans the environment, and this path runs ~100k times a second.
+        static const bool s_unwindStats = std::getenv("PS2X_UNWIND_STATS") != nullptr;
         static uint64_t s_unwinds = 0, s_sameEntry = 0;
         ++s_unwinds;
         if (ctx->pc == entryPc)
             ++s_sameEntry;
-        if (std::getenv("PS2X_UNWIND_STATS") != nullptr && (s_unwinds % 200000u) == 0u)
+        if (s_unwindStats && (s_unwinds % 200000u) == 0u)
             std::cerr << "[unwind] total=" << s_unwinds << " pc==entry=" << s_sameEntry << " last pc=0x" << std::hex << ctx->pc
                       << " entry=0x" << entryPc << " from=0x" << sourcePc << std::dec << std::endl;
         return false;

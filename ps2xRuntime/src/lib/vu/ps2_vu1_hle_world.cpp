@@ -226,7 +226,8 @@ namespace hle
             next = s.vi[4] == 0 ? 0x5F0u : 0x388u;
         if (next >= kCodeEnd)
             return Result::Rollback;
-        if (std::getenv("PS2X_HLE_DEBUG"))
+        static const bool s_hleDebug = std::getenv("PS2X_HLE_DEBUG") != nullptr; // once: getenv locks
+        if (s_hleDebug)
             std::fprintf(stderr, "worldA top %d itop %d flags %x cull %d vi02 %d vi15 %x next %x\n", top, itop, flags, cull, s.vi[2], s.vi[15], next);
         s.pc = next;
         ctx.cycles += 8u;
