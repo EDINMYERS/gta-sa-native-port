@@ -91,6 +91,8 @@ target_link_libraries(gta_sa_native PRIVATE ps2_runtime rlImGui imgui ${GTA_OVL_
 target_compile_definitions(gta_sa_native PRIVATE PS2X_ENABLE_DEBUG_UI=1)
 if(MSVC)
     target_compile_options(gta_sa_native PRIVATE /FS /bigobj /MP)
+    # Linker map: lets Tools\Resolve-SamplerRvas.ps1 name runtime functions from PS2X_EE_SAMPLER output.
+    target_link_options(gta_sa_native PRIVATE "/MAP:$<TARGET_FILE_DIR:gta_sa_native>/gta_sa_native.map")
 endif()
 set_target_properties(gta_sa_native PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE ${GTA_UNITY_BATCH})
 # Hand-written sources stay out of unity batches.
