@@ -33,6 +33,12 @@
 #endif
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <vector>
 extern std::atomic<int> g_ps2xGameWidescreen, g_ps2xLetterboxRows; // ps2_runtime.cpp
 void gtaSamplerTick(const void *const *functionTable, const uint8_t *rdram); // gta_sa_sampler.cpp (PS2X_EE_SAMPLER=1)
 
@@ -94,8 +100,266 @@ namespace detail
     }
 
 #if defined(GTA_PCINPUT_HAVE_KEYMAP)
-    PS2Runtime::RecompiledFunction s_origUpdatePads = nullptr;
-    Ctx s_lastLogged = static_cast<Ctx>(0);
+    // Test driver for story play-throughs (off unless the env vars are set):
+    //   PS2X_GTA_STATUS=<file>: every 0.25 s, "ctx x y z fx fy | wp i/n dist" (player, or the player's vehicle).
+    //   PS2X_GTA_GOTO=<file>: waypoints "x y [radius]" one per line; re-read when the file changes. While any are
+    //   left the left stick steers toward the next one (and Cross: accelerate in a vehicle, sprint on foot).
+    //   Entity position: matrix (+0x14) +0x30, else +4; forward = matrix +0x10 (FindPlayerCoors 0x263CF0).
+    struct Autopilot
+    {
+        struct Wp { float x, y, r; bool blip = false; int index = -1; };
+        std::string gotoPath, statusPath;
+        std::filesystem::file_time_type stamp{};
+        std::vector<Wp> wps;
+        size_t next = 0;
+        std::chrono::steady_clock::time_point lastPoll{}, lastStatus{}, progressT{}, recoverUntil{};
+        float progressX = 0, progressY = 0;
+        int recoverDir = 1;
+        bool active = false;
+    };
+    inline Autopilot &autopilot()
+    {
+        static Autopilot a = [] {
+            Autopilot x;
+            if (const char *e = std::getenv("PS2X_GTA_GOTO")) x.gotoPath = e;
+            if (const char *e = std::getenv("PS2X_GTA_STATUS")) x.statusPath = e;
+            return x;
+        }();
+        return a;
+    }
+    inline float rdf(const uint8_t *m, uint32_t a)
+    {
+        float v;
+        std::memcpy(&v, m + (a & 0x01FFFFFCu), 4);
+        return v;
+    }
+
+    // Radar blips: CRadar::ms_RadarTrace 0x702A80, 175 x 0x28 (PC layout: +4 entity handle, +8 position,
+    // +0x25 bit1 tracking, +0x26 bits 2..5 type: 1 car, 2 char, 3 object, 4 coord, 5 contact point).
+    // Pools (CPools::Initialise 0x265F70): ped pool ptr gp+2088 = 0x66C098 (object 0x810 bytes), vehicle pool
+    // gp+2092 = 0x66C09C (0xA80); pool = {objects, flags, size}, handle = index << 8 | flags[index] (0x1FFBD0/0x1FFC10).
+    struct Blip { int index = -1, type = 0, sprite = 0, raw = 0; float x = 0, y = 0; };
+    inline bool poolEntityPos(const uint8_t *m, uint32_t poolPtrAddr, uint32_t stride, uint32_t handle, float &x, float &y)
+    {
+        const uint32_t pool = rd32(m, poolPtrAddr);
+        if (!validPtr(pool)) return false;
+        const uint32_t objects = rd32(m, pool), flags = rd32(m, pool + 4u), size = rd32(m, pool + 8u);
+        const uint32_t idx = handle >> 8;
+        if (!validPtr(objects) || !validPtr(flags) || idx >= size || rd8(m, flags + idx) != (handle & 0xFFu)) return false;
+        const uint32_t ent = objects + idx * stride;
+        const uint32_t mat = rd32(m, ent + 0x14u);
+        if (validPtr(mat)) { x = rdf(m, mat + 0x30u); y = rdf(m, mat + 0x34u); }
+        else { x = rdf(m, ent + 4u); y = rdf(m, ent + 8u); }
+        return true;
+    }
+    inline int readBlips(const uint8_t *m, Blip *out, int maxOut)
+    {
+        int n = 0;
+        for (int i = 0; i < 175 && n < maxOut; ++i)
+        {
+            const uint32_t e = 0x702A80u + static_cast<uint32_t>(i) * 0x28u;
+            if (((rd8(m, e + 0x25u) >> 1) & 1u) == 0) continue;
+            Blip b;
+            b.index = i;
+            b.type = (rd8(m, e + 0x26u) >> 2) & 0xF;
+            b.sprite = rd8(m, e + 0x24u);
+            b.raw = rd8(m, e + 0x25u) | (rd8(m, e + 0x26u) << 8);
+            const uint32_t h = rd32(m, e + 4u);
+            bool ok = false;
+            if (b.type == 1) ok = poolEntityPos(m, 0x66C09Cu, 0xA80u, h, b.x, b.y);
+            else if (b.type == 2) ok = poolEntityPos(m, 0x66C098u, 0x810u, h, b.x, b.y);
+            else if (b.type == 4 || b.type == 5) { b.x = rdf(m, e + 8u); b.y = rdf(m, e + 12u); ok = true; }
+            if (ok) out[n++] = b;
+        }
+        return n;
+    }
+
+    inline void autopilotTick(const uint8_t *m, Ctx ctxNow)
+    {
+        Autopilot &ap = autopilot();
+        if (ap.gotoPath.empty() && ap.statusPath.empty())
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        if (!ap.gotoPath.empty() && now - ap.lastPoll >= std::chrono::milliseconds(100))
+        {
+            ap.lastPoll = now;
+            std::error_code ec;
+            const auto st = std::filesystem::last_write_time(ap.gotoPath, ec);
+            if (!ec && st != ap.stamp)
+            {
+                ap.stamp = st;
+                ap.wps.clear();
+                ap.next = 0;
+                if (std::FILE *f = std::fopen(ap.gotoPath.c_str(), "r"))
+                {
+                    char line[256];
+                    while (std::fgets(line, sizeof(line), f))
+                    {
+                        Autopilot::Wp w{0, 0, 0};
+                        if (std::strncmp(line, "BLIP", 4) == 0)
+                        {
+                            w.blip = true;
+                            float r = 0.0f;
+                            int idx = -1;
+                            const int got = std::sscanf(line + 4, "%d %f", &idx, &r);
+                            w.index = got >= 1 ? idx : -1;
+                            w.r = got >= 2 ? r : 0.0f;
+                            ap.wps.push_back(w);
+                            continue;
+                        }
+                        const int n = std::sscanf(line, "%f %f %f", &w.x, &w.y, &w.r);
+                        if (n >= 2)
+                        {
+                            if (n < 3) w.r = 0.0f;
+                            ap.wps.push_back(w);
+                        }
+                    }
+                    std::fclose(f);
+                }
+                std::fprintf(stderr, "[autopilot] %zu waypoints\n", ap.wps.size());
+            }
+        }
+        uint32_t n = rd8(m, kPlayerInFocus);
+        if (n > 1u) n = 0u;
+        const uint32_t ped = rd32(m, kPlayers + n * kPlayerStride);
+        bool haveEntity = validPtr(ped) && ctxNow != Ctx::Menu;
+        uint32_t ent = ped;
+        if (haveEntity && ctxNow == Ctx::Vehicle)
+            ent = rd32(m, ped + kPedVehicle);
+        float x = 0, y = 0, z = 0, fx = 0, fy = 1;
+        if (haveEntity && validPtr(ent))
+        {
+            const uint32_t mat = rd32(m, ent + 0x14u);
+            if (validPtr(mat))
+            {
+                x = rdf(m, mat + 0x30u); y = rdf(m, mat + 0x34u); z = rdf(m, mat + 0x38u);
+                fx = rdf(m, mat + 0x10u); fy = rdf(m, mat + 0x14u);
+            }
+            else
+            {
+                x = rdf(m, ent + 4u); y = rdf(m, ent + 8u); z = rdf(m, ent + 12u);
+                const float h = rdf(m, ent + 0x10u);
+                fx = -std::sin(h); fy = std::cos(h);
+            }
+        }
+        else
+            haveEntity = false;
+
+        float dist = 0.0f;
+        uint16_t buttons = 0;
+        uint8_t lx = 128, ly = 128;
+        bool drive = false;
+        while (haveEntity && ap.next < ap.wps.size())
+        {
+            Autopilot::Wp w = ap.wps[ap.next];
+            if (w.blip)
+            {
+                // Follow the first entity blip (char/car: Sweet, a target car) if any, else the first coord blip.
+                Blip bl[64];
+                const int nb = readBlips(m, bl, 64);
+                int pick = -1;
+                for (int i = 0; i < nb && pick < 0 && w.index >= 0; ++i) if (bl[i].index == w.index) pick = i;
+                if (w.index >= 0 && pick < 0) break;
+                for (int i = 0; i < nb && pick < 0; ++i) if (bl[i].type == 1 || bl[i].type == 2) pick = i;
+                for (int i = 0; i < nb && pick < 0; ++i) if (bl[i].type == 4) pick = i;
+                if (pick < 0) break; // no blip: wait
+                w.x = bl[pick].x;
+                w.y = bl[pick].y;
+                if (w.r <= 0.0f) w.r = 0.01f; // follow: never "reached"
+                const float fdx = w.x - x, fdy = w.y - y;
+                if (bl[pick].type != 4 && fdx * fdx + fdy * fdy < 36.0f) { dist = std::sqrt(fdx * fdx + fdy * fdy); break; } // close behind: coast
+            }
+            const float dx = w.x - x, dy = w.y - y;
+            dist = std::sqrt(dx * dx + dy * dy);
+            const float radius = w.r > 0.0f ? w.r : (ctxNow == Ctx::Vehicle ? 6.0f : 1.5f);
+            if (dist < radius)
+            {
+                ++ap.next;
+                std::fprintf(stderr, "[autopilot] reached waypoint %zu/%zu\n", ap.next, ap.wps.size());
+                continue;
+            }
+            const float fl = std::sqrt(fx * fx + fy * fy);
+            const float hx = fl > 0 ? fx / fl : 0, hy = fl > 0 ? fy / fl : 1;
+            const float tx = dx / dist, ty = dy / dist;
+            const float err = std::atan2(hx * ty - hy * tx, hx * tx + hy * ty); // > 0: target to the left
+            const float steer = std::fmax(-1.0f, std::fmin(1.0f, err * 2.0f));
+            lx = static_cast<uint8_t>(std::lround(128.0f - steer * 127.0f));
+            // Stuck: less than 0.6 m in 1.5 s while driving -> 1.2 s of recovery (reverse in a vehicle with the
+            // opposite steer; on foot jump/climb while turning away).
+            if (now - ap.progressT >= std::chrono::milliseconds(1500))
+            {
+                const float mx = x - ap.progressX, my = y - ap.progressY;
+                if (ap.active && mx * mx + my * my < 0.36f && now >= ap.recoverUntil)
+                {
+                    ap.recoverUntil = now + std::chrono::milliseconds(1200);
+                    ap.recoverDir = err > 0 ? -1 : 1;
+                    std::fprintf(stderr, "[autopilot] stuck at %.1f %.1f, recovering\n", x, y);
+                }
+                ap.progressT = now;
+                ap.progressX = x;
+                ap.progressY = y;
+            }
+            ap.active = true;
+            if (now < ap.recoverUntil)
+            {
+                if (ctxNow == Ctx::Vehicle)
+                {
+                    buttons |= ps2x::input::btn::Square;
+                    lx = static_cast<uint8_t>(128 + ap.recoverDir * 127);
+                }
+                else
+                {
+                    buttons |= ps2x::input::btn::Square;
+                    lx = static_cast<uint8_t>(128 - ap.recoverDir * 127);
+                    ly = 0;
+                }
+            }
+            else if (ctxNow == Ctx::Vehicle)
+            {
+                // Accelerate; ease off for sharp turns at short range so the turn radius fits.
+                if (std::fabs(err) < 1.2f || dist > 25.0f)
+                    buttons |= ps2x::input::btn::Cross;
+            }
+            else
+            {
+                // On foot the stick is camera-relative; the camera trails the player, so aim the stick at the
+                // target's direction relative to the player's heading (full deflection).
+                const float r = -std::sin(err), fw = std::cos(err);
+                const float k = 1.0f / std::fmax(std::fabs(r), std::fabs(fw));
+                lx = static_cast<uint8_t>(std::lround(128.0f + r * k * 127.0f));
+                ly = static_cast<uint8_t>(std::lround(128.0f - fw * k * 127.0f));
+                if (dist > 6.0f)
+                    buttons |= ps2x::input::btn::Cross;
+            }
+            drive = true;
+            break;
+        }
+        if (!drive)
+            ap.active = false;
+        ps2x::input::setAutopilotPad(drive, buttons, lx, ly);
+
+        if (!ap.statusPath.empty() && now - ap.lastStatus >= std::chrono::milliseconds(250))
+        {
+            ap.lastStatus = now;
+            const std::string tmp = ap.statusPath + ".tmp";
+            if (std::FILE *f = std::fopen(tmp.c_str(), "w"))
+            {
+                std::fprintf(f, "%s %.1f %.1f %.1f %.2f %.2f | wp %zu/%zu dist %.1f\n",
+                             ctxNow == Ctx::Vehicle ? "vehicle" : ctxNow == Ctx::OnFoot ? "foot" : "menu",
+                             x, y, z, fx, fy, ap.next, ap.wps.size(), dist);
+                Blip bl[64];
+                const int nb = readBlips(m, bl, 64);
+                for (int i = 0; i < nb; ++i)
+                    std::fprintf(f, "blip %d type %d sprite %d raw %04x %.1f %.1f dist %.0f\n", bl[i].index, bl[i].type, bl[i].sprite, bl[i].raw, bl[i].x, bl[i].y,
+                                 std::sqrt((bl[i].x - x) * (bl[i].x - x) + (bl[i].y - y) * (bl[i].y - y)));
+                std::fclose(f);
+                std::error_code ec;
+                std::filesystem::rename(tmp, ap.statusPath, ec);
+            }
+        }
+    }
+
+    PS2Runtime::RecompiledFunction s_origUpdatePads = nullptr;    Ctx s_lastLogged = static_cast<Ctx>(0);
     bool s_log = false;
 
     void updatePadsWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
@@ -110,6 +374,7 @@ namespace detail
         g_ps2xGameWidescreen.store(rd8(rdram, kMenuWidescreen) != 0 ? 1 : 0, std::memory_order_relaxed);
         const Context c = readContext(rdram);
         ps2x::input::publishGameContext(static_cast<ps2x::input::GameContext>(c.ctx), c.zoomWeapon);
+        autopilotTick(rdram, c.ctx);
         if (s_log && c.ctx != s_lastLogged)
         {
             s_lastLogged = c.ctx;
