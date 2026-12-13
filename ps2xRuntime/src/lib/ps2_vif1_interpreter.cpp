@@ -632,7 +632,57 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
 
-            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            const uint32_t addMode = vif1_regs.mode & 3u;
+            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && !maskEnable &&
+                addMode != 1u && addMode != 2u && cl >= wl && vl < 3u)
+            {
+                // Fast path (the common case: no mask, no row add, no skipping write): the same result as the
+                // general loop below, without its per-lane mask/mode work. Every write consumes one source vector.
+                const uint8_t *srcBase = data + pos;
+                const uint32_t limit = (components > 4) ? 4u : static_cast<uint32_t>(components);
+                for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
+                {
+                    const uint32_t cyclePos = writeIndex % wl;
+                    const uint32_t destVec = (vuAddr + (writeIndex / wl) * cl + cyclePos) & 0x3FFu;
+                    uint8_t *dst = m_vu1Data + destVec * 16u;
+                    const uint8_t *srcVec = srcBase + writeIndex * bytesPerVector;
+                    uint32_t out[4];
+                    std::memcpy(out, dst, sizeof(out));
+                    if (vl == 0u)
+                    {
+                        if (components == 1)
+                        {
+                            uint32_t s;
+                            std::memcpy(&s, srcVec, 4);
+                            out[0] = out[1] = out[2] = out[3] = s;
+                        }
+                        else
+                            std::memcpy(out, srcVec, limit * 4u);
+                    }
+                    else if (vl == 1u)
+                    {
+                        uint16_t raw[4];
+                        std::memcpy(raw, srcVec, (components == 1 ? 1u : limit) * 2u);
+                        if (components == 1)
+                            out[0] = out[1] = out[2] = out[3] =
+                                zeroExtend ? raw[0] : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw[0])));
+                        else
+                            for (uint32_t c = 0; c < limit; ++c)
+                                out[c] = zeroExtend ? raw[c] : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw[c])));
+                    }
+                    else
+                    {
+                        if (components == 1)
+                            out[0] = out[1] = out[2] = out[3] =
+                                zeroExtend ? srcVec[0] : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[0])));
+                        else
+                            for (uint32_t c = 0; c < limit; ++c)
+                                out[c] = zeroExtend ? srcVec[c] : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[c])));
+                    }
+                    std::memcpy(dst, out, sizeof(out));
+                }
+            }
+            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;
