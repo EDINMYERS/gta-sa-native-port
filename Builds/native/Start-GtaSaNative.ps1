@@ -28,6 +28,7 @@ param(
     [int]   $GsThreads = 0, # PS2X_GS_THREADS=N raster threads (0 = runtime default; 4 measured no gain 12-09)
     [ValidateSet('0','1','2')][string]$Vu1Async = '2', # PS2X_VU1_ASYNC: 2 = VU1 stage + GS stage threads (default 12-09, ~+15%), 0 = off
     [switch]$TraceCalls,    # PS2X_TRACE_CALLS=1: per-function enter/exit trace to <RunDir>\ps2_log.txt (very slow, huge)
+    [switch]$RenderDoc,     # run under RenderDoc (renderdoccmd capture); captures go to <LogDir>\rdoc. With PS2X_RDOC_CAPTURE_AT=sec,... frames are captured automatically
     [switch]$Ps2Prompts     # keep PS2 pad buttons in prompts (default 12-12: 2005 PC wording with PC keys, TEXT\AMERICAN_PCKEYS.GXT)
 )
 
@@ -101,6 +102,17 @@ if (-not [Environment]::GetEnvironmentVariable('PS2X_VU1_ASYNC', 'Process')) {  
     # without GS commands after a vblank); async=2 without lag shows them and is within ~5-10% of lag in gameplay.
     if ($Vu1Async -ne '0') { $envPlan['PS2X_VU1_ASYNC'] = $Vu1Async; $envPlan['PS2X_VU1_ASYNC_VBLANK'] = $null }
 }
+if ($Vu1Async -ne '0' -and -not [Environment]::GetEnvironmentVariable('PS2X_VU1_ASYNC_VBLANK', 'Process')) {   # explicit env (A/B runs) wins
+    # 12-13: EE and VU1/GS worker in parallel. lag + depth 4: the worker may trail up to 4 VBlanks (GTA draws one
+    # frame per 2-5 VBlanks as one VIF1 job); PATH3 is queued on the worker and CSR reads (the game only reads the
+    # FIELD bit) do not drain it. Soak route, movies on: gameplay 13.3 -> 21.8-23.5 game fps, frames >50 ms per 5 s
+    # 60 -> 17-27, 0 errors. Movies: the glue turns lag (and with it PATH3/CSR) off while they play.
+    # Off: PS2X_VU1_ASYNC_VBLANK=drain (any value other than lag).
+    $envPlan['PS2X_VU1_ASYNC_VBLANK']     = 'lag'
+    $envPlan['PS2X_VU1_ASYNC_LAG_DEPTH']  = '4'
+    $envPlan['PS2X_VU1_ASYNC_PATH3']      = '1'
+    $envPlan['PS2X_GS_CSR_NOSYNC']        = '1'
+}
 if (-not [Environment]::GetEnvironmentVariable('PS2X_VU1_HLE', 'Process')) {      # an explicit env value (A/B runs) wins
     # 12-12: native VU1 skin/ped pipeline (skinhle fd3706d, bit-exact on 3 captures). Movies-on bike route:
     # gameplay 23 -> 28 vps, ~88k native runs, 0 rollbacks, image identical. PS2X_VU1_HLE=0 turns it off.
@@ -155,8 +167,18 @@ $exitCode = $null
 $killed   = $false
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 try {
-    $proc = Start-Process -FilePath $Exe `
-                          -ArgumentList ('"' + $ElfPath + '"') `
+    $launchExe  = $Exe
+    $launchArgs = '"' + $ElfPath + '"'
+    if ($RenderDoc) {
+        $rdocCmd = 'C:\Program Files\RenderDoc\renderdoccmd.exe'
+        $rdocDir = Join-Path $LogDir 'rdoc'
+        if (-not (Test-Path -LiteralPath $rdocDir)) { New-Item -ItemType Directory -Path $rdocDir | Out-Null }
+        $launchExe  = $rdocCmd
+        $launchArgs = 'capture -w -d "{0}" -c "{1}" "{2}" "{3}"' -f $RunDir, (Join-Path $rdocDir $candidate), $Exe, $ElfPath
+        Write-Host "RenderDoc: captures -> $rdocDir"
+    }
+    $proc = Start-Process -FilePath $launchExe `
+                          -ArgumentList $launchArgs `
                           -WorkingDirectory $RunDir `
                           -RedirectStandardOutput $outLog `
                           -RedirectStandardError $errLog `
@@ -167,6 +189,9 @@ try {
     if ($TimeoutSec -gt 0) {
         if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
             Write-Warning "Timeout of $TimeoutSec s reached - killing PID $($proc.Id)"
+            if ($RenderDoc) {   # renderdoccmd waits on the game: stop the game it launched first
+                Get-CimInstance Win32_Process -Filter "ParentProcessId=$($proc.Id)" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            }
             try { $proc.Kill() } catch { Write-Warning "Kill failed: $($_.Exception.Message)" }
             $killed = $true
             $null = $proc.WaitForExit(10000)

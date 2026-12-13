@@ -17,6 +17,8 @@
 #include <sstream>
 #include <utility>
 #include <algorithm>
+
+namespace ps2vif1async { void setVBlankLagOverride(int value); } // runtime: 1 lag, 0 drain, -1 PS2X_VU1_ASYNC_VBLANK
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
@@ -933,6 +935,7 @@ namespace gta_sa_movies
         {
             s_playing = true;
             setCatchup(rt->eeScheduler(), true);
+            ps2vif1async::setVBlankLagOverride(0); // VU1 lag (PS2X_VU1_ASYNC_VBLANK=lag) shows movies pink: drain while they play
             static bool s_tableDone = false;
             if (!s_tableDone)
             {
@@ -955,6 +958,7 @@ namespace gta_sa_movies
         if (s_playing)
         {
             s_playing = false;
+            ps2vif1async::setVBlankLagOverride(-1); // back to the launcher's PS2X_VU1_ASYNC_VBLANK
             setCatchup(rt->eeScheduler(), std::getenv("PS2X_VSYNC_CATCHUP") != nullptr && std::getenv("PS2X_VSYNC_CATCHUP")[0] == '1');
             std::cout << "[gta_sa] boot movies: done" << std::endl;
         }

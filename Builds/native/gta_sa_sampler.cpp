@@ -6,14 +6,17 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -66,9 +69,47 @@ namespace
         ULONGLONG last = GetTickCount64();
         timeBeginPeriod(1);
         std::fprintf(stderr, "[ee-sampler] on: %zu recompiled functions indexed\n", index.size());
+        // PS2X_EE_SAMPLER_THREAD=<name part>: sample the first thread whose description contains it (e.g. "VIF1-VU1"
+        // for the VU1 worker, "GSThread") instead of the EE thread; searched every second until it exists.
+        const char *wanted = std::getenv("PS2X_EE_SAMPLER_THREAD");
+        bool targetFound = wanted == nullptr || wanted[0] == '\0';
+        ULONGLONG lastSearch = 0;
         for (;;)
         {
             Sleep(1);
+            if (!targetFound && GetTickCount64() - lastSearch >= 1000)
+            {
+                lastSearch = GetTickCount64();
+                HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                THREADENTRY32 te{};
+                te.dwSize = sizeof(te);
+                for (BOOL more = Thread32First(snap, &te); more && !targetFound; more = Thread32Next(snap, &te))
+                {
+                    if (te.th32OwnerProcessID != GetCurrentProcessId())
+                        continue;
+                    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+                    if (!h)
+                        continue;
+                    PWSTR desc = nullptr;
+                    char name[256] = {};
+                    if (SUCCEEDED(GetThreadDescription(h, &desc)) && desc)
+                    {
+                        WideCharToMultiByte(CP_UTF8, 0, desc, -1, name, sizeof(name) - 1, nullptr, nullptr);
+                        LocalFree(desc);
+                    }
+                    if (std::strstr(name, wanted))
+                    {
+                        targetFound = true;
+                        g_eeThread = h;
+                        std::fprintf(stderr, "[ee-sampler] sampling thread %lu \"%s\"\n", te.th32ThreadID, name);
+                    }
+                    else
+                        CloseHandle(h);
+                }
+                CloseHandle(snap);
+            }
+            if (!targetFound)
+                continue;
             HANDLE t = g_eeThread.load();
             if (!t)
                 continue;
@@ -184,8 +225,91 @@ namespace
 }
 
 // Called on the EE thread (game glue, once per frame). Starts the sampler on first call when PS2X_EE_SAMPLER=1.
-void gtaSamplerTick(const void *const *functionTable)
+// PS2X_RDOC_CAPTURE_AT=sec[,sec...]: under RenderDoc (renderdoccmd capture ...), trigger a frame capture once that
+// many seconds have passed since the first game frame. No effect when renderdoc.dll is not loaded.
+static void rdocTick()
 {
+    static std::vector<double> s_secs = []
+    {
+        std::vector<double> v;
+        if (const char *s = std::getenv("PS2X_RDOC_CAPTURE_AT"))
+            for (const char *p = s; *p;)
+            {
+                char *end = nullptr;
+                const double t = std::strtod(p, &end);
+                if (end == p)
+                    break;
+                v.push_back(t);
+                p = (*end == ',') ? end + 1 : end;
+            }
+        std::sort(v.begin(), v.end(), [](double a, double b) { return a > b; });
+        return v;
+    }();
+    if (s_secs.empty())
+        return;
+    static const ULONGLONG s_t0 = GetTickCount64();
+    if ((GetTickCount64() - s_t0) / 1000.0 < s_secs.back())
+        return;
+    s_secs.pop_back();
+    using GetApiFn = int(__cdecl *)(int, void **);
+    HMODULE mod = GetModuleHandleA("renderdoc.dll");
+    auto getApi = mod ? reinterpret_cast<GetApiFn>(GetProcAddress(mod, "RENDERDOC_GetAPI")) : nullptr;
+    void **api = nullptr;
+    if (getApi && getApi(10000 /* eRENDERDOC_API_Version_1_0_0 */, reinterpret_cast<void **>(&api)) == 1 && api)
+    {
+        reinterpret_cast<void(__cdecl *)()>(api[15] /* TriggerCapture */)();
+        std::fprintf(stderr, "[rdoc] capture requested at %.0f s\n", (GetTickCount64() - s_t0) / 1000.0);
+    }
+    else
+        std::fprintf(stderr, "[rdoc] renderdoc.dll not loaded, capture skipped\n");
+}
+
+// Frame pacing: a game frame = a step of CTimer::m_FrameCounter (0x66C1B8); the host time between steps is the
+// game's frame time. Every 5 s prints [pacing] game_fps, avg/sd/max frame ms and frames over 50/100 ms (stutter).
+static void pacingTick(const uint8_t *rdram)
+{
+    static LARGE_INTEGER s_freq{}, s_last{}, s_report{};
+    static uint32_t s_frames = 0, s_over50 = 0, s_over100 = 0;
+    static double s_sum = 0, s_sumSq = 0, s_max = 0;
+    static uint32_t s_lastCounter = 0;
+    uint32_t counter = 0;
+    std::memcpy(&counter, rdram + 0x66C1B8u, sizeof(counter));
+    if (counter == s_lastCounter)
+        return;
+    s_lastCounter = counter;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (s_freq.QuadPart == 0)
+    {
+        QueryPerformanceFrequency(&s_freq);
+        s_last = s_report = now;
+        return;
+    }
+    const double ms = 1000.0 * static_cast<double>(now.QuadPart - s_last.QuadPart) / static_cast<double>(s_freq.QuadPart);
+    s_last = now;
+    ++s_frames;
+    s_sum += ms;
+    s_sumSq += ms * ms;
+    s_max = std::max(s_max, ms);
+    s_over50 += ms > 50.0;
+    s_over100 += ms > 100.0;
+    const double el = static_cast<double>(now.QuadPart - s_report.QuadPart) / static_cast<double>(s_freq.QuadPart);
+    if (el >= 5.0)
+    {
+        const double avg = s_sum / s_frames;
+        const double sd = std::sqrt(std::max(0.0, s_sumSq / s_frames - avg * avg));
+        std::fprintf(stderr, "[pacing] game_fps=%.1f frame_ms avg=%.1f sd=%.1f max=%.1f over50=%u over100=%u\n",
+                     s_frames / el, avg, sd, s_max, s_over50, s_over100);
+        s_report = now;
+        s_frames = s_over50 = s_over100 = 0;
+        s_sum = s_sumSq = s_max = 0;
+    }
+}
+
+void gtaSamplerTick(const void *const *functionTable, const uint8_t *rdram)
+{
+    rdocTick();
+    pacingTick(rdram);
     if (g_started.load(std::memory_order_relaxed))
         return;
     g_started = true;
