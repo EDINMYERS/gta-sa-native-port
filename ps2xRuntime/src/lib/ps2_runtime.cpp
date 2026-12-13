@@ -3035,7 +3035,12 @@ void PS2Runtime::run()
                     std::error_code ec;
                     std::filesystem::create_directories("screens", ec);
                     char name[64];
-                    std::snprintf(name, sizeof(name), "screens/shot_%05d.png", s_index++);
+                    // PS2X_SCREENSHOT_LIVE=1: overwrite one file (live.png in the run dir) for an outside driver.
+                    static const bool s_live = std::getenv("PS2X_SCREENSHOT_LIVE") != nullptr;
+                    if (s_live)
+                        std::snprintf(name, sizeof(name), "live.png");
+                    else
+                        std::snprintf(name, sizeof(name), "screens/shot_%05d.png", s_index++);
                     TakeScreenshot(name);
                 }
             }

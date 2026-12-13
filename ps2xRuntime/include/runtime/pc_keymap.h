@@ -109,6 +109,8 @@ namespace ps2x::input
     // Game thread, once per frame before the game reads the pad.
     void publishGameContext(GameContext ctx, bool zoomWeapon);
     GameContext gameContext();
+    // Game glue test driver (autopilot): while active, its sticks replace the left stick and its buttons are ORed in.
+    void setAutopilotPad(bool active, uint16_t buttons, uint8_t lx, uint8_t ly);
 }
 
 #endif

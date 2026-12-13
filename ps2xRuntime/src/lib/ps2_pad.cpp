@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <vector>
 
@@ -112,9 +113,26 @@ namespace
     public:
         PadScript()
         {
+            // PS2X_PAD_LIVE=<file>: interactive play. The file is re-read whenever it changes and its clock restarts at
+            // 0 at that moment (no on-foot gate), so a driver outside the game can send one move at a time.
+            if (const char *live = std::getenv("PS2X_PAD_LIVE"); live && *live)
+            {
+                m_livePath = live;
+                m_enabled = true;
+                std::printf("[padscript] live mode on %s\n", live);
+                return;
+            }
             const char *path = std::getenv("PS2X_PAD_SCRIPT");
             if (!path || !*path)
                 return;
+            load(path);
+            m_enabled = !m_steps.empty();
+            std::printf("[padscript] %zu steps from %s (clock starts on foot)\n", m_steps.size(), path);
+        }
+
+        void load(const char *path)
+        {
+            m_steps.clear();
             std::FILE *f = std::fopen(path, "r");
             if (!f)
             {
@@ -141,8 +159,6 @@ namespace
                 m_steps.push_back(s);
             }
             std::fclose(f);
-            m_enabled = !m_steps.empty();
-            std::printf("[padscript] %zu steps from %s (clock starts on foot)\n", m_steps.size(), path);
         }
 
         bool enabled() const { return m_enabled; }
@@ -150,6 +166,27 @@ namespace
         void apply(VirtualPad &pad, bool gameplay)
         {
             using clock = std::chrono::steady_clock;
+            if (!m_livePath.empty())
+            {
+                const auto now = clock::now();
+                if (now - m_lastPoll >= std::chrono::milliseconds(100))
+                {
+                    m_lastPoll = now;
+                    std::error_code ec;
+                    const auto stamp = std::filesystem::last_write_time(m_livePath, ec);
+                    if (!ec && stamp != m_liveStamp)
+                    {
+                        m_liveStamp = stamp;
+                        load(m_livePath.c_str());
+                        m_started = true;
+                        m_t0 = now;
+                        m_logged = 0;
+                        std::printf("[padscript] live: %zu steps loaded\n", m_steps.size());
+                    }
+                }
+                if (!m_started)
+                    return;
+            }
             if (!m_started)
             {
                 if (!gameplay)
@@ -214,6 +251,9 @@ namespace
         bool m_started = false;
         size_t m_logged = 0;
         std::chrono::steady_clock::time_point m_t0;
+        std::string m_livePath;
+        std::filesystem::file_time_type m_liveStamp{};
+        std::chrono::steady_clock::time_point m_lastPoll{};
     };
 
     PadScript &padScript()
@@ -351,6 +391,14 @@ namespace ps2x::input
     {
         g_gameCtx.store(static_cast<uint8_t>(ctx), std::memory_order_relaxed);
         g_zoomWeapon.store(zoomWeapon, std::memory_order_relaxed);
+    }
+
+    std::atomic<uint32_t> g_autopilot{0}; // bit 31 active, bits 16..23 lx, 0..15 buttons (ly in g_autopilotLy)
+    std::atomic<uint16_t> g_autopilotLy{128};
+    void setAutopilotPad(bool active, uint16_t buttons, uint8_t lx, uint8_t ly)
+    {
+        g_autopilotLy.store(ly, std::memory_order_relaxed);
+        g_autopilot.store(active ? (0x80000000u | (static_cast<uint32_t>(lx) << 16) | buttons) : 0u, std::memory_order_release);
     }
 
     GameContext gameContext()
@@ -534,6 +582,12 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     VirtualPad merged = merge(pad, kbm);
     if (padScript().enabled())
         padScript().apply(merged, !pcKeys || ctx != GameContext::Menu);
+    if (const uint32_t ap = g_autopilot.load(std::memory_order_acquire); ap & 0x80000000u)
+    {
+        merged.pressed |= static_cast<uint16_t>(ap & 0xFFFFu);
+        merged.lx = static_cast<uint8_t>((ap >> 16) & 0xFFu);
+        merged.ly = static_cast<uint8_t>(g_autopilotLy.load(std::memory_order_relaxed));
+    }
     const uint16_t btns = static_cast<uint16_t>(~merged.pressed); // active-low on the wire
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
