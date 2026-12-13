@@ -2353,13 +2353,22 @@ void EeScheduler::processDueDeadlines()
         {
             std::unique_lock lock(m_eventMutex);
             const auto now = std::chrono::steady_clock::now();
+            // PS2X_VSYNC_CATCHUP: only VBlankStart is paced to the host clock. Events inside a frame (VBlankEnd,
+            // DMAC, alarms) fire as soon as their guest cycle is reached, as on the console; waiting for their host
+            // time stalled the EE ~15% of gameplay while the game was already behind real time (12-12 sampler).
+            const auto hostTime = [](const ScheduledEvent &item)
+            {
+                return (ps2x_eeprof::g_vsyncCatchup && item.event.type != EeEventType::VBlankStart)
+                           ? std::chrono::steady_clock::time_point::min()
+                           : item.hostDeadline;
+            };
             for (const ScheduledEvent &item : m_deadlines)
             {
                 if (item.deadlineCycle <= m_eeCycle &&
                     (pacingDeadline == std::chrono::steady_clock::time_point{} ||
-                     item.hostDeadline < pacingDeadline))
+                     hostTime(item) < pacingDeadline))
                 {
-                    pacingDeadline = item.hostDeadline;
+                    pacingDeadline = hostTime(item);
                 }
             }
 
@@ -2384,9 +2393,9 @@ void EeScheduler::processDueDeadlines()
 
             const auto pacedNow = std::chrono::steady_clock::now();
             auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
-                                              [this, pacedNow](const ScheduledEvent &item)
+                                              [this, pacedNow, &hostTime](const ScheduledEvent &item)
                                               { return item.deadlineCycle <= m_eeCycle &&
-                                                       item.hostDeadline <= pacedNow; });
+                                                       hostTime(item) <= pacedNow; });
             due.insert(due.end(),
                        std::make_move_iterator(m_deadlines.begin()),
                        std::make_move_iterator(firstFuture));

@@ -641,22 +641,35 @@ namespace ps2vif1async
 
     void onVBlank(const void *owner, uint64_t tick)
     {
-        Entry *e = displayLag() ? findEntry(owner) : nullptr;
-        if (!e || !e->shadow)
+        Entry *e = findEntry(owner);
+        if (!displayLag() || !e || !e->shadow)
         {
             sync(owner, Reason::VBlank);
+            // Lag switched off at run time (setVBlankLagOverride(0), e.g. while a movie plays): the GS backend
+            // still reads the shadow made while lag was on, so its tick must keep moving or no frame is captured
+            // (magenta screen). After the full drain the shadow is at the same stream point as the real registers.
+            if (e && e->shadow)
+                e->shadow->vsyncTick.store(tick, std::memory_order_release);
             return;
         }
         const bool stat = statsEnabled();
         const uint32_t r = static_cast<uint32_t>(Reason::VBlank);
         if (stat)
             stats().syncs[r].fetch_add(1u, std::memory_order_relaxed);
-        // At most one frame behind: the previous VBlank's marker must have reached the GS.
-        if (e->vblanksDone.load(std::memory_order_acquire) < e->vblanksIssued)
+        // At most PS2X_VU1_ASYNC_LAG_DEPTH VBlanks behind (default 1: the previous VBlank's marker must have
+        // reached the GS). GTA SA draws one game frame every 2-5 VBlanks as one large VIF1 job, so depth 1 makes the
+        // EE wait for the whole job at the next VBlank; a deeper lag lets the EE build the next frame meanwhile.
+        static const uint64_t s_depth = []() -> uint64_t
+        {
+            const char *v = std::getenv("PS2X_VU1_ASYNC_LAG_DEPTH");
+            const long n = v ? std::strtol(v, nullptr, 10) : 1;
+            return static_cast<uint64_t>(n < 1 ? 1 : (n > 8 ? 8 : n));
+        }();
+        if (e->vblanksDone.load(std::memory_order_acquire) + s_depth <= e->vblanksIssued)
         {
             const uint64_t start = stat ? nowNs() : 0u;
             std::unique_lock<std::mutex> lock(g_vblankMutex);
-            const uint64_t target = e->vblanksIssued;
+            const uint64_t target = e->vblanksIssued + 1u - s_depth;
             g_vblankDone.wait(lock, [e, target]() { return e->vblanksDone.load(std::memory_order_acquire) >= target; });
             if (stat)
             {

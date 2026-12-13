@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "../../../ps2_vif1_async.h"
 #include <cctype>
 
 namespace
@@ -1936,6 +1937,10 @@ namespace
         regs.dispfb2 = env.dispfb;
         regs.display2 = env.display;
         regs.bgcolor = env.bgcolor;
+        // PS2X_VU1_ASYNC_VBLANK=lag: the GS backend reads a shadow of these registers; this kernel path (used by
+        // the boot movie player) bypasses the memory write path, so mirror here too or the shadow keeps no
+        // display set and the movies show the no-frame magenta.
+        ps2vif1async::mirrorDisplayRegisters(&runtime->memory(), regs);
     }
 
     static void applyGsRegPairs(PS2Runtime *runtime, const GsRegPairMem *pairs, size_t pairCount)

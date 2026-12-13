@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "System.h"
+#include "../../ps2_vif1_async.h"
 
 namespace ps2_syscalls
 {
@@ -23,6 +24,7 @@ namespace ps2_syscalls
             {
                 gs.pmode |= 0x1ull;
             }
+            ps2vif1async::mirrorDisplayRegisters(&runtime->memory(), gs); // lag shadow (see applyGsDispEnv)
         }
 
         RUNTIME_LOG("PS2 GsSetCrt: interlaced=" << interlaced

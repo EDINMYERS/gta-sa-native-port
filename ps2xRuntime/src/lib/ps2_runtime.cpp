@@ -22,6 +22,7 @@
 #include "ps2_vif1_async.h"
 #include "ps2_guest_layout.h"
 
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <fstream>
@@ -2868,6 +2869,13 @@ void PS2Runtime::run()
     Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
     Texture2D frameTex = LoadTextureFromImage(blank);
     UnloadImage(blank);
+    // 12-12: scale the PS2 frame to the window with bilinear filtering, like PCSX2's default (raylib's default is
+    // nearest, which shows every PS2 pixel as a square block at 1080p..4K). PS2X_PRESENT_FILTER=nearest keeps the old look.
+    {
+        const char *pf = std::getenv("PS2X_PRESENT_FILTER");
+        const bool nearest = pf && std::strcmp(pf, "nearest") == 0;
+        SetTextureFilter(frameTex, nearest ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
+    }
 
     std::atomic<bool> gameThreadFinished{false};
 
