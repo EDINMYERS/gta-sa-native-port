@@ -273,6 +273,58 @@ namespace hle
             }
             return r;
         }
+        // Lanes the exponent check rejects but whose exact (double) result equals the float result r bit for bit:
+        // a zero factor (MUL/OPMULA, the zero product of MADD/MSUB: a + +-0 == a, signed-zero rules agree with
+        // double), x + (-x) / x - x (exactly 0 in both), and OPMULA's forced-zero lane 3. For these the exact path
+        // keeps r and its flags reduce to: zero/sign of r, no under/overflow; product sticky: zero/sign of prod.
+        static const bool s_fmacShortcut = [] { const char *e = std::getenv("PS2X_VU1_FMAC_SHORTCUT"); return !(e && e[0] == '0'); }();
+        if constexpr (AR != AR_OPMSUB)
+        if (s_fmacShortcut)
+        {
+            const __m128i absMask = _mm_set1_epi32(0x7FFFFFFF);
+            const __m128i zero = _mm_setzero_si128();
+            const __m128i ls = _mm_castps_si128(left), rs = _mm_castps_si128(right);
+            uint32_t simple;
+            if constexpr (AR == AR_ADD || AR == AR_SUB)
+            {
+                const __m128i bothZero = _mm_cmpeq_epi32(_mm_and_si128(_mm_or_si128(ls, rs), absMask), zero);
+                const __m128i cancel = AR == AR_ADD
+                                           ? _mm_cmpeq_epi32(_mm_xor_si128(ls, rs), _mm_set1_epi32(static_cast<int>(0x80000000u)))
+                                           : _mm_cmpeq_epi32(ls, rs);
+                simple = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(bothZero, cancel))));
+            }
+            else
+            {
+                const __m128i zf = _mm_or_si128(_mm_cmpeq_epi32(_mm_and_si128(ls, absMask), zero),
+                                                _mm_cmpeq_epi32(_mm_and_si128(rs, absMask), zero));
+                simple = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(zf)));
+                if constexpr (cross)
+                    simple |= 8u;
+            }
+            if ((~okMask & destC & ~simple & 0xFu) == 0u)
+            {
+                if (flags)
+                {
+                    const __m128i rb = _mm_castps_si128(r);
+                    const uint32_t zc = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(
+                                            _mm_cmpeq_epi32(_mm_and_si128(rb, absMask), zero)))) & destC;
+                    const uint32_t sc = static_cast<uint32_t>(_mm_movemask_ps(r)) & destC;
+                    flags->mac = kRev4[zc] | (static_cast<uint32_t>(kRev4[sc]) << 4);
+                    flags->status = statusFromFlags(zc, sc, 0u, 0u);
+                    uint32_t sticky = 0u;
+                    if constexpr (product)
+                    {
+                        const __m128i pb = _mm_castps_si128(prod);
+                        const uint32_t pz = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(
+                                                _mm_cmpeq_epi32(_mm_and_si128(pb, absMask), zero)))) & destC;
+                        const uint32_t ps = static_cast<uint32_t>(_mm_movemask_ps(prod)) & destC;
+                        sticky = statusFromFlags(pz, ps, 0u, 0u);
+                    }
+                    flags->extraSticky = sticky;
+                }
+                return r;
+            }
+        }
         return fmacExactPath(AR, left, right, va, r, destC, product, flags);
     }
 
