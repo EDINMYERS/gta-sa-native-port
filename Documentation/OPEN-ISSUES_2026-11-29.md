@@ -1,5 +1,7 @@
 # GTA SA native port: open issues (coordinator list)
 
+> **12-16:** the status columns below are out of date. Current status of every row: `Documentation/tracker-check_2026-12-16.md`.
+
 _Created 2026-11-29, updated 2026-11-30. Sources: RUNNING-STATUS.md, every Analysis/Documentation report from 11-28 and 11-29, the 11-29 run logs, git log of `gta-sa-local`, and the reports from the sub-agents (stubs, dma, ptrsweep, ioptiming, perf-ee, perf-gs). Sub-agents did static analysis and built libraries in their own worktrees only. None of them ran the game._
 
 Severity is measured against reaching gameplay: **blocker** / **likely-blocker** / **quality** / **feature**. Status: **fixed** / **open** / **needs runtime test** (a fix exists on a branch, or the issue can only be confirmed in a run).
@@ -256,17 +258,17 @@ Run exactly **4 agents** at a time. When one finishes, its slot takes the next t
 | OI-10 | Audio underruns and crackle when EE < 0.95x real time | `[perf] audio_rate` 41-46k at 50-57 vps; about 700 in the slow phase | open (depends on OI-01) | quality | — | Declick merged (0391a7d). `PS2X_VSYNC_CATCHUP=1` (perfee) should give a 48k rate | — |
 | OI-11 | CD path gaps: failed sceCdRead returns 0 (hardware returns 1 plus sceCdGetError); mode argument ignored; ISO file vs folder LSN mismatch; reads take no IOP time | ioptiming audit (CDSTREAM imports 6/8/11-14/28/83/84 all handled) | open | quality (feature for ISO) | — | Added a failed-read warning (max 16) and a last-file cache | `gta-sa-ioptiming` 7306c76 |
 | OI-12 | Throwing stubs: _sceFsSemInit, _sceRpcGetFPacket/2, sceTty*/Deci2*. sceCdCallback never registers | stubs audit | open | quality (not reached in normal play) | — | Left as they are | — |
-| OI-13 | IOPAudio "slot is being played back" (2 per run) | logs | needs runtime test | quality | — | Possibly timing; recheck after OI-09 | — |
+| OI-13 | IOPAudio "slot is being played back" (2 per run) | logs | needs runtime test | quality | — | 12-15: printed by the game's own IOPAUDIO.IRX (a busy-slot check before a bank load), not by our code. SPU2 key-on/key-off/release/ENDX read as on hardware; no web reports of the message. Next: run the same scene in PCSX2 with the IOP console log on; if PCSX2 prints it too, close as game behaviour, else log voice phase/ENVX of the slot at the message | — |
 | OI-14 | "Ignoring invalid code region 0x88e400-0x88e400" | logs, 8 per run | open | quality (cosmetic) | — | — | — |
 | OI-15 | `_sceSifSendCmd` / `_sceSifLoadModule*` bound to the non-underscore syscalls, whose signatures may differ | stubs audit | open | quality (verify) | syscall owner | Report only | — |
-| OI-16 | strcasecmp stub allocates 2 std::strings per call (108 sites) | stubs audit | open | quality (perf) | — | — | — |
+| OI-16 | strcasecmp stub allocates 2 std::strings per call (108 sites) | stubs audit | fixed (12-16 check: LibC.cpp strcasecmp compares in place, no copies) | quality (perf) | — | — | — |
 | OI-17 | Chunked `entry_` rows cause per-basic-block scheduler round trips | chunked-functions-perf | fixed (glue aliases); Option 2 recompiler fix open | quality (perf) | lead | Alias tables generated | Generate-NativeGlue.ps1 |
 | OI-18 | VIF0 MSCAL/MSCNT cannot run VU0 microcode; VIF1 DIR=0 readback unsupported | dma audit | open (needs header change) | feature (not used by GTA SA) | — | Report only | — |
 | OI-19 | GS features missing: mipmaps/LOD, dithering, COLCLAMP wrap, SCANMSK, AA | graphics audit | open | quality | — | — | — |
 | OI-20 | SPU2 not emulated: reverb, noise, PMON, volume sweeps | audio-path-audit | open | quality | — | — | — |
 | OI-21 | Game heap clamped to 21.9 MB (1.4 MB less than PS2) | RUNNING-STATUS heap fix | needs runtime test | likely-blocker for 10-minute stability | lead | Watch for allocation failures in-world | glue |
 | OI-22 | Boot movies skipped (software IPU at about 6 fps) | RUNNING-STATUS | open | feature | — | `PS2X_GTA_PLAY_MOVIES=1` restores | — |
-| OI-23 | Keyboard sticks still also press the D-pad (radio/gang commands) | input commit 7161a1a caveat | open | quality | — | Proper fix: P3a mouse-look | — |
+| OI-23 | Keyboard sticks still also press the D-pad (radio/gang commands) | input commit 7161a1a caveat | fixed (12-16 check: ps2_pad.cpp, every key drives exactly one PS2 input; D-pad = I K J L / numpad) | quality | — | Proper fix: P3a mouse-look | — |
 | OI-24 | Saves: card has no GTA dir yet (Chdir -4); save/load never exercised | logs; saves design | needs runtime test | feature | lead | mc0 in Documents merged (0f6d98f) | — |
 | OI-25 | Missing-target 0x4BFBB0 | run 09-12-44 | fixed | blocker | lead | Added to MAINX | — |
 | OI-26 | NextKeyFrame spin (SPR tags not transferred, fromSPR chain missing) | scratchpad-users | fixed | blocker | — | — | 1bedc6d |

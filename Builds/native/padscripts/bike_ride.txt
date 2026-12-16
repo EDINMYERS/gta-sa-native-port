@@ -1,0 +1,11 @@
+# Gameplay route 2: the intro's BMX is next to CJ. Clock starts on foot.
+1    0.3 TRIANGLE             # get on the bike
+4    10  CROSS                # pedal
+8    3   CROSS LX=0           # steer left
+14   6   CROSS LX=255         # steer right
+22   4   CROSS RX=255         # pedal while looking around
+27   2   SQUARE               # brake
+30   0.3 TRIANGLE             # get off
+33   3   LY=0                 # walk
+37   0.3 TRIANGLE             # get back on
+41   15  CROSS                # pedal

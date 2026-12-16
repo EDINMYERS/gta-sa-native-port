@@ -1,0 +1,12 @@
+# MAINX: only the main-ELF function starts missing from the main build (see mainx-candidates.txt)
+[general]
+input = "{ROOT_FWD}/Extracted/Initial-Analysis/SLUS_209.46"
+output = "{ROOT_BS}\\Recompiled\\mainx_2026-11-28"
+ghidra_output = "{CONFIG_BS}\\mainx.functions.csv"
+single_file_output = false
+patch_syscalls = false
+patch_cop0 = true
+patch_cache = true
+stubs = []
+untracked_stubs = []
+skip = []

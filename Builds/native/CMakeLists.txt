@@ -9,11 +9,14 @@ set(GTA_MAIN_GEN "${CMAKE_CURRENT_SOURCE_DIR}/../../Recompiled/main-ovl-stubs_20
 set(GTA_OVL_GEN "${CMAKE_CURRENT_SOURCE_DIR}/../../Recompiled/overlays-v2_2026-11-28" CACHE PATH "overlay recompile outputs")
 set(GTA_UNITY_BATCH 64 CACHE STRING "unity build batch size for generated code")
 
-# Offline: reuse sources fetched earlier into out/build-rt/_deps; never download.
-set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)
-set(FETCHCONTENT_SOURCE_DIR_RAYLIB  "${PS2RECOMP_ROOT}/out/build-rt/_deps/raylib-src"  CACHE PATH "" FORCE)
-set(FETCHCONTENT_SOURCE_DIR_IMGUI   "${PS2RECOMP_ROOT}/out/build-rt/_deps/imgui-src"   CACHE PATH "" FORCE)
-set(FETCHCONTENT_SOURCE_DIR_RLIMGUI "${PS2RECOMP_ROOT}/out/build-rt/_deps/rlimgui-src" CACHE PATH "" FORCE)
+# Offline when sources fetched earlier exist in out/build-rt/_deps (the dev PC); otherwise (a fresh checkout,
+# the release builder) FetchContent downloads raylib, imgui and rlImGui at the tags ps2xRuntime pins.
+if(EXISTS "${PS2RECOMP_ROOT}/out/build-rt/_deps/raylib-src/CMakeLists.txt")
+    set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)
+    set(FETCHCONTENT_SOURCE_DIR_RAYLIB  "${PS2RECOMP_ROOT}/out/build-rt/_deps/raylib-src"  CACHE PATH "" FORCE)
+    set(FETCHCONTENT_SOURCE_DIR_IMGUI   "${PS2RECOMP_ROOT}/out/build-rt/_deps/imgui-src"   CACHE PATH "" FORCE)
+    set(FETCHCONTENT_SOURCE_DIR_RLIMGUI "${PS2RECOMP_ROOT}/out/build-rt/_deps/rlimgui-src" CACHE PATH "" FORCE)
+endif()
 
 set(PS2X_BUILD_RECOMP OFF CACHE BOOL "" FORCE)
 set(PS2X_BUILD_RUNTIME ON CACHE BOOL "" FORCE)
@@ -22,6 +25,19 @@ set(PS2X_BUILD_TEST OFF CACHE BOOL "" FORCE)
 set(PS2X_BUILD_STUDIO OFF CACHE BOOL "" FORCE)
 set(PS2X_ENABLE_FFMPEG OFF CACHE BOOL "" FORCE)
 set(PS2X_ENABLE_SCCACHE OFF CACHE BOOL "" FORCE)
+
+# 12-16: AVX2 code when the build PC has it. Tools/builder/Build-FromIso.ps1 detects the CPU and passes GTA_AVX2;
+# a PC without AVX2 (older or low-end) gets the SSE2 build, which runs everywhere. Results stay the same: under
+# /fp:precise MSVC neither contracts to FMA (VS 2022 17.0+) nor reassociates.
+option(GTA_AVX2 "Compile for CPUs with AVX2 (most PCs since 2013-2017)" OFF)
+# The PS2X_TRACE_CALLS call tracer costs an enter and exit hook in every generated function: developer builds only.
+option(GTA_CALL_TRACE "Compile the PS2X_TRACE_CALLS call tracer into generated code" OFF)
+if(MSVC AND GTA_AVX2)
+    add_compile_options(/arch:AVX2)
+endif()
+if(GTA_CALL_TRACE)
+    add_compile_definitions(PS2X_CALL_TRACE=1)
+endif()
 
 add_subdirectory("${PS2RECOMP_ROOT}" ps2recomp EXCLUDE_FROM_ALL)
 
@@ -88,7 +104,11 @@ add_executable(gta_sa_native
 )
 target_include_directories(gta_sa_native BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated/include")
 target_link_libraries(gta_sa_native PRIVATE ps2_runtime rlImGui imgui ${GTA_OVL_TARGETS})
+option(GTA_TEST_HOOKS "Compile the story-test driver (autopilot, status file) into gta_sa_native" ON)
 target_compile_definitions(gta_sa_native PRIVATE PS2X_ENABLE_DEBUG_UI=1)
+if(NOT GTA_TEST_HOOKS)
+    target_compile_definitions(gta_sa_native PRIVATE GTA_TEST_HOOKS=0)
+endif()
 if(MSVC)
     target_compile_options(gta_sa_native PRIVATE /FS /bigobj /MP)
     # Linker map: lets Tools\Resolve-SamplerRvas.ps1 name runtime functions from PS2X_EE_SAMPLER output.

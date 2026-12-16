@@ -6,7 +6,7 @@
     - Verifies the executable and the guest ELF (SLUS_209.46) exist and that the ELF SHA-256 matches.
     - Sets the PS2X_* environment variables recommended for a first boot (process scope only; restored afterwards).
     - Starts the exe with WorkingDirectory = RunDir and argv[1] = full path of the ELF in RunDir.
-      The runtime derives CD root / host root from the ELF folder and the memory card root from <ELF folder>\mc0.
+      The runtime derives CD root / host root from the ELF folder and saves go to Documents\GTA San Andreas User Files\PS2 (PS2X_MC0_DIR overrides).
     - Redirects stdout/stderr to new timestamped files in LogDir (never overwrites).
     - Optionally kills the process after TimeoutSec seconds (0 = wait forever).
     - Prints exit code, run time and a log summary (missing functions, errors, unhandled RPCs).
@@ -125,6 +125,48 @@ if (-not [Environment]::GetEnvironmentVariable('PS2X_VSYNC_CATCHUP', 'Process'))
     $envPlan['PS2X_VSYNC_CATCHUP'] = '1'
 }
 if ($GsThreads -gt 0) { $envPlan['PS2X_GS_THREADS'] = [string]$GsThreads }
+# 12-15: player settings, <RunDir>\settings.ini (key = value; '#' starts a comment). A template with the defaults is
+# written the first time. An explicit environment value (A/B and test runs) wins over the file.
+$settingsPath = Join-Path $RunDir 'settings.ini'
+if (-not (Test-Path -LiteralPath $settingsPath)) {
+    @'
+# GTA San Andreas native port: player settings. Remove the '#' in front of a line to use it.
+#
+# Mouse look speed (default 3.0).
+# MouseSensitivity = 3.0
+#
+# Invert the mouse's vertical axis: 1 = on, 0 = off (default 0). F3 also toggles it while playing.
+# InvertMouseY = 0
+#
+# 60 fps (the PCSX2 60 FPS patch, cutscenes included): 1 = on, 0 = off (default 0).
+# Needs a PC fast enough to run the game above 30 fps.
+# Fps60 = 0
+#
+# Widescreen: 1 = always 16:9, 0 = always 4:3. Unset: follows the game's Display menu.
+# Widescreen = 1
+#
+# Start in borderless fullscreen: 1 = on, 0 = off (default 0). F11 switches while playing.
+# Fullscreen = 0
+#
+# PC look (the PCSX2 community patches): 1 = on, 0 = off (default 0).
+# NoColorFilter = no yellow tint. NoGhosting = no double image from the blur passes (keeps a slight bloom).
+# NoColorFilter = 0
+# NoGhosting = 0
+'@ | Set-Content -LiteralPath $settingsPath -Encoding ASCII
+}
+$settings = @{}
+foreach ($line in (Get-Content -LiteralPath $settingsPath -ErrorAction SilentlyContinue)) {
+    $l = ($line -replace '#.*$', '').Trim()
+    if ($l -match '^([A-Za-z0-9]+)\s*=\s*(\S+)$') { $settings[$Matches[1]] = $Matches[2] }
+}
+$settingEnv = [ordered]@{ MouseSensitivity = 'PS2X_MOUSE_SENS'; InvertMouseY = 'PS2X_MOUSE_INVERT_Y'; Fps60 = 'PS2X_GTA_60FPS'; Widescreen = 'PS2X_GTA_WIDESCREEN'; Fullscreen = 'PS2X_FULLSCREEN'; NoColorFilter = 'PS2X_GTA_POSTFX_OFF'; NoGhosting = 'PS2X_GTA_NO_GHOSTING' }
+foreach ($key in $settingEnv.Keys) {
+    $name = $settingEnv[$key]
+    if (-not $settings.ContainsKey($key) -or [Environment]::GetEnvironmentVariable($name, 'Process')) { continue }
+    $v = $settings[$key]
+    $valid = if ($key -eq 'MouseSensitivity') { $v -match '^\d+(\.\d+)?$' -and [double]$v -gt 0 -and [double]$v -lt 1000 } else { $v -in '0', '1' }
+    if ($valid) { $envPlan[$name] = $v } else { Write-Warning "settings.ini: ignoring $key = $v" }
+}
 # 12-11: prompts with PC key names (2005 PC wording), built from the player's own PS2 + PC text by
 # Tools\gxt\New-PcKeysGxt.ps1. Generated here once if missing and the PC game is installed.
 $pcKeysGxt = Join-Path $RunDir 'TEXT\AMERICAN_PCKEYS.GXT'
@@ -149,7 +191,9 @@ foreach ($name in $envPlan.Keys) {
 
 Write-Host ''
 Write-Host "Exe      : $Exe"
-Write-Host "RunDir   : $RunDir (cwd; CD/host root = RunDir, mc0 = $RunDir\mc0)"
+$mcShown = if ($env:PS2X_MC0_DIR) { $env:PS2X_MC0_DIR } else { Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'GTA San Andreas User Files\PS2' }
+Write-Host "RunDir   : $RunDir (cwd; CD/host root = RunDir)"
+Write-Host "Saves    : $mcShown"
 Write-Host "argv[1]  : $ElfPath"
 Write-Host "stdout   : $outLog"
 Write-Host "stderr   : $errLog"
@@ -185,6 +229,21 @@ try {
                           -NoNewWindow -PassThru
     $null = $proc.Handle   # cache the handle so ExitCode is available after exit (PS 5.1 quirk)
     Write-Host ("Started PID {0}" -f $proc.Id)
+    # 12-16 CPU placement (A/B on a Ryzen 7 3700X). PS2X_CPU_AFFINITY=<hex mask of logical CPUs> keeps the game's
+    # threads together (e.g. FF00 = the second 4-core cluster of a Ryzen 3000), so the game, VU1 and GS threads hand
+    # work over through one shared cache. PS2X_CPU_PRIORITY=AboveNormal|High raises the process priority class.
+    if (-not $RenderDoc) {
+        $aff = [Environment]::GetEnvironmentVariable('PS2X_CPU_AFFINITY', 'Process')
+        if ($aff) {
+            try { $proc.ProcessorAffinity = [IntPtr][Convert]::ToInt64($aff, 16); Write-Host "CPU affinity: 0x$aff" }
+            catch { Write-Warning "PS2X_CPU_AFFINITY=${aff}: $($_.Exception.Message)" }
+        }
+        $prio = [Environment]::GetEnvironmentVariable('PS2X_CPU_PRIORITY', 'Process')
+        if ($prio) {
+            try { $proc.PriorityClass = [Diagnostics.ProcessPriorityClass]$prio; Write-Host "CPU priority: $prio" }
+            catch { Write-Warning "PS2X_CPU_PRIORITY=${prio}: $($_.Exception.Message)" }
+        }
+    }
 
     if ($TimeoutSec -gt 0) {
         if (-not $proc.WaitForExit($TimeoutSec * 1000)) {

@@ -3,8 +3,8 @@ param([switch]$Apply, [switch]$Resume)
 # files that differ from the live folders. With -Apply, copy ONLY the changed/new files into the live
 # folders (unchanged files keep their timestamps, so the incremental build recompiles only affected batches).
 $ErrorActionPreference = 'Stop'
-$root = 'C:\PS2-NATIVE-PORTS\GTA-SAN-ANDREAS'
-$recomp = 'C:\PS2-NATIVE-PORTS\RESEARCH\Tools\PS2Recomp\out\build\ps2xRecomp\Release\ps2_recomp.exe'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path # GTA-SAN-ANDREAS
+$recomp = Join-Path $root '..\RESEARCH\Tools\PS2Recomp\out\build\ps2xRecomp\Release\ps2_recomp.exe'
 $tmp = "$root\Recompiled\_regen_tmp"
 $jobs = @(
     @{ Name = 'main'; Toml = "$root\Analysis\PS2Recomp\gta_sa_config_main_ovl_stubs.toml"; Live = "$root\Recompiled\main-ovl-stubs_2026-11-28" },

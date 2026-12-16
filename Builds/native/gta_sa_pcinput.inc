@@ -40,6 +40,7 @@
 #include <string>
 #include <vector>
 extern std::atomic<int> g_ps2xGameWidescreen, g_ps2xLetterboxRows; // ps2_runtime.cpp
+extern uint32_t g_ps2xCondPatchMask;                                // ps2_runtime.cpp, [patches].conditional bits
 void gtaSamplerTick(const void *const *functionTable, const uint8_t *rdram); // gta_sa_sampler.cpp (PS2X_EE_SAMPLER=1)
 
 namespace gta_sa_pcinput
@@ -100,6 +101,10 @@ namespace detail
     }
 
 #if defined(GTA_PCINPUT_HAVE_KEYMAP)
+#ifndef GTA_TEST_HOOKS
+#define GTA_TEST_HOOKS 1 // CMake -DGTA_TEST_HOOKS=OFF (release) compiles the test driver out
+#endif
+#if GTA_TEST_HOOKS
     // Test driver for story play-throughs (off unless the env vars are set):
     //   PS2X_GTA_STATUS=<file>: every 0.25 s, "ctx x y z fx fy | wp i/n dist" (player, or the player's vehicle).
     //   PS2X_GTA_GOTO=<file>: waypoints "x y [radius]" one per line; re-read when the file changes. While any are
@@ -359,7 +364,9 @@ namespace detail
         }
     }
 
-    PS2Runtime::RecompiledFunction s_origUpdatePads = nullptr;    Ctx s_lastLogged = static_cast<Ctx>(0);
+#endif // GTA_TEST_HOOKS
+    PS2Runtime::RecompiledFunction s_origUpdatePads = nullptr;
+    Ctx s_lastLogged = static_cast<Ctx>(0);
     bool s_log = false;
 
     void updatePadsWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
@@ -370,11 +377,83 @@ namespace detail
         static const int s_force = []() { const char *e = std::getenv("PS2X_GTA_WIDESCREEN"); return e && *e ? (e[0] == '0' ? 0 : 1) : -1; }();
         if (s_force >= 0)
             rdram[kMenuWidescreen] = static_cast<uint8_t>(s_force);
+        // PS2X_GTA_60FPS=1: the PCSX2 "60 FPS" patch (someother1ne). The VSync handler (0x34D728) lets a game frame
+        // through every N vblanks, N = the byte at 0x66804C (gp-0x3824): 2 caps the game at 30 fps, 1 at 60.
+        // Like the pnach, only the stock value 2 is changed, every frame (the game rewrites it), cutscenes included.
+        // TODO keep cutscenes at 30: kCutsceneRunning (0x66C7F8) cannot tell them apart, it stays set in gameplay
+        // after the intro (12-10, see the board), so it would keep gameplay at 30. Needs a reliable cutscene flag.
+        static const bool s_fps60 = []() { const char *e = std::getenv("PS2X_GTA_60FPS"); return e && e[0] == '1'; }();
+        if (s_fps60 && rdram[0x66804Cu] == 2u)
+            rdram[0x66804Cu] = 1u;
+        // PS2X_GTA_NO_GHOSTING=1: the PCSX2 "Remove Ghosting Effects" patch (Silent, PeterDelta; SLUS-20946 2C6BE434).
+        // Once: CPostEffects::m_bSeamRemover (0x668C5C, u8) and m_RadiosityFilterPasses (0x668CE4) = 0. Every frame
+        // (the init overlay reads them from stream.ini): m_colour{Left,Right}UOffset, m_colour{Top,Bottom}VOffset = 0.
+        static const bool s_noGhosting = []() { const char *e = std::getenv("PS2X_GTA_NO_GHOSTING"); return e && e[0] == '1'; }();
+        if (s_noGhosting)
+        {
+            static bool s_once = false;
+            if (!s_once)
+            {
+                rdram[0x668C5Cu] = 0u;
+                std::memset(rdram + 0x668CE4u, 0, 4u);
+                s_once = true;
+            }
+            std::memset(rdram + 0x668D28u, 0, 16u);
+        }
+        // Which flag marks cutscenes (for 60 fps that keeps them at 30): log every change of CCutsceneMgr::ms_running and
+        // of the cinematic bars (TheCamera.m_bWideScreenOn 0x6FF0CD, used by the wheels' lockouts). A few lines per run.
+        {
+            static int s_lastCut = -1, s_lastBars = -1;
+            const int cut = rd8(rdram, kCutsceneRunning) != 0u ? 1 : 0;
+            const int bars = rd8(rdram, 0x006FF0CDu) != 0u ? 1 : 0;
+            if (cut != s_lastCut || bars != s_lastBars)
+            {
+                std::cerr << "[gta_sa:cutscene] ms_running=" << cut << " widescreen_bars=" << bars << std::endl;
+                s_lastCut = cut;
+                s_lastBars = bars;
+            }
+        }
         g_ps2xLetterboxRows.store(44, std::memory_order_relaxed); // SA widescreen bars: rows 0-43 and 404-447
         g_ps2xGameWidescreen.store(rd8(rdram, kMenuWidescreen) != 0 ? 1 : 0, std::memory_order_relaxed);
+        // Widescreen HUD (PCSX2 "Widescreen 16:9", PeterDelta et al.) follows the game's own Widescreen option:
+        // its 60 code patches are compiled in both versions (Builds\config\widescreen.conditional.toml, mask bit 0)
+        // and its HUD width floats are written here (originals restored when the option is off).
+        // PS2X_GTA_WIDESCREEN_HUD=0 keeps the stock (stretched) HUD in widescreen.
+        {
+            struct WsData
+            {
+                uint32_t addr, bytes, value;
+            };
+            static const WsData kWsData[] = {
+#include "gta_sa_widescreen_data.inc"
+            };
+            constexpr size_t kWsCount = sizeof(kWsData) / sizeof(kWsData[0]);
+            static uint32_t s_wsOrig[kWsCount] = {};
+            static bool s_wsSaved = false;
+            static const bool s_wsHud = []() { const char *e = std::getenv("PS2X_GTA_WIDESCREEN_HUD"); return !(e && e[0] == '0'); }();
+            if (!s_wsSaved)
+            {
+                for (size_t i = 0; i < kWsCount; ++i)
+                    std::memcpy(&s_wsOrig[i], rdram + kWsData[i].addr, kWsData[i].bytes);
+                s_wsSaved = true;
+            }
+            const bool ws = s_wsHud && rd8(rdram, kMenuWidescreen) != 0;
+            g_ps2xCondPatchMask = ws ? (g_ps2xCondPatchMask | 1u) : (g_ps2xCondPatchMask & ~1u);
+            for (size_t i = 0; i < kWsCount; ++i)
+            {
+                if (kWsData[i].addr == kMenuWidescreen)
+                    continue; // the option itself: the player's menu choice (or PS2X_GTA_WIDESCREEN above)
+                std::memcpy(rdram + kWsData[i].addr, ws ? &kWsData[i].value : &s_wsOrig[i], kWsData[i].bytes);
+            }
+            // The patch draws a full-height anamorphic 16:9 frame (no letterbox bars): show all of it.
+            if (ws)
+                g_ps2xLetterboxRows.store(0, std::memory_order_relaxed);
+        }
         const Context c = readContext(rdram);
         ps2x::input::publishGameContext(static_cast<ps2x::input::GameContext>(c.ctx), c.zoomWeapon);
+#if GTA_TEST_HOOKS
         autopilotTick(rdram, c.ctx);
+#endif
         if (s_log && c.ctx != s_lastLogged)
         {
             s_lastLogged = c.ctx;

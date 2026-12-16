@@ -1,5 +1,8 @@
 # How to play GTA San Andreas (native PS2Recomp build) - 2026-11-28
 
+> **Out of date (12-15):** the keyboard tables below predate the PC keybinds. Current controls:
+> `controls_2026-12-15.md`. Current settings: the settings section further down.
+
 > **Status warning: the native build has NOT yet been confirmed to boot, and has not reached gameplay.** Nothing below has been tested in
 > the running game. Everything about the runtime comes from reading the source code; everything about GTA's
 > own controls comes from general knowledge of the PS2 release and is marked as such.
@@ -168,7 +171,7 @@ missions.** Use a gamepad.
 | **Ctrl+F12** | Start/stop GIF recording (raylib built-in). | `raylib/config.h:64`, `raylib/rcore.c:964-965` |
 | **Esc** | **Quits the game immediately** (and also counts as Circle). | see section 0 |
 | Window X button | Quits. | `src/lib/ps2_runtime.cpp:2649-2653` |
-| Fullscreen | **No hotkey.** No `ToggleFullscreen` / `ToggleBorderlessWindowed` call exists. Alt+Enter does nothing. Maximise the window instead. | grep of ps2xRuntime |
+| Fullscreen | **F11** switches borderless fullscreen on and off (12-15); `Fullscreen = 1` in settings.ini starts in it. Not Alt+Enter: Enter is Start. | ps2_runtime.cpp render loop |
 | Pause | **No runtime pause.** Use the game's own pause (Start / Enter). The debug panel's "Pause capture" checkboxes only pause GS/log history capture, not the game (`ps2_debug_panel.cpp:1608-1610`, `:2054`). | |
 
 The debug panel tabs are CPU, Threads, Kernel, IOP/SIF, RPC History, PAD, File/CD, GS, DMA/IO, Logs, Memory
@@ -243,4 +246,22 @@ debug panel and look for `[MC]` lines in the stdout log (`MemoryCard.cpp:908`, `
 | Port 1 mirrors port 0 | No second player | Use `port` in `PSPadBackend::readState` |
 | No rumble, binary pressure, digital triggers | Minor | `SetGamepadVibration` in vib stubs; use trigger axes |
 | `sceMcFormat` wipes `mc0` | Data loss if confirmed | Back up `mc0` |
-| No fullscreen hotkey | Cosmetic | Add `ToggleBorderlessWindowed()` on e.g. F11 / Alt+Enter |
+| No fullscreen hotkey | Fixed 12-15: F11 (borderless) | `ToggleBorderlessWindowed()` in the render loop |
+
+## Settings file (12-15)
+
+The launcher reads `settings.ini` in the run folder (`Runtime\run_2026-11-28`) and writes a commented template there
+the first time. Remove the `#` in front of a line to use it:
+
+| Setting | Values | Default |
+|---|---|---|
+| `MouseSensitivity` | number above 0 | 3.0 |
+| `InvertMouseY` | 1 / 0 (F3 also toggles it in game) | 0 |
+| `Fps60` | 1 / 0: 60 fps like the PCSX2 patch (cutscenes too, for now); needs a PC that runs the game above 30 fps | 0 |
+| `Widescreen` | 1 = always 16:9, 0 = always 4:3; unset follows the Display menu | unset |
+| `Fullscreen` | 1 / 0: start in borderless fullscreen (F11 switches while playing) | 0 |
+| `NoColorFilter` | 1 / 0: no yellow tint (PCSX2 "Remove Color Filter", PC look) | 0 |
+| `NoGhosting` | 1 / 0: no double image from the blur passes, keeps a slight bloom (PCSX2 "Remove Ghosting Effects") | 0 |
+
+Invalid values are ignored with a warning. An environment variable set before launching
+(`PS2X_MOUSE_SENS`, `PS2X_MOUSE_INVERT_Y`, `PS2X_GTA_60FPS`, `PS2X_GTA_WIDESCREEN`, `PS2X_FULLSCREEN`, `PS2X_GTA_POSTFX_OFF`, `PS2X_GTA_NO_GHOSTING`) wins over the file.

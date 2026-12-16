@@ -1,0 +1,19 @@
+# Unattended gameplay smoke route (PS2 pad layout). Clock starts when the game context is on foot.
+# start dur  buttons/sticks
+0    5   LY=0                 # walk forward
+5    5   LY=0 CROSS           # sprint
+10   4   RX=255               # turn the camera right
+14   0.3 SQUARE               # jump
+16   0.3 TRIANGLE             # enter nearest vehicle
+21   8   CROSS                # accelerate
+23   3   LX=0 CROSS           # steer left while accelerating
+29   2   SQUARE               # brake / reverse
+32   0.3 TRIANGLE             # exit vehicle
+35   0.3 CIRCLE               # punch
+36   0.3 CIRCLE               # punch
+38   3   R1                   # target
+42   6   LY=0 LX=255          # walk diagonally
+49   0.3 START                # pause menu
+53   0.3 START                # unpause
+56   20  LY=0 CROSS           # long sprint (streaming)
+76   10  LY=0 RX=0            # walk while turning the camera left

@@ -1,0 +1,11 @@
+[general]
+input = "{ROOT_FWD}/Extracted/Overlays-ELF/INIT.elf"
+output = "{ROOT_BS}\\Recompiled\\overlays-v2_2026-11-28\\INIT"
+ghidra_output = "{CONFIG_BS}\\ovl_INIT.functions.csv"
+single_file_output = false
+patch_syscalls = false
+patch_cop0 = true
+patch_cache = true
+stubs = []
+untracked_stubs = []
+skip = []

@@ -1,0 +1,12 @@
+# Hand-written for the FILELOAD overlay experiment (2026-11-28); based on fileload_config.toml from ExportPS2Functions.java
+[general]
+input = "{ROOT_FWD}/Extracted/Overlays-ELF/FILELOAD.elf"
+output = "{ROOT_BS}\\Recompiled\\overlays-v2_2026-11-28\\FILELOAD"
+ghidra_output = "{CONFIG_BS}\\ovl_FILELOAD.functions.csv"
+single_file_output = false
+patch_syscalls = false
+patch_cop0 = true
+patch_cache = true
+stubs = []
+untracked_stubs = []
+skip = []

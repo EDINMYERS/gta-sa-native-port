@@ -8,12 +8,15 @@
 !/Tools/
 !/Builds/
 /Builds/*
+!/Builds/config/
 !/Builds/native/
 /Builds/native/*
 !/Builds/native/*.ps1
 !/Builds/native/*.inc
 !/Builds/native/*.cpp
 !/Builds/native/CMakeLists.txt
+!/Builds/native/padscripts/
+/Builds/config/rendered/
 /Tools/strata/opencode-home/opencode/service.json
 *.key
 *.pem

@@ -1,0 +1,33 @@
+# Display menu check (12-16): pause, walk the tab bar to Display (tab 8), open it, step down over the PC rows
+# (5 Legend, 6 Frame Limiter, 7 Mip Mapping, 8 Fullscreen, 9 Anti Aliasing) and flip Frame Limiter, Mip Mapping and Anti Aliasing; Fullscreen is skipped (it would resize the test window).
+# Use with PS2X_SCREENSHOT_EVERY=1. Clock starts when the game context is on foot.
+# start dur  buttons
+2     0.15 START
+4     0.15 RIGHT
+5.5   0.15 RIGHT
+7     0.15 RIGHT
+8.5   0.15 RIGHT
+10    0.15 RIGHT
+11.5  0.15 RIGHT
+13    0.15 RIGHT
+15    0.15 CROSS        # open the page under the tab
+17    0.15 DOWN
+17.6  0.15 DOWN
+18.2  0.15 DOWN
+18.8  0.15 DOWN
+19.4  0.15 DOWN
+20    0.15 DOWN         # row 6 Frame Limiter
+22    0.15 CROSS        # Frame Limiter OFF (60 fps)
+24    0.15 DOWN         # row 7 Mip Mapping
+26    0.15 CROSS        # Mip Mapping OFF
+28    0.15 CROSS        # Mip Mapping ON
+30    0.15 DOWN         # row 8 Fullscreen (not pressed)
+31    0.15 DOWN         # row 9 Anti Aliasing
+33    0.15 CROSS        # Anti Aliasing ON
+36    0.15 CROSS        # Anti Aliasing OFF
+38    0.15 UP
+38.6  0.15 UP
+39.2  0.15 UP           # back on row 6
+41    0.15 CROSS        # Frame Limiter ON again
+43    0.15 TRIANGLE
+45    0.15 TRIANGLE

@@ -1,0 +1,63 @@
+# [Widescreen 16:9] from pcsx2_SLUS-20946_2C6BE434.pnach.txt: 60 code words, bit 0
+conditional = [
+    { address = "0x21E040", value = "0x3C0242A2", bit = 0 },
+    { address = "0x20A4F8", value = "0x3C0242AC", bit = 0 },
+    { address = "0x2081DC", value = "0x3C0342AC", bit = 0 },
+    { address = "0x2ECAF0", value = "0x3C044040", bit = 0 },
+    { address = "0x2ECB40", value = "0x3C0440D0", bit = 0 },
+    { address = "0x26E09C", value = "0x3C084280", bit = 0 }, # Radar Width
+    { address = "0x26ED60", value = "0x3C024280", bit = 0 }, # Radar Mask Width
+    { address = "0x26EE90", value = "0x3C034280", bit = 0 }, # Radar Mask Width
+    { address = "0x26EF78", value = "0x3C034280", bit = 0 }, # Radar Mask Width
+    { address = "0x269588", value = "0x3C024280", bit = 0 }, # Radar Width unknown
+    { address = "0x26E6B8", value = "0x3C024280", bit = 0 }, # Radar Width plane green overlay
+    { address = "0x2ACA08", value = "0x3C024258", bit = 0 }, # Radar Width plane overlay
+    { address = "0x2ACA74", value = "0x3C024270", bit = 0 }, # Radar Heigth plane overlay
+    { address = "0x2ACD5C", value = "0x3C0341E3", bit = 0 }, # Radar Disc Width left up
+    { address = "0x2ACD70", value = "0x3C034280", bit = 0 }, # Radar Disc Width left up
+    { address = "0x2ACDA8", value = "0x3C0342C6", bit = 0 }, # Radar Disc Width right up
+    { address = "0x2ACDBC", value = "0x3C034280", bit = 0 }, # Radar Disc Width right up
+    { address = "0x2ACDF4", value = "0x3C0341E3", bit = 0 }, # Radar Disc Width left down
+    { address = "0x2ACE08", value = "0x3C034280", bit = 0 }, # Radar Disc Width left down
+    { address = "0x2ACE40", value = "0x3C0342C6", bit = 0 }, # Radar Disc Width right down
+    { address = "0x2ACE54", value = "0x3C034280", bit = 0 }, # Radar Disc Width right down
+    { address = "0x26AEB4", value = "0x3C034270", bit = 0 }, # Radar Blip disc Width
+    { address = "0x26E0AC", value = "0x3C064280", bit = 0 }, # Radar X Pos
+    { address = "0x26ED70", value = "0x3C024280", bit = 0 }, # Radar Mask X Pos
+    { address = "0x26EE9C", value = "0x3C044280", bit = 0 }, # Radar Mask X Pos
+    { address = "0x26EF94", value = "0x3C044280", bit = 0 }, # Radar Mask X Pos
+    { address = "0x26AECC", value = "0x3C034280", bit = 0 }, # Radar Blip disc X Pos
+    { address = "0x26E6D4", value = "0x3C024280", bit = 0 }, # Radar X Pos plane green overlay
+    { address = "0x2ACA10", value = "0x3C034280", bit = 0 }, # Radar X Pos plane overlay
+    { address = "0x2AA004", value = "0x3C024210", bit = 0 }, # Fist Icon Width
+    { address = "0x2A9F44", value = "0x3C024190", bit = 0 }, # Weapon Icon Width
+    { address = "0x2ABB50", value = "0x2405020D", bit = 0 }, # Weapon Icon Pos X
+    { address = "0x2ABB8C", value = "0x2405020D", bit = 0 }, # Weapon Icon Pos X - Player 2
+    { address = "0x2ABBA0", value = "0x2405021F", bit = 0 }, # Ammo X Pos
+    { address = "0x2ABBDC", value = "0x2405021F", bit = 0 }, # Ammo X Pos - Player 2
+    { address = "0x2A9C94", value = "0x3C0242A8", bit = 0 }, # Health bar width
+    { address = "0x2A9A14", value = "0x2404002F", bit = 0 }, # Armor bar width
+    { address = "0x2A9B14", value = "0x2404002F", bit = 0 }, # Breath bar width
+    { address = "0x2AB62C", value = "0x24050231", bit = 0 }, # Armor bar pos x
+    { address = "0x2AB670", value = "0x24050231", bit = 0 }, # Armor bar pos x
+    { address = "0x2AB7C0", value = "0x24050231", bit = 0 }, # Breath bar pos x
+    { address = "0x2AB808", value = "0x24050231", bit = 0 }, # Breath bar pos x
+    { address = "0x26869C", value = "0x24050006", bit = 0 },
+    { address = "0x2686A4", value = "0x24060008", bit = 0 },
+    { address = "0x2686D4", value = "0x24050006", bit = 0 },
+    { address = "0x2686DC", value = "0x24060008", bit = 0 },
+    { address = "0x2ADB30", value = "0x3C033ECC", bit = 0 }, # Mission timers
+    { address = "0x2AD93C", value = "0x3C023F33", bit = 0 }, # Vehicle name width
+    { address = "0x2AFDBC", value = "0x3C023F33", bit = 0 }, # Mission title width
+    { address = "0x2AD3AC", value = "0xC78C8384", bit = 0 }, # Area name width hook - 0x663474
+    { address = "0x2AC550", value = "0xC78C82BC", bit = 0 }, # DrawVitalStats weekday width hook
+    { address = "0x2AC548", value = "0xC78D899C", bit = 0 }, # DrawVitalStats weekday height hook
+    { address = "0x23E624", value = "0x3C023F33", bit = 0 }, # CMenuManager::DrawWindow title width
+    { address = "0x2ACBC4", value = "0x3C0341D4", bit = 0 }, # AltitudeBar width
+    { address = "0x2ACD20", value = "0x3C0241E5", bit = 0 }, # AltitudeCounter width
+    { address = "0x2ACD10", value = "0x3C034190", bit = 0 }, # AltitudeCounter X Pos
+    { address = "0x234AA4", value = "0x24040001", bit = 0 }, # Set Menu Text Body
+    { address = "0x234A74", value = "0xC78C8B68", bit = 0 }, # Hook Menu Items Width to Subtitles width
+    { address = "0x235558", value = "0xC78C8B68", bit = 0 }, # Hook Menu Items Width to Subtitles width
+    { address = "0x2421F0", value = "0x3C023ECC", bit = 0 }, # Set Menu Labels Width
+]
