@@ -120,6 +120,8 @@ struct Params { uvec4 p0; uvec4 p1; uvec4 p2; uvec4 p3; };
 layout(std430, binding = 3) readonly buffer ParamBuf { Params params[]; };
 layout(binding = 1) uniform sampler2D uFrame;
 uniform uint uPass;
+uniform uint uRes; // internal resolution multiple (PS2X_GS_SCALE)
+layout(binding = 2) uniform sampler2D uSrcRt; // upscaled: render target sampled directly (flags bit 12)
 noperspective in vec4 vColor;
 noperspective in vec3 vTex;
 noperspective in float vFog;
@@ -192,6 +194,32 @@ uvec4 fetchTexel(int u, int v, Params P)
 {
     return convertTexel(readPixel(P.p0.z, P.p0.x, P.p0.y, uint(u), uint(v)), P);
 }
+int hiWrap(int h, int size, uint mode, uint mn, uint mx)
+{
+    int n = int(uRes);
+    int c = h >= 0 ? h / n : -((n - 1 - h) / n);
+    return wrapCoord(c, size, mode, mn, mx) * n + (h - c * n);
+}
+// Texel of the directly sampled render target (P.p2.y: rows at the internal resolution | 16-bit target << 31),
+// converted like the same bits read from local memory.
+uvec4 fetchHi(int x, int y, Params P)
+{
+    int rows = int(P.p2.y & 0x7FFFFFFFu);
+    ivec2 size = textureSize(uSrcRt, 0);
+    vec4 t = clamp(texelFetch(uSrcRt, ivec2(clamp(x, 0, size.x - 1), clamp(y, 0, max(rows, 1) - 1)), 0), 0.0, 1.0);
+    uint raw;
+    if ((P.p2.y >> 31u) != 0u)
+    {
+        uvec4 c = uvec4(round(t * vec4(31.0, 31.0, 31.0, 1.0)));
+        raw = c.r | (c.g << 5u) | (c.b << 10u) | (c.a << 15u);
+    }
+    else
+    {
+        uvec4 c = uvec4(round(t * 255.0));
+        raw = c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u);
+    }
+    return convertTexel(raw, P);
+}
 uvec4 sampleTexture(vec2 tc, Params P)
 {
     int W = int(P.p0.w & 0xFFFFu);
@@ -202,6 +230,23 @@ uvec4 sampleTexture(vec2 tc, Params P)
     bool linear = ((f >> 4u) & 1u) != 0u;
     uint minU = P.p1.y & 0xFFFFu, maxU = P.p1.y >> 16u;
     uint minV = P.p1.z & 0xFFFFu, maxV = P.p1.z >> 16u;
+    if (((f >> 12u) & 1u) != 0u)
+    {
+        // Render target at the internal resolution: wrap in GS texels, keep the position inside the texel.
+        float n = float(uRes);
+        if (!linear)
+            return fetchHi(hiWrap(int(floor(tc.x * n)), W, wrapU, minU, maxU), hiWrap(int(floor(tc.y * n)), H, wrapV, minV, maxV), P);
+        vec2 hs = tc * n - 0.5;
+        vec2 h0 = floor(hs);
+        vec2 hf = hs - h0;
+        int x0 = hiWrap(int(h0.x), W, wrapU, minU, maxU), x1 = hiWrap(int(h0.x) + 1, W, wrapU, minU, maxU);
+        int y0 = hiWrap(int(h0.y), H, wrapV, minV, maxV), y1 = hiWrap(int(h0.y) + 1, H, wrapV, minV, maxV);
+        vec4 a = vec4(fetchHi(x0, y0, P)), b = vec4(fetchHi(x1, y0, P));
+        vec4 c = vec4(fetchHi(x0, y1, P)), d = vec4(fetchHi(x1, y1, P));
+        vec4 top = a + (b - a) * hf.x;
+        vec4 bottom = c + (d - c) * hf.x;
+        return uvec4(clamp(floor(top + (bottom - top) * hf.y + 0.5), 0.0, 255.0));
+    }
     if (!linear)
         return fetchTexel(wrapCoord(int(tc.x), W, wrapU, minU, maxU), wrapCoord(int(tc.y), H, wrapV, minV, maxV), P);
     vec2 s = tc - 0.5;
@@ -287,7 +332,7 @@ void main()
         discard;
     uint ctl = P.p2.w;
     uint scan = (ctl >> 9u) & 3u;
-    if (scan != 0u && (uint(gl_FragCoord.y) & 1u) == scan - 1u)
+    if (scan != 0u && ((uint(gl_FragCoord.y) / uRes) & 1u) == scan - 1u)
         discard;
     bool abe = ((ctl >> 24u) & 1u) != 0u;
     uint fix = (ctl >> 16u) & 0xFFu;
@@ -318,7 +363,7 @@ void main()
         }
         if (((ctl >> 27u) & 1u) != 0u)
         {
-            uvec2 q = uvec2(gl_FragCoord.xy) & 3u;
+            uvec2 q = (uvec2(gl_FragCoord.xy) / uRes) & 3u;
             uint word = q.y < 2u ? P.p3.x : P.p3.y;
             uint v = (word >> (((q.y & 1u) * 16u) + q.x * 4u)) & 7u;
             res += int(v) - ((v & 4u) != 0u ? 8 : 0);
@@ -376,11 +421,12 @@ void main()
 
 // Render-target load: guest memory -> texture. uRt = (psm, base block, fbw, kind 0 colour32 / 1 colour16 / 2 depth).
 static const char *kLoadFsBody = R"GLSL(
+uniform uint uRes;
 uniform uvec4 uRt;
 out vec4 oColor;
 void main()
 {
-    uvec2 p = uvec2(gl_FragCoord.xy);
+    uvec2 p = uvec2(gl_FragCoord.xy) / uRes;
     uint v = readPixel(uRt.x, uRt.y, uRt.z, p.x, p.y);
     if (uRt.w == 0u)
         oColor = vec4(float(v & 0xFFu), float((v >> 8u) & 0xFFu), float((v >> 16u) & 0xFFu), float(v >> 24u)) / 255.0;
@@ -402,12 +448,13 @@ layout(binding = 0) uniform sampler2D uSrc;
 uniform uvec4 uRt;
 uniform uvec2 uSize;   // end of the rectangle (exclusive)
 uniform uvec2 uOrigin; // start of the rectangle
+uniform uint uRes;
 void main()
 {
     uvec2 p = gl_GlobalInvocationID.xy + uOrigin;
     if (p.x >= uSize.x || p.y >= uSize.y)
         return;
-    vec4 t = clamp(texelFetch(uSrc, ivec2(p), 0), 0.0, 1.0);
+    vec4 t = clamp(texelFetch(uSrc, ivec2(p * uRes + (uRes - 1u) / 2u), 0), 0.0, 1.0); // one sample per GS pixel
     uint v;
     if (uRt.w == 0u)
     {
