@@ -612,7 +612,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &sourceFbp,
                                                    &usedPreferredDisplaySource))
     {
-        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
+        Image blank = GenImageColor(tex.width, tex.height, MAGENTA);
         UpdateTexture(tex, blank.data);
         UnloadImage(blank);
         outWidth = FB_WIDTH;
@@ -675,13 +675,30 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastWidth = width;
     s_lastHeight = height;
 
+    // An upscaled frame (PS2X_GS_SCALE) is larger than the 640x512 texture: grow it to a whole multiple.
+    if (width > static_cast<uint32_t>(tex.width) || height > static_cast<uint32_t>(tex.height))
+    {
+        const uint32_t k = std::max((width + FB_WIDTH - 1u) / FB_WIDTH, (height + FB_HEIGHT - 1u) / FB_HEIGHT);
+        Image blank = GenImageColor(FB_WIDTH * static_cast<int>(k), FB_HEIGHT * static_cast<int>(k), BLANK);
+        Texture2D grown = LoadTextureFromImage(blank);
+        UnloadImage(blank);
+        if (grown.id != 0)
+        {
+            const char *pf = std::getenv("PS2X_PRESENT_FILTER");
+            const bool nearest = pf && std::strcmp(pf, "nearest") == 0;
+            SetTextureFilter(grown, nearest ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
+            UnloadTexture(tex);
+            tex = grown;
+            s_uploadBuffer.assign(static_cast<size_t>(tex.width) * static_cast<size_t>(tex.height) * 4u, 0u);
+        }
+    }
     std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
     if (!s_scratch.empty() && width != 0u && height != 0u)
     {
-        const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH);
-        const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT);
+        const uint32_t copyWidth = std::min<uint32_t>(width, static_cast<uint32_t>(tex.width));
+        const uint32_t copyHeight = std::min<uint32_t>(height, static_cast<uint32_t>(tex.height));
         const size_t srcRowBytes = static_cast<size_t>(width) * 4u;
-        const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
+        const size_t dstRowBytes = static_cast<size_t>(tex.width) * 4u;
         const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
         for (uint32_t y = 0; y < copyHeight; ++y)
         {
@@ -981,7 +998,20 @@ bool PS2Runtime::initialize(const char *title)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-        InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+        {
+            // PS2X_WINDOW_SIZE=WxH: initial window size (default 640x448).
+            int ww = HOST_WINDOW_WIDTH, wh = HOST_WINDOW_HEIGHT;
+            if (const char *ws = std::getenv("PS2X_WINDOW_SIZE"))
+            {
+                int w = 0, h = 0;
+                if (std::sscanf(ws, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 224 && w <= 7680 && h <= 4320)
+                {
+                    ww = w;
+                    wh = h;
+                }
+            }
+            InitWindow(ww, wh, title);
+        }
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
