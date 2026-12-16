@@ -6,9 +6,11 @@
 #include <cstdint>
 #include <unordered_map>
 #include <map>
+#include <memory>
 
 namespace ps2recomp
 {
+    struct Instruction;
 
     // Instruction representation
     struct Instruction
@@ -46,6 +48,11 @@ namespace ps2recomp
         bool isMmio = false;
         uint32_t mmioAddress = 0;
         std::string disassembly;
+
+        // Conditional patch ([patches].conditional): the generated code runs conditionalAlt instead of this
+        // instruction while bit conditionalBit of the runtime's g_ps2xCondPatchMask is set.
+        std::shared_ptr<const Instruction> conditionalAlt;
+        uint32_t conditionalBit = 0;
 
         struct
         {
@@ -186,6 +193,13 @@ namespace ps2recomp
         bool patchCache = true;
         std::vector<std::string> skipFunctions;
         std::unordered_map<uint32_t, std::string> patches;
+        // Runtime-switchable patches: address -> {instruction word, mask bit}. Both versions are emitted.
+        struct ConditionalPatch
+        {
+            uint32_t value = 0;
+            uint32_t bit = 0;
+        };
+        std::unordered_map<uint32_t, ConditionalPatch> conditionalPatches;
         std::vector<std::string> stubImplementations;
         std::vector<std::string> entryPointHints;
         std::unordered_map<uint32_t, uint32_t> mmioByInstructionAddress;

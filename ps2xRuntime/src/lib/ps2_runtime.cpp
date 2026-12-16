@@ -42,6 +42,63 @@
 // (unless PS2X_ASPECT forces one). Declared extern by the glue; kept out of the headers on purpose.
 std::atomic<int> g_ps2xGameWidescreen{-1};
 std::atomic<int> g_ps2xLetterboxRows{0}; // bar height in a 448-row frame while the game letterboxes (0 = none)
+// Wanted borderless fullscreen (1) or window (0). F11 flips it, PS2X_FULLSCREEN=1 starts in it, game glue may set it
+// (PC-style Display option, 12-16); the render loop follows it.
+std::atomic<int> g_ps2xFullscreen{[]() { const char *e = std::getenv("PS2X_FULLSCREEN"); return (e && e[0] == '1') ? 1 : 0; }()};
+// FXAA on the presented frame (1) or not (0, default: the PS2 look). PS2X_AA=1 starts with it on; game glue may set
+// it (PC-style Display option, 12-16).
+std::atomic<int> g_ps2xAntiAlias{[]() { const char *e = std::getenv("PS2X_AA"); return (e && e[0] == '1') ? 1 : 0; }()};
+
+namespace
+{
+    // FXAA (the well-known "FXAA lite" form of Timothy Lottes' algorithm, written for raylib's GLSL 330 inputs).
+    // It runs in the same draw that scales the game frame to the window, sampling the frame texture at its own
+    // texel size, so it costs one pass over the window and nothing on the emulation threads.
+    const char *const kFxaaFs = R"glsl(#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec2 texelSize;
+out vec4 finalColor;
+void main()
+{
+    const vec3 lumaW = vec3(0.299, 0.587, 0.114);
+    vec3 rgbNW = texture(texture0, fragTexCoord + vec2(-1.0, -1.0) * texelSize).rgb;
+    vec3 rgbNE = texture(texture0, fragTexCoord + vec2(1.0, -1.0) * texelSize).rgb;
+    vec3 rgbSW = texture(texture0, fragTexCoord + vec2(-1.0, 1.0) * texelSize).rgb;
+    vec3 rgbSE = texture(texture0, fragTexCoord + vec2(1.0, 1.0) * texelSize).rgb;
+    vec4 texM = texture(texture0, fragTexCoord);
+    float lumaNW = dot(rgbNW, lumaW);
+    float lumaNE = dot(rgbNE, lumaW);
+    float lumaSW = dot(rgbSW, lumaW);
+    float lumaSE = dot(rgbSE, lumaW);
+    float lumaM = dot(texM.rgb, lumaW);
+    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+    vec2 dir = vec2(-((lumaNW + lumaNE) - (lumaSW + lumaSE)), (lumaNW + lumaSW) - (lumaNE + lumaSE));
+    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 / 8.0), 1.0 / 128.0);
+    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * texelSize;
+    vec3 rgbA = 0.5 * (texture(texture0, fragTexCoord + dir * (1.0 / 3.0 - 0.5)).rgb +
+                       texture(texture0, fragTexCoord + dir * (2.0 / 3.0 - 0.5)).rgb);
+    vec3 rgbB = rgbA * 0.5 + 0.25 * (texture(texture0, fragTexCoord - dir * 0.5).rgb +
+                                     texture(texture0, fragTexCoord + dir * 0.5).rgb);
+    float lumaB = dot(rgbB, lumaW);
+    vec3 rgb = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+    finalColor = vec4(rgb, texM.a) * colDiffuse * fragColor;
+}
+)glsl";
+}
+
+// Conditional recompiler patches ([patches].conditional in the TOML): generated code runs the patched version of
+// an instruction while its bit is set here (block-scope extern in the generated code; no header on purpose).
+// PS2X_COND_PATCH_MASK=<hex or decimal> sets it at start; game glue may change it before the game reads the code.
+uint32_t g_ps2xCondPatchMask = []() -> uint32_t
+{
+    const char *e = std::getenv("PS2X_COND_PATCH_MASK");
+    return (e && *e) ? static_cast<uint32_t>(std::strtoul(e, nullptr, 0)) : 0u;
+}();
 
 namespace ps2_stubs
 {
@@ -2964,6 +3021,20 @@ void PS2Runtime::run()
 
             }
         });
+        // F11: borderless fullscreen on the window's monitor, and back. PS2X_FULLSCREEN=1 starts in it. (Not Alt+Enter:
+        // Enter is the pad's Start.) The game image is scaled to the window size below, so nothing else changes.
+        // g_ps2xFullscreen is the wanted state (F11 and game glue change it); the window follows it here.
+        {
+            static bool s_isFullscreen = false;
+            if (IsKeyPressed(KEY_F11))
+                g_ps2xFullscreen.store(g_ps2xFullscreen.load(std::memory_order_relaxed) ? 0 : 1, std::memory_order_relaxed);
+            const bool want = g_ps2xFullscreen.load(std::memory_order_relaxed) != 0;
+            if (want != s_isFullscreen)
+            {
+                s_isFullscreen = want;
+                ToggleBorderlessWindowed();
+            }
+        }
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);
@@ -3000,6 +3071,10 @@ void PS2Runtime::run()
                 cropRows = static_cast<float>(rows) * srcHeight / 448.0f;
                 wantAspect = (4.0f / 3.0f) * srcHeight / (srcHeight - 2.0f * cropRows);
             }
+            else if (g_ps2xGameWidescreen.load(std::memory_order_relaxed) == 1 && rows == 0)
+            {
+                wantAspect = 16.0f / 9.0f; // anamorphic widescreen (e.g. a widescreen patch): the full frame, no bars
+            }
         }
         const float srcAspect = (wantAspect > 0.0f) ? wantAspect : (srcWidth / srcHeight);
         const float dstHeight = std::min(screenHeight, screenWidth / srcAspect);
@@ -3010,7 +3085,31 @@ void PS2Runtime::run()
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
+        // Anti-aliasing (g_ps2xAntiAlias): FXAA in the scaling draw. The shader is built on first use. If it does not
+        // compile, raylib hands back its default shader, which has no "texelSize": then the frame is drawn without it.
+        static Shader s_fxaa{};
+        static int s_fxaaTexelLoc = -1;
+        static bool s_fxaaTried = false;
+        const bool fxaa = g_ps2xAntiAlias.load(std::memory_order_relaxed) != 0;
+        if (fxaa && !s_fxaaTried)
+        {
+            s_fxaaTried = true;
+            s_fxaa = LoadShaderFromMemory(nullptr, kFxaaFs);
+            s_fxaaTexelLoc = IsShaderValid(s_fxaa) ? GetShaderLocation(s_fxaa, "texelSize") : -1;
+            std::cout << "[run] anti-aliasing (FXAA) " << (s_fxaaTexelLoc >= 0 ? "ready" : "shader did not compile; drawing without it")
+                      << std::endl;
+        }
+        const bool fxaaReady = fxaa && s_fxaaTexelLoc >= 0;
+        if (fxaaReady)
+        {
+            const float texel[2] = {1.0f / static_cast<float>(std::max(1, frameTex.width)),
+                                    1.0f / static_cast<float>(std::max(1, frameTex.height))};
+            BeginShaderMode(s_fxaa);
+            SetShaderValue(s_fxaa, s_fxaaTexelLoc, texel, SHADER_UNIFORM_VEC2);
+        }
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        if (fxaaReady)
+            EndShaderMode();
         if (const ps2x::overlay::Fn overlay = ps2x::overlay::callback())
         {
             overlay(*this, dstRect.x, dstRect.y, dstRect.width, dstRect.height);

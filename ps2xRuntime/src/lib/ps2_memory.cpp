@@ -272,6 +272,13 @@ namespace
 }
 
 // Helpers for GS VRAM addressing (PSMCT32 path).
+// GIF_STAT (0x10003020) FQC bits may be non-zero: advanceEeTimers clears them, which costs a register-map lookup on every
+// guest dispatch (~1M/s); this flag skips it while nothing has set them (GIF DMA FQC, a GIF_STAT write).
+static std::atomic<bool> s_gifFqcMaybeSet{true};
+
+// Size of the last DMA chain built for GIF / VIF1 / VIF0 (chain kicks run on the EE thread only).
+static size_t g_lastChainBytes[3] = {};
+
 static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y, uint32_t fbw)
 {
     // basePage is in 2048-byte units; fbw is in blocks of 64 pixels.
@@ -467,9 +474,12 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 
     constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    auto gifStatIt = m_ioRegisters.find(kGifStat);
-    if (gifStatIt != m_ioRegisters.end())
-        gifStatIt->second &= ~kGifFqcMask;
+    if (s_gifFqcMaybeSet.load(std::memory_order_relaxed) && s_gifFqcMaybeSet.exchange(false, std::memory_order_relaxed))
+    {
+        auto gifStatIt = m_ioRegisters.find(kGifStat);
+        if (gifStatIt != m_ioRegisters.end())
+            gifStatIt->second &= ~kGifFqcMask;
+    }
 
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
@@ -1299,6 +1309,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     }
 
     m_ioRegisters[address] = value;
+    if (address == 0x10003020u)
+        s_gifFqcMaybeSet.store(true, std::memory_order_relaxed);
 
     if (address >= 0x10003C00u && address < 0x10003E00u)
     {
@@ -1448,6 +1460,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     static std::atomic<uint32_t> s_chainFaultLogs{0u};
                     bool chainFault = false;
                     std::vector<uint8_t> chainBuf;
+                    // Start at the previous chain's size on this channel: growing from empty reallocated and copied
+                    // the payload ~log1.5(n) times per kick (~3.6% of the EE thread in the 12-16 sampler). The data
+                    // is moved on to the workers, so a buffer much larger than its chain is trimmed below.
+                    const size_t chainSlot = channelBase == 0x1000A000u ? 0u : (channelBase == 0x10009000u ? 1u : 2u);
+                    chainBuf.reserve(std::min(g_lastChainBytes[chainSlot], kMaxChainBytes));
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1712,6 +1729,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     }
                     else if (!chainBuf.empty())
                     {
+                        g_lastChainBytes[chainSlot] = chainBuf.size();
+                        // A small chain after a big one: don't keep the big buffer queued (bounds the waste to 2x).
+                        if (chainBuf.capacity() > 2u * chainBuf.size() && chainBuf.capacity() > (64u << 10))
+                            chainBuf.shrink_to_fit();
                         PendingTransfer pt;
                         pt.fromScratchpad = false;
                         pt.srcAddr = 0;
@@ -2262,6 +2283,7 @@ void PS2Memory::processPendingTransfers()
         constexpr uint32_t kGifFqcMask = 0x1F000000u;
         uint32_t &gifStat = m_ioRegisters[kGifStat];
         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
+        s_gifFqcMaybeSet.store(true, std::memory_order_relaxed);
     }
 
     if (queuePath3)
@@ -3122,7 +3144,9 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
 
 void PS2Memory::registerCodeRegion(uint32_t start, uint32_t end)
 {
-    if (end <= start)
+    if (end == start)
+        return; // empty region (e.g. an ELF section of size 0): nothing to register, nothing to report
+    if (end < start)
     {
         std::cerr << "Ignoring invalid code region: start=0x" << std::hex << start
                   << " end=0x" << end << std::dec << std::endl;

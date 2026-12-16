@@ -145,6 +145,33 @@ namespace ps2recomp
                         }
                     }
                 }
+
+                // conditional = [{ address = "0x...", value = "0x...", bit = 0 }]: both versions are emitted and
+                // the runtime picks one per mask bit (e.g. a widescreen HUD that can be switched off).
+                if (patches.contains("conditional") && patches.at("conditional").is_array())
+                {
+                    auto readU32 = [](const toml::value &v) -> uint32_t
+                    {
+                        if (v.is_string())
+                            return static_cast<uint32_t>(std::stoul(toml::get<std::string>(v), nullptr, 0));
+                        return static_cast<uint32_t>(toml::get<int64_t>(v));
+                    };
+                    for (const auto &patch : toml::find(patches, "conditional").as_array())
+                    {
+                        if (!patch.contains("address") || !patch.contains("value"))
+                            continue;
+                        const auto &a = patch.at("address");
+                        const auto &v = patch.at("value");
+                        if (!(a.is_string() || a.is_integer()) || !(v.is_string() || v.is_integer()))
+                            continue;
+                        RecompilerConfig::ConditionalPatch cp;
+                        cp.value = readU32(v);
+                        cp.bit = patch.contains("bit") && patch.at("bit").is_integer()
+                                     ? static_cast<uint32_t>(toml::get<int64_t>(patch.at("bit"))) & 31u
+                                     : 0u;
+                        config.conditionalPatches[readU32(a)] = cp;
+                    }
+                }
             }
 
             if (data.contains("mmio") && data.at("mmio").is_table())

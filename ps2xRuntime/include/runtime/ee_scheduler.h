@@ -458,7 +458,10 @@ private:
 
     mutable std::mutex m_eventMutex;
     std::condition_variable m_eventCv;
-    std::deque<EeEvent> m_events;
+    // A vector, swapped with m_eventsSpare in processPendingEvents so both keep their capacity: as a deque, MSVC
+    // allocated a block for nearly every posted event and freed them all on each pass (~2% of the EE thread, 12-16).
+    std::vector<EeEvent> m_events;
+    std::vector<EeEvent> m_eventsSpare; // executor thread only
     std::vector<ScheduledEvent> m_deadlines;
     std::deque<GuestInvocation> m_pendingInvocations;
     uint64_t m_eventSequence = 0;

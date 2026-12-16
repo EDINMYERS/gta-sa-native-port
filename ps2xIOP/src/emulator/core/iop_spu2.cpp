@@ -912,8 +912,10 @@ namespace ps2x::iop::detail
                 for (uint32_t i = 0; i < kVoicesPerCore; ++i)
                 {
                     Voice &voice = core.voices[i];
-                    voice.volumeLeft.tick();
-                    voice.volumeRight.tick();
+                    if (voice.volumeLeft.sweeping) // most voices do not sweep: skip the call (tick() returns at once)
+                        voice.volumeLeft.tick();
+                    if (voice.volumeRight.sweeping) // most voices do not sweep: skip the call (tick() returns at once)
+                        voice.volumeRight.tick();
                     if (voice.phase == Phase::Off)
                     {
                         previousOutput = 0;
@@ -1019,8 +1021,10 @@ namespace ps2x::iop::detail
                 // Core 0's output feeds core 1's external input; core 1's output is the DAC.
                 const int32_t masteredL = clamp16((clamp16(left) * core.master[0].level) >> 15);
                 const int32_t masteredR = clamp16((clamp16(right) * core.master[1].level) >> 15);
-                core.master[0].tick();
-                core.master[1].tick();
+                if (core.master[0].sweeping) // the master volume rarely sweeps: skip the call (tick() returns at once)
+                    core.master[0].tick();
+                if (core.master[1].sweeping) // the master volume rarely sweeps: skip the call (tick() returns at once)
+                    core.master[1].tick();
                 external[0] = masteredL;
                 external[1] = masteredR;
                 result[0] = masteredL;

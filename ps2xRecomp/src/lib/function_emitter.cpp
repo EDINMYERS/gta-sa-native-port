@@ -185,6 +185,12 @@ namespace ps2recomp
 
                     if (gifDmaKickPlan.suppresses(i))
                     {
+                        if (inst.conditionalAlt && cg.m_reporter)
+                        {
+                            // The kick sequence is folded from the original instructions; the switch would be lost.
+                            cg.m_reporter->errorAt("codegen", function.name, inst.address,
+                                                   "conditional patch inside a GIF DMA kick sequence: the patched version is not emitted");
+                        }
                         const size_t slot = gifDmaKickPlan.slotFor(i);
                         emitGifDmaCapture(ss, gifDmaKickPlan, slot, "    ");
 
@@ -211,6 +217,8 @@ namespace ps2recomp
                     ss << "\n";
 
                     updateConstantRegisters(inst, constantRegisters);
+                    if (inst.conditionalAlt)
+                        constantRegisters.clear(); // the value depends on the runtime switch: no address hints from it
                 }
             }
             catch (const std::exception &e)

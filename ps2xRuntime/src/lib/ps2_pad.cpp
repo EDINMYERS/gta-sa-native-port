@@ -42,6 +42,11 @@ namespace
     constexpr uint8_t kPadAnalogMarker = 0x73;
     constexpr int kGamepad = 0;
 
+    // Typed letters and digits: the main thread fills, game glue pops (popTypedLetter).
+    constexpr size_t kTypedMax = 64;
+    std::mutex g_typedMutex;
+    std::vector<char> g_typed;
+
     struct KeyBinding
     {
         int key;
@@ -297,19 +302,70 @@ namespace
         {KEY_KP_DECIMAL, pckeys::KpDecimal}, {KEY_KP_ENTER, pckeys::KpEnter}, {KEY_KP_ADD, pckeys::KpAdd},
     };
 
+    // Tap latch. The game reads the pad once per game frame (20-30 per second in heavy scenes), the host polls input
+    // once per host frame (60). A tap that starts and ends between two game reads was lost: the cutscene skip, which
+    // checks "just pressed", missed short taps (audit 12-12, A4). onHostFrame records every key seen down; the next
+    // game read reports it as down too, then the latch is cleared. Held keys are unchanged; a release can show one
+    // game frame late. PS2X_PAD_TAP_LATCH=0 turns it off.
+    constexpr size_t kPcKeyCount = sizeof(kPcKeys) / sizeof(kPcKeys[0]);
+    constexpr size_t kLatchWords = (kPcKeyCount + 3u + 63u) / 64u; // + 3 mouse buttons
+    std::atomic<uint64_t> g_keyLatch[kLatchWords]{};
+
+    bool tapLatchEnabled()
+    {
+        static const bool on = []() { const char *e = std::getenv("PS2X_PAD_TAP_LATCH"); return !(e && e[0] == '0'); }();
+        return on;
+    }
+
+    void latchKeysDown(bool mouseLocked) // main thread, once per host frame
+    {
+        if (!tapLatchEnabled())
+            return;
+        uint64_t words[kLatchWords]{};
+        for (size_t i = 0; i < kPcKeyCount; ++i)
+            if (IsKeyDown(kPcKeys[i].key))
+                words[i / 64u] |= 1ull << (i % 64u);
+        if (mouseLocked)
+        {
+            const int buttons[3] = {MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_MIDDLE};
+            for (size_t m = 0; m < 3u; ++m)
+                if (IsMouseButtonDown(buttons[m]))
+                    words[(kPcKeyCount + m) / 64u] |= 1ull << ((kPcKeyCount + m) % 64u);
+        }
+        for (size_t w = 0; w < kLatchWords; ++w)
+            if (words[w])
+                g_keyLatch[w].fetch_or(words[w], std::memory_order_relaxed);
+    }
+
     pckeys::KeyState readPcKeys(bool mouseLocked)
     {
-        pckeys::KeyState ks;
-        for (const PcKeyBinding &b : kPcKeys)
+        uint64_t latch[kLatchWords]{};
+        if (tapLatchEnabled())
         {
-            if (IsKeyDown(b.key))
-                ks.set(b.pc);
+            for (size_t w = 0; w < kLatchWords; ++w)
+                latch[w] = g_keyLatch[w].exchange(0u, std::memory_order_relaxed);
+            // After a long gap without reads (loading screens), drop the latch instead of delivering stale taps.
+            static uint64_t s_lastReadMs = 0;
+            const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::steady_clock::now().time_since_epoch())
+                                                           .count());
+            if (now - s_lastReadMs > 250u)
+                std::fill(std::begin(latch), std::end(latch), 0u);
+            s_lastReadMs = now;
+        }
+        auto latched = [&latch](size_t i) { return (latch[i / 64u] >> (i % 64u)) & 1u; };
+
+        pckeys::KeyState ks;
+        for (size_t i = 0; i < kPcKeyCount; ++i)
+        {
+            if (IsKeyDown(kPcKeys[i].key) || latched(i))
+                ks.set(kPcKeys[i].pc);
         }
         if (mouseLocked)
         {
-            ks.set(pckeys::MouseLeft, IsMouseButtonDown(MOUSE_BUTTON_LEFT));
-            ks.set(pckeys::MouseRight, IsMouseButtonDown(MOUSE_BUTTON_RIGHT));
-            ks.set(pckeys::MouseMiddle, IsMouseButtonDown(MOUSE_BUTTON_MIDDLE));
+            ks.set(pckeys::MouseLeft, IsMouseButtonDown(MOUSE_BUTTON_LEFT) || latched(kPcKeyCount));
+            ks.set(pckeys::MouseRight, IsMouseButtonDown(MOUSE_BUTTON_RIGHT) || latched(kPcKeyCount + 1u));
+            ks.set(pckeys::MouseMiddle, IsMouseButtonDown(MOUSE_BUTTON_MIDDLE) || latched(kPcKeyCount + 2u));
         }
         return ks;
     }
@@ -513,6 +569,9 @@ namespace ps2x::input
             s_wheelAcc = 0.0f;
         }
 
+        if (g_pcKeys.load(std::memory_order_relaxed))
+            latchKeysDown(locked); // keys down this host frame reach the next game read (tap latch)
+
         if (!locked)
         {
             const bool wantHidden = (activeDevice() == Device::Pad);
@@ -525,6 +584,36 @@ namespace ps2x::input
                 s_hiddenForPad = wantHidden;
             }
         }
+
+        // Typed letters for game glue (typed cheats, 12-16): raylib's key queue, in press order. It was refilled by
+        // EndDrawing()'s PollInputEvents; nothing else reads it (rlImGui reads the separate char queue).
+        {
+            std::lock_guard<std::mutex> lock(g_typedMutex);
+            for (int key = GetKeyPressed(); key != 0; key = GetKeyPressed())
+            {
+                char c = 0;
+                if (key >= KEY_A && key <= KEY_Z)
+                    c = static_cast<char>('A' + (key - KEY_A));
+                else if (key >= KEY_ZERO && key <= KEY_NINE) // number row (one PC cheat word has digits: 18HOLES)
+                    c = static_cast<char>('0' + (key - KEY_ZERO));
+                if (c != 0)
+                {
+                    if (g_typed.size() >= kTypedMax)
+                        g_typed.erase(g_typed.begin());
+                    g_typed.push_back(c);
+                }
+            }
+        }
+    }
+
+    char popTypedLetter()
+    {
+        std::lock_guard<std::mutex> lock(g_typedMutex);
+        if (g_typed.empty())
+            return 0;
+        const char c = g_typed.front();
+        g_typed.erase(g_typed.begin());
+        return c;
     }
 }
 

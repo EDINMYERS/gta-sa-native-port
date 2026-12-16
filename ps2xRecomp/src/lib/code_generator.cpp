@@ -223,14 +223,29 @@ namespace ps2recomp
 
     CodeGenerator::~CodeGenerator() = default;
 
+    // A conditional patch emits both versions; the runtime defines g_ps2xCondPatchMask (global namespace, like the
+    // generated functions). The alternative gets no memory hint: hints are computed from the original instruction.
+    static std::string wrapConditional(const Instruction &inst, const std::string &orig, const std::string &alt)
+    {
+        // One version per line: a translation can be a bare line comment ("// NOP"), which must not swallow a brace.
+        return fmt::format("{{ extern uint32_t g_ps2xCondPatchMask; if (g_ps2xCondPatchMask & (1u << {}u)) {{\n        {}\n    }} else {{\n        {}\n    }} }}",
+                           inst.conditionalBit, alt, orig);
+    }
+
     std::string CodeGenerator::translateInstruction(const Instruction &inst)
     {
-        return InstructionTranslator(*this).translate(inst, {});
+        std::string orig = InstructionTranslator(*this).translate(inst, {});
+        if (!inst.conditionalAlt)
+            return orig;
+        return wrapConditional(inst, orig, InstructionTranslator(*this).translate(*inst.conditionalAlt, {}));
     }
 
     std::string CodeGenerator::translateInstruction(const Instruction &inst, const MemoryAccessHint &memoryHint)
     {
-        return InstructionTranslator(*this).translate(inst, memoryHint);
+        std::string orig = InstructionTranslator(*this).translate(inst, memoryHint);
+        if (!inst.conditionalAlt)
+            return orig;
+        return wrapConditional(inst, orig, InstructionTranslator(*this).translate(*inst.conditionalAlt, {}));
     }
 
     std::string CodeGenerator::translateSpecialInstruction(const Instruction &inst)

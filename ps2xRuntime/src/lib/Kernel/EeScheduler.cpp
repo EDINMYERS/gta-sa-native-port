@@ -390,6 +390,21 @@ namespace ps2x_eeprof
 
 namespace
 {
+    // checkpointDue runs at every guest loop back-edge. A function-local static pays MSVC's thread-safe-init check
+    // (a TLS read) on each call, so the switches it reads are file-level constants set once at startup.
+    // PS2X_CHECKPOINT_STATS=1: every 2^22 checks, print why checkpoints were due.
+    const bool g_checkpointStats = std::getenv("PS2X_CHECKPOINT_STATS") != nullptr;
+    // PS2X_EE_CYCLE_RATE=<percent> (100..1000, default 100): the PCSX2 "EE Cycle Rate" overclock. Guest work
+    // (loop back-edges, dispatches) counts 100/rate of its cycles, so a busy frame reaches the next VBlank's cycle
+    // later and is not held to the host clock while it still has work to do. VBlanks stay on real time (catch-up
+    // advances the clock in full cycles), so timers, the IOP and audio keep real-time rates.
+    const uint32_t g_eeCycleRate = []() -> uint32_t
+    {
+        const char *e = std::getenv("PS2X_EE_CYCLE_RATE");
+        const unsigned long v = e ? std::strtoul(e, nullptr, 10) : 100ul;
+        return static_cast<uint32_t>(std::clamp<unsigned long>(v, 100ul, 1000ul));
+    }();
+
     constexpr int KE_OK = 0;
     constexpr int KE_ERROR = -1;
     constexpr int KE_ILLEGAL_PRIORITY = -403;
@@ -757,8 +772,8 @@ void EeScheduler::postEvent(EeEvent event)
 
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
-    // PS2X_CHECKPOINT_STATS=1: every 2^22 checks, print why checkpoints were due.
-    static const bool s_stats = std::getenv("PS2X_CHECKPOINT_STATS") != nullptr;
+    // PS2X_CHECKPOINT_STATS=1 (g_checkpointStats): every 2^22 checks, print why checkpoints were due.
+    const bool s_stats = g_checkpointStats;
     static uint64_t s_n = 0, s_pending = 0, s_deadline = 0, s_slice = 0, s_timer = 0;
     if (s_stats && ((++s_n & 0x3FFFFFu) == 0u))
     {
@@ -767,6 +782,8 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
                   << m_pendingEeTimerInterrupts << " cycle=" << std::dec << m_eeCycle << " nextDeadline="
                   << m_nextDeadlineCycle.load() << " thread=" << m_currentThreadId << " insideIrq=" << m_insideInterrupt << std::endl;
     }
+    if (g_eeCycleRate != 100u) // PS2X_EE_CYCLE_RATE (see g_eeCycleRate)
+        cycles = std::max<uint32_t>(1u, static_cast<uint32_t>((static_cast<uint64_t>(cycles) * 100u) / g_eeCycleRate));
     advanceGuestCycles(cycles);
     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
     {
@@ -2290,7 +2307,10 @@ void EeScheduler::processPendingEvents()
             dispatchIrq(false, 9u + timer);
         }
     }
-    std::deque<EeEvent> pending;
+    // Take the queue and leave the spare (empty, with capacity) in its place; give the buffer back afterwards.
+    // A nested call takes the spare as it is then (possibly without capacity), which is only slower.
+    std::vector<EeEvent> pending = std::move(m_eventsSpare);
+    pending.clear();
     {
         std::lock_guard lock(m_eventMutex);
         pending.swap(m_events);
@@ -2299,6 +2319,8 @@ void EeScheduler::processPendingEvents()
     {
         processEvent(event);
     }
+    pending.clear();
+    m_eventsSpare = std::move(pending);
 
     {
         std::lock_guard lock(m_eventMutex);

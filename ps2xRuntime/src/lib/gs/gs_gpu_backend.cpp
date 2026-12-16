@@ -1,6 +1,7 @@
 // GPU (OpenGL 4.5) GS raster backend. Design: docs/gs_gpu_design.md.
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/gs/ps2_gs_psmt4.h"
@@ -42,6 +43,11 @@
 #define PS2X_GS_GPU_AVAILABLE 0
 #endif
 
+// Mipmaps in the GPU renderer: 1 on (default, PS2 hardware behaviour), 0 base level only. PS2X_GS_GPU_MIPMAP=0 starts
+// with them off; game glue may switch them while the game runs (PC-style Display option, 12-16). Declared extern by
+// the glue; kept out of the headers on purpose (like g_ps2xGameWidescreen).
+std::atomic<int> g_ps2xGpuMipmap{[]() { const char *e = std::getenv("PS2X_GS_GPU_MIPMAP"); return (e && e[0] == '0') ? 0 : 1; }()};
+
 #if PS2X_GS_GPU_AVAILABLE
 
 namespace
@@ -70,6 +76,7 @@ namespace
     constexpr GLenum kGL_RGB5_A1 = 0x8057;
     constexpr GLenum kGL_DEPTH_COMPONENT32F = 0x8CAC;
     constexpr GLbitfield kGL_ALL_BARRIER_BITS = 0xFFFFFFFFu;
+    constexpr GLbitfield kGL_SHADER_STORAGE_BARRIER_BIT = 0x00002000u;
     constexpr GLenum kGL_FUNC_ADD = 0x8006;
     constexpr GLenum kGL_FUNC_SUBTRACT = 0x800A;
     constexpr GLenum kGL_FUNC_REVERSE_SUBTRACT = 0x800B;
@@ -259,9 +266,93 @@ namespace
 
     struct DrawParams
     {
-        uint32_t p[16];
+        uint32_t p[24]; // p[16..23]: LOD / mipmap levels (see kDrawFsBody)
     };
-    static_assert(sizeof(DrawParams) == 64, "params layout");
+    static_assert(sizeof(DrawParams) == 96, "params layout");
+
+    // PS2X_GS_GPU_MIPMAP=1: GS LOD (TEX1 LCM/K/L, MMAG/MMIN) and mipmap levels 1-6 (MIPTBP1/2, MTBA) in the GPU
+    // renderer, as GSCpuBackend does. Off: base level only, as before.
+    bool gpuMipmapEnabled()
+    {
+        // On by default (PS2 hardware behaviour; 12-16 night run clean). PS2X_GS_GPU_MIPMAP=0 samples level 0 only.
+        // g_ps2xGpuMipmap can change between batches (Display menu); each batch reads it once.
+        return g_ps2xGpuMipmap.load(std::memory_order_relaxed) != 0;
+    }
+
+    struct GpuLod
+    {
+        bool on = false;          // sample through the LOD path
+        uint32_t control = 0;     // p[16]
+        float k = 0.0f;           // p[17]
+        uint32_t levels = 1;      // levels 0..levels-1 can be sampled
+        uint32_t tbp[7] = {};
+        uint32_t tbw[7] = {};
+    };
+
+    // Mirrors decodeTex1 / mipmapsEnabled / mipLevelAddresses in gs_cpu_backend.cpp.
+    GpuLod decodeGpuLod(const GSContext &c)
+    {
+        GpuLod r;
+        if (!gpuMipmapEnabled())
+            return r;
+        const uint64_t tex1 = c.tex1;
+        const bool lcm = (tex1 & 0x1u) != 0u;
+        const uint32_t mxl = std::min<uint32_t>(static_cast<uint32_t>((tex1 >> 2) & 0x7u), 6u);
+        const bool mmag = ((tex1 >> 5) & 0x1u) != 0u;
+        const uint32_t mmin = static_cast<uint32_t>((tex1 >> 6) & 0x7u);
+        const bool mtba = ((tex1 >> 9) & 0x1u) != 0u;
+        const uint32_t l = static_cast<uint32_t>((tex1 >> 19) & 0x3u);
+        const int k = static_cast<int>((tex1 >> 32) & 0xFFFu);
+        const int k16 = (k & 0x800) != 0 ? k - 0x1000 : k;
+        const bool minLinear = mmin == 1u || (mmin & 0x4u) != 0u;
+        const bool mipmaps = mxl != 0u && mmin >= 2u && mmin <= 5u;
+        r.on = mipmaps || mmag != minLinear;
+        if (!r.on)
+            return r;
+        const GSTex0Reg &t = c.tex0;
+        r.tbp[0] = t.tbp0;
+        r.tbw[0] = t.tbw;
+        if (mipmaps)
+        {
+            if (mtba)
+            {
+                uint32_t bp = t.tbp0;
+                uint32_t bw = std::max<uint32_t>(t.tbw, 1u);
+                uint32_t th = 1u << std::min<uint32_t>(t.th, 10u);
+                const uint32_t bpp = std::max<uint32_t>(GSInternal::bitsPerPixel(static_cast<uint8_t>(t.psm)), 4u);
+                for (uint32_t level = 1u; level <= 3u; ++level)
+                {
+                    bp += (bw * 64u * th * bpp / 8u) / 256u;
+                    bw = std::max<uint32_t>(bw >> 1u, 1u);
+                    th = std::max<uint32_t>(th >> 1u, 1u);
+                    r.tbp[level] = bp & 0x3FFFu;
+                    r.tbw[level] = bw;
+                }
+            }
+            else
+            {
+                const uint64_t m = c.miptbp1;
+                for (uint32_t i = 0; i < 3u; ++i)
+                {
+                    r.tbp[1u + i] = static_cast<uint32_t>((m >> (20u * i)) & 0x3FFFu);
+                    r.tbw[1u + i] = static_cast<uint32_t>((m >> (20u * i + 14u)) & 0x3Fu);
+                }
+            }
+            const uint64_t m2 = c.miptbp2;
+            for (uint32_t i = 0; i < 3u; ++i)
+            {
+                r.tbp[4u + i] = static_cast<uint32_t>((m2 >> (20u * i)) & 0x3FFFu);
+                r.tbw[4u + i] = static_cast<uint32_t>((m2 >> (20u * i + 14u)) & 0x3Fu);
+            }
+            r.levels = mxl + 1u;
+        }
+        const uint32_t maxLevel = mipmaps ? mxl : 0u;
+        const bool mipLinear = mipmaps && (mmin & 0x1u) != 0u;
+        r.control = 1u | (lcm ? 2u : 0u) | (maxLevel << 2u) | (mipLinear ? 0x20u : 0u) | (mmag ? 0x40u : 0u) |
+                    (minLinear ? 0x80u : 0u) | (l << 8u);
+        r.k = static_cast<float>(k16) / 16.0f;
+        return r;
+    }
 
     enum class PrimClass : uint8_t
     {
@@ -275,6 +366,7 @@ namespace
     struct BatchKey
     {
         uint64_t clamp, tex1, alpha, test, fba;
+        uint64_t miptbp1, miptbp2; // set only while the LOD path is on
         uint32_t fbp, fbw, fpsm, fbmsk;
         uint32_t zbp, zpsm, zmask;
         uint32_t sx0, sx1, sy0, sy1;
@@ -312,6 +404,13 @@ namespace
             k.tfx = c.tex0.tfx;
             k.clamp = c.clamp;
             k.tex1 = s.linearFilter ? 1u : 0u;
+            if (decodeGpuLod(c).on)
+            {
+                // LOD, filters and level addresses all go into the draw parameters.
+                k.tex1 = c.tex1 | (1ull << 63);
+                k.miptbp1 = c.miptbp1;
+                k.miptbp2 = c.miptbp2;
+            }
             k.fst = s.prim.fst;
             k.texa = s.texa.ta0 | (s.texa.ta1 << 8u) | (s.texa.aem ? 0x10000u : 0u);
             if (isPaletted(c.tex0.psm))
@@ -492,6 +591,9 @@ struct GSGpuBackend::Impl
     bool batchValid = false;
     bool batchSkip = false;
     bool batchFeedback = false;
+    bool batchFeedbackDepth = false; // the texture overlaps the depth target being drawn
+    bool batchFeedbackFrame = false; // the texture overlaps the colour target being drawn
+    std::atomic<uint64_t> statFeedbackFlush{0}, statFeedbackSkip{0};
     bool batchExact = false;   // exact pixel pipeline: overlapping primitives need a texture barrier between them
     Rect batchExactRect;       // drawn by the exact batch since its last barrier
     BatchKey batchKey{};
@@ -929,6 +1031,85 @@ struct GSGpuBackend::Impl
         statRtFlush.fetch_add(1, std::memory_order_relaxed);
     }
 
+    // PS2X_GS_GPU_FEEDBACK_SKIP=1. A feedback batch (its texture is the frame being drawn) writes the frame back to local
+    // memory before every primitive, so each one samples what the previous ones drew. That write-back is only needed
+    // when this primitive can read a texel drawn since the last one: when its texels are, conservatively, outside the
+    // frame's dirty rectangle, the write-back would not change anything it reads, and it can join the previous draw.
+    // Anything not provably safe (another base, width or layout, the depth target, wrapping, q <= 0) keeps the write-back.
+    bool feedbackReadsOnlyClean(const GSDrawState &s, PrimClass prim, const GSPrimitiveBatch &batch)
+    {
+        static const bool enabled = []() { const char *e = std::getenv("PS2X_GS_GPU_FEEDBACK_SKIP"); return e && e[0] == '1'; }();
+        if (!enabled || batchFeedbackDepth || !s.prim.tme || !batchFrame || batchFrame->depth)
+            return false;
+        const RenderTarget &rt = *batchFrame;
+        if (!rt.dirty || rt.dirtyRect.empty())
+        {
+            statFeedbackSkip.fetch_add(1, std::memory_order_relaxed);
+            return true; // nothing drawn since the last write-back: it would record nothing
+        }
+        if (decodeGpuLod(s.context).levels > 1u)
+            return false; // reads mipmap levels too: the level-0 texel box does not cover them
+        const GSTex0Reg &t = s.context.tex0;
+        if (t.tbp0 != rt.fbp * 32u || std::max<uint32_t>(t.tbw, 1u) != rt.fbw)
+            return false;
+        const bool sameLayout = rt.psm == GS_PSM_CT32 ? (t.psm == GS_PSM_CT32 || t.psm == GS_PSM_CT24) : t.psm == rt.psm;
+        if (!sameLayout)
+            return false;
+
+        const uint32_t n = prim == PrimClass::Triangle ? 3u : (prim == PrimClass::Point ? 1u : 2u);
+        if (batch.vertexCount < n)
+            return false;
+        const float texW = static_cast<float>(s.textureWidth), texH = static_cast<float>(s.textureHeight);
+        float minU = 1e30f, maxU = -1e30f, minV = 1e30f, maxV = -1e30f;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const GSVertex &v = batch.vertices[i];
+            float u, w;
+            if (s.prim.fst)
+            {
+                u = static_cast<float>(v.u) / 16.0f;
+                w = static_cast<float>(v.v) / 16.0f;
+            }
+            else
+            {
+                // Perspective-correct interpolation stays inside the vertices' bounds while every q is positive.
+                if (!(v.q > 0.0f) || !std::isfinite(v.s / v.q) || !std::isfinite(v.t / v.q))
+                    return false;
+                u = v.s / v.q * texW;
+                w = v.t / v.q * texH;
+            }
+            minU = std::min(minU, u);
+            maxU = std::max(maxU, u);
+            minV = std::min(minV, w);
+            maxV = std::max(maxV, w);
+        }
+        // Texel range per axis: two texels of margin (bilinear, rounding); a wrapping mode, or REGION_CLAMP, reads the whole axis.
+        auto axis = [](float lo, float hi, uint32_t mode, float size, int &a, int &b)
+        {
+            const int last = static_cast<int>(size) - 1;
+            const bool inside = lo >= 0.0f && hi <= size;
+            if (mode == 1u || (mode == 0u && inside)) // CLAMP, or REPEAT that never wraps
+            {
+                a = std::max(0, static_cast<int>(std::floor(lo)) - 2);
+                b = std::min(last, static_cast<int>(std::ceil(hi)) + 2);
+                if (a > b) // entirely clamped to one edge
+                    a = b = (hi < 0.0f) ? 0 : last;
+            }
+            else
+            {
+                a = 0;
+                b = last;
+            }
+        };
+        Rect read;
+        axis(minU, maxU, static_cast<uint32_t>(s.context.clamp & 3u), texW, read.x0, read.x1);
+        axis(minV, maxV, static_cast<uint32_t>((s.context.clamp >> 2) & 3u), texH, read.y0, read.y1);
+        if (read.intersects(rt.dirtyRect))
+            return false;
+        statFeedbackSkip.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
     // Makes the local memory array current for `pages`.
     void syncToCpu(const PageSet &pages)
     {
@@ -1222,6 +1403,8 @@ struct GSGpuBackend::Impl
         batchValid = true;
         batchSkip = true;
         batchFeedback = false;
+        batchFeedbackDepth = false;
+        batchFeedbackFrame = false;
         batchExact = false;
         batchFrame = nullptr;
         batchDepth = nullptr;
@@ -1288,12 +1471,20 @@ struct GSGpuBackend::Impl
             const GSTex0Reg &t = c.tex0;
             PageSet tp;
             addRectPages(tp, t.psm, t.tbp0, std::max<uint32_t>(t.tbw, 1u), 0u, 0u, s.textureWidth - 1u, s.textureHeight - 1u);
+            const GpuLod lod = decodeGpuLod(c);
+            for (uint32_t level = 1u; level < lod.levels; ++level)
+                addRectPages(tp, t.psm, lod.tbp[level], std::max<uint32_t>(lod.tbw[level], 1u), 0u, 0u,
+                             std::max<uint32_t>(s.textureWidth >> level, 1u) - 1u, std::max<uint32_t>(s.textureHeight >> level, 1u) - 1u);
             for (auto &rt : rts)
             {
                 if ((rt->pages & tp).none())
                     continue;
                 if (rt.get() == frame || rt.get() == depth)
                     batchFeedback = true;
+                if (rt.get() == depth)
+                    batchFeedbackDepth = true;
+                if (rt.get() == frame)
+                    batchFeedbackFrame = true;
                 recordFlush(rt.get());
             }
             uploadCpuDirty();
@@ -1321,6 +1512,14 @@ struct GSGpuBackend::Impl
             p.p[6] = static_cast<uint32_t>((clamp >> 24) & 0x3FFu) | (static_cast<uint32_t>((clamp >> 34) & 0x3FFu) << 16u);
             p.p[8] = s.texa.ta0 | (s.texa.ta1 << 8u) | (s.texa.aem ? 0x10000u : 0u);
             p.p[9] = (clutSlot & 0xFFFFu) | ((t.cpsm & 0x3Fu) << 16u) | ((t.csm & 1u) << 22u) | ((t.csa & 0x1Fu) << 23u);
+            const GpuLod lod = decodeGpuLod(c);
+            if (lod.on)
+            {
+                p.p[16] = lod.control;
+                std::memcpy(&p.p[17], &lod.k, sizeof(float));
+                for (uint32_t level = 1u; level <= 6u; ++level)
+                    p.p[17u + level] = (lod.tbp[level] & 0x3FFFu) | ((lod.tbw[level] & 0x3Fu) << 14u);
+            }
         }
         if (s.prim.fge)
         {
@@ -1477,11 +1676,17 @@ struct GSGpuBackend::Impl
             setupBatch(s, prim, key);
         if (batchSkip)
             return;
-        if (batchFeedback && batchFrame && batchOpCount != 0)
+        if (batchFeedback && batchFrame && batchOpCount != 0 && !feedbackReadsOnlyClean(s, prim, batch))
         {
+            statFeedbackFlush.fetch_add(1, std::memory_order_relaxed);
             // The texture is the frame being drawn: each primitive samples what the previous ones wrote.
-            recordFlush(batchFrame);
-            if (batchDepth)
+            // Only the targets the texture overlaps need their writes in VRAM before the next primitive samples it;
+            // a write-back of the other target changes nothing this draw can see (each pass costs a compute
+            // dispatch plus a full barrier). PS2X_GS_GPU_FEEDBACK_MIN=0 writes back both, as before.
+            static const bool s_min = []() { const char *e = std::getenv("PS2X_GS_GPU_FEEDBACK_MIN"); return !(e && e[0] == '0'); }();
+            if (!s_min || batchFeedbackFrame)
+                recordFlush(batchFrame);
+            if (batchDepth && (!s_min || batchFeedbackDepth))
                 recordFlush(batchDepth);
             batchValid = true;
             batchOpCount = 0;
@@ -1510,7 +1715,7 @@ struct GSGpuBackend::Impl
                 const GSVertex &src = v[i];
                 const uint32_t rgba = s.prim.iip ? rgbaOf(src) : rgbaOf(v[2]);
                 if (s.prim.fst)
-                    pushVertex(src.x - ofx, src.y - ofy, src.z, rgba, static_cast<float>(src.u), static_cast<float>(src.v), 1.0f, src.fog);
+                    pushVertex(src.x - ofx, src.y - ofy, src.z, rgba, static_cast<float>(src.u), static_cast<float>(src.v), src.q, src.fog); // q: LOD only
                 else
                     pushVertex(src.x - ofx, src.y - ofy, src.z, rgba, src.s, src.t, src.q, src.fog);
             }
@@ -1551,13 +1756,14 @@ struct GSGpuBackend::Impl
             const uint32_t rgba = rgbaOf(v[1]);
             const double z = v[1].z;
             const uint32_t fog = v[1].fog;
+            const float spriteQ = v[1].q; // LOD only (the sprite modes read texel coordinates, not Q)
             const float fx0 = float(x0), fx1 = float(x1), fy0 = float(y0), fy1 = float(y1);
-            pushVertex(fx0, fy0, z, rgba, u0, v0, 1.0f, fog);
-            pushVertex(fx1, fy0, z, rgba, u1, v0, 1.0f, fog);
-            pushVertex(fx0, fy1, z, rgba, u0, v1, 1.0f, fog);
-            pushVertex(fx1, fy0, z, rgba, u1, v0, 1.0f, fog);
-            pushVertex(fx1, fy1, z, rgba, u1, v1, 1.0f, fog);
-            pushVertex(fx0, fy1, z, rgba, u0, v1, 1.0f, fog);
+            pushVertex(fx0, fy0, z, rgba, u0, v0, spriteQ, fog);
+            pushVertex(fx1, fy0, z, rgba, u1, v0, spriteQ, fog);
+            pushVertex(fx0, fy1, z, rgba, u0, v1, spriteQ, fog);
+            pushVertex(fx1, fy0, z, rgba, u1, v0, spriteQ, fog);
+            pushVertex(fx1, fy1, z, rgba, u1, v1, spriteQ, fog);
+            pushVertex(fx0, fy1, z, rgba, u0, v1, spriteQ, fog);
             break;
         }
         case PrimClass::Line:
@@ -1571,7 +1777,7 @@ struct GSGpuBackend::Impl
                 const float px = float(static_cast<int>(src.x) - (c.xyoffset.ofx >> 4)) + 0.5f;
                 const float py = float(static_cast<int>(src.y) - (c.xyoffset.ofy >> 4)) + 0.5f;
                 if (s.prim.fst)
-                    pushVertex(px, py, src.z, rgba, static_cast<float>(src.u), static_cast<float>(src.v), 1.0f, src.fog);
+                    pushVertex(px, py, src.z, rgba, static_cast<float>(src.u), static_cast<float>(src.v), src.q, src.fog); // q: LOD only
                 else
                     pushVertex(px, py, src.z, rgba, src.s, src.t, src.q, src.fog);
             }
@@ -1964,7 +2170,13 @@ struct GSGpuBackend::Impl
                 p_glUniform4ui(uClutA, op.args[0], op.args[1], op.args[2], op.args[3]);
                 p_glUniform4ui(uClutB, op.args[4], op.args[5], op.args[6], op.args[7]);
                 p_glDispatchCompute(1u, 1u, 1u);
-                p_glMemoryBarrier(kGL_ALL_BARRIER_BITS);
+                {
+                    // The CLUT buffer is only ever read by shaders through storage-buffer access (draws, later CLUT
+                    // loads), never by the CPU, so the storage barrier is the one the spec requires. The full barrier
+                    // also flushed every other cache ~20k times a second. PS2X_GS_GPU_CLUT_FULL_BARRIER=1: old one.
+                    static const bool s_full = []() { const char *e = std::getenv("PS2X_GS_GPU_CLUT_FULL_BARRIER"); return e && e[0] == '1'; }();
+                    p_glMemoryBarrier(s_full ? kGL_ALL_BARRIER_BITS : kGL_SHADER_STORAGE_BARRIER_BIT);
+                }
                 break;
             }
         }
@@ -2105,6 +2317,33 @@ void GSGpuBackend::Sync(GSSyncReason reason)
 
 PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
 {
+    // PS2X_GS_GPU_STATS=1: every 5 s, per-second rates of the backend's work (what saturates the GS stage in a scene).
+    static const bool s_stats = std::getenv("PS2X_GS_GPU_STATS") != nullptr;
+    if (s_stats)
+    {
+        static Stats s_last{};
+        static uint64_t s_lastFbFlush = 0, s_lastFbSkip = 0;
+        static auto s_lastTime = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        const double secs = std::chrono::duration<double>(now - s_lastTime).count();
+        if (secs >= 5.0)
+        {
+            const Stats cur = GetStats();
+            auto rate = [secs](uint64_t a, uint64_t b) { return static_cast<double>(a - b) / secs; };
+            std::fprintf(stderr,
+                         "[gs-gpu] per s: prims=%.0f draws=%.0f kicks=%.0f rt_flush=%.0f rt_load=%.0f clut=%.0f pages_up=%.0f "
+                         "pages_down=%.0f unsupported_blend=%.0f feedback_flush=%.0f feedback_skip=%.0f\n",
+                         rate(cur.primitives, s_last.primitives), rate(cur.drawCalls, s_last.drawCalls), rate(cur.kicks, s_last.kicks),
+                         rate(cur.rtFlushes, s_last.rtFlushes), rate(cur.rtLoads, s_last.rtLoads), rate(cur.clutLoads, s_last.clutLoads),
+                         rate(cur.pagesUploaded, s_last.pagesUploaded), rate(cur.pagesDownloaded, s_last.pagesDownloaded),
+                         rate(cur.unsupportedBlends, s_last.unsupportedBlends),
+                         rate(m_impl->statFeedbackFlush.load(), s_lastFbFlush), rate(m_impl->statFeedbackSkip.load(), s_lastFbSkip));
+            s_lastFbFlush = m_impl->statFeedbackFlush.load();
+            s_lastFbSkip = m_impl->statFeedbackSkip.load();
+            s_last = cur;
+            s_lastTime = now;
+        }
+    }
     thread_local std::vector<uint8_t> snapshot;
     GSPresentationRequest shown = request;
     bool captured = false;

@@ -50,8 +50,15 @@ static inline constexpr bool Ps2IsPhysicalSpecialAddress(uint32_t physAddr)
            (physAddr >= PS2_VU0_DATA_BASE && physAddr < (PS2_VU1_CODE_BASE + PS2_VU1_CODE_SIZE));
 }
 
+// Every special region starts at or above PS2_IO_BASE, and KSEG0..3 lie above 0x80000000: an address below
+// PS2_IO_BASE (main RAM and its user range, by far the most common) is never special. One compare instead of five.
+static_assert(PS2_BIOS_BASE >= PS2_IO_BASE && PS2_SCRATCHPAD_BASE >= PS2_IO_BASE && PS2_GS_PRIV_REG_BASE >= PS2_IO_BASE &&
+                  PS2_VU0_DATA_BASE >= PS2_IO_BASE && PS2_IO_BASE < PS2_KSEG0_BASE,
+              "Ps2IsSpecialAddress fast path assumes no special region below PS2_IO_BASE");
 static inline constexpr bool Ps2IsSpecialAddress(uint32_t addr)
 {
+    if (addr < PS2_IO_BASE)
+        return false;
     if (Ps2IsKseg23Address(addr))
         return true;
 

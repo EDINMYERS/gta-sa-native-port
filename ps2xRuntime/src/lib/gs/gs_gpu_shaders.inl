@@ -109,14 +109,17 @@ void main()
 }
 )GLSL";
 
-// Per-draw parameters (std430, 64 bytes). Field layout must match DrawParams in gs_gpu_backend.cpp.
+// Per-draw parameters (std430, 96 bytes). Field layout must match DrawParams in gs_gpu_backend.cpp.
 //  p0: tbp0, tbw, tex psm, texW | texH << 16
 //  p1: flags, minU | maxU << 16, minV | maxV << 16, TEST (low 16 bits)
 //  p2: TEXA (ta0 | ta1 << 8 | aem << 16), CLUT (slot | cpsm << 16 | csm << 22 | csa << 23), fog colour, output control
-//  p3: reserved
+//  p3: DIMX low, DIMX high, colour mask, alpha
+//  p4: LOD control (bit0 LOD on, bit1 LCM, bits2-4 max level, bit5 mipmap linear, bit6 MMAG linear, bit7 MMIN
+//      linear, bits8-9 L), K as float bits, level 1, level 2   (level n = tbp | tbw << 14)
+//  p5: levels 3-6
 static const char *kDrawFsBody = R"GLSL(
 layout(std430, binding = 2) readonly buffer ClutBuf { uint clut[]; };
-struct Params { uvec4 p0; uvec4 p1; uvec4 p2; uvec4 p3; };
+struct Params { uvec4 p0; uvec4 p1; uvec4 p2; uvec4 p3; uvec4 p4; uvec4 p5; };
 layout(std430, binding = 3) readonly buffer ParamBuf { Params params[]; };
 layout(binding = 1) uniform sampler2D uFrame;
 uniform uint uPass;
@@ -188,22 +191,20 @@ int wrapCoord(int c, int size, uint mode, uint mn, uint mx)
     if (mode == 2u) return min(max(c, int(mn)), int(mx));
     return int((uint(c) & mn) | mx);
 }
-uvec4 fetchTexel(int u, int v, Params P)
+uvec4 fetchTexelAt(uint bp, uint bw, int u, int v, Params P)
 {
-    return convertTexel(readPixel(P.p0.z, P.p0.x, P.p0.y, uint(u), uint(v)), P);
+    return convertTexel(readPixel(P.p0.z, bp, bw, uint(u), uint(v)), P);
 }
-uvec4 sampleTexture(vec2 tc, Params P)
+// One level: base pointer bp, buffer width bw, size W x H, REGION_CLAMP bounds shifted by the level.
+uvec4 sampleLevel(vec2 tc, Params P, uint bp, uint bw, int W, int H, uint lvl, bool linear)
 {
-    int W = int(P.p0.w & 0xFFFFu);
-    int H = int(P.p0.w >> 16u);
     uint f = P.p1.x;
     uint wrapU = f & 3u;
     uint wrapV = (f >> 2u) & 3u;
-    bool linear = ((f >> 4u) & 1u) != 0u;
-    uint minU = P.p1.y & 0xFFFFu, maxU = P.p1.y >> 16u;
-    uint minV = P.p1.z & 0xFFFFu, maxV = P.p1.z >> 16u;
+    uint minU = (P.p1.y & 0xFFFFu) >> lvl, maxU = (P.p1.y >> 16u) >> lvl;
+    uint minV = (P.p1.z & 0xFFFFu) >> lvl, maxV = (P.p1.z >> 16u) >> lvl;
     if (!linear)
-        return fetchTexel(wrapCoord(int(tc.x), W, wrapU, minU, maxU), wrapCoord(int(tc.y), H, wrapV, minV, maxV), P);
+        return fetchTexelAt(bp, bw, wrapCoord(int(tc.x), W, wrapU, minU, maxU), wrapCoord(int(tc.y), H, wrapV, minV, maxV), P);
     vec2 s = tc - 0.5;
     vec2 c0 = floor(s);
     vec2 fr = s - c0;
@@ -211,13 +212,65 @@ uvec4 sampleTexture(vec2 tc, Params P)
     int u1 = wrapCoord(int(c0.x) + 1, W, wrapU, minU, maxU);
     int v0 = wrapCoord(int(c0.y), H, wrapV, minV, maxV);
     int v1 = wrapCoord(int(c0.y) + 1, H, wrapV, minV, maxV);
-    vec4 t00 = vec4(fetchTexel(u0, v0, P));
-    vec4 t10 = vec4(fetchTexel(u1, v0, P));
-    vec4 t01 = vec4(fetchTexel(u0, v1, P));
-    vec4 t11 = vec4(fetchTexel(u1, v1, P));
+    vec4 t00 = vec4(fetchTexelAt(bp, bw, u0, v0, P));
+    vec4 t10 = vec4(fetchTexelAt(bp, bw, u1, v0, P));
+    vec4 t01 = vec4(fetchTexelAt(bp, bw, u0, v1, P));
+    vec4 t11 = vec4(fetchTexelAt(bp, bw, u1, v1, P));
     vec4 top = t00 + (t10 - t00) * fr.x;
     vec4 bottom = t01 + (t11 - t01) * fr.x;
     return uvec4(clamp(floor(top + (bottom - top) * fr.y + 0.5), 0.0, 255.0));
+}
+uvec4 sampleMip(vec2 tc, Params P, uint lvl, bool linear)
+{
+    int W = int(P.p0.w & 0xFFFFu);
+    int H = int(P.p0.w >> 16u);
+    if (lvl == 0u)
+        return sampleLevel(tc, P, P.p0.x, P.p0.y, W, H, 0u, linear);
+    uint packed = lvl == 1u ? P.p4.z : lvl == 2u ? P.p4.w : lvl == 3u ? P.p5.x : lvl == 4u ? P.p5.y : lvl == 5u ? P.p5.z : P.p5.w;
+    uint bw = max((packed >> 14u) & 0x3Fu, 1u);
+    float scale = 1.0 / float(1u << lvl);
+    return sampleLevel(tc * scale, P, packed & 0x3FFFu, bw, max(W >> lvl, 1), max(H >> lvl, 1), lvl, linear);
+}
+// PS2 GS LOD: LOD = K (LCM 1), or K - log2(|Q|) * 2^L (LCM 0); <= 0 magnifies with MMAG, > 0 minifies with MMIN
+// and, while mipmapping, picks levels (NEAREST rounds, LINEAR blends floor and floor + 1 by the fraction).
+// Same rules as GSCpuBackend::TextureLod / SampleTextureLod.
+uvec4 sampleTextureLod(vec2 tc, float q, Params P)
+{
+    uint lc = P.p4.x;
+    bool lcm = ((lc >> 1u) & 1u) != 0u;
+    uint maxLevel = (lc >> 2u) & 7u;
+    bool mipLinear = ((lc >> 5u) & 1u) != 0u;
+    bool magLinear = ((lc >> 6u) & 1u) != 0u;
+    bool minLinear = ((lc >> 7u) & 1u) != 0u;
+    float k = uintBitsToFloat(P.p4.y);
+    float aq = abs(q) > 1.0e-8 ? abs(q) : 1.0;
+    float lod = lcm ? k : k - log2(aq) * float(1u << ((lc >> 8u) & 3u));
+    if (!(lod > 0.0))
+        return sampleMip(tc, P, 0u, magLinear);
+    if (maxLevel == 0u)
+        return sampleMip(tc, P, 0u, minLinear);
+    if (!mipLinear)
+    {
+        float r = floor(lod + 0.5);
+        return sampleMip(tc, P, r >= float(maxLevel) ? maxLevel : uint(r), minLinear);
+    }
+    if (lod >= float(maxLevel))
+        return sampleMip(tc, P, maxLevel, minLinear);
+    uint lvl = uint(lod);
+    int weight = int((lod - float(lvl)) * 256.0);
+    uvec4 c0 = sampleMip(tc, P, lvl, minLinear);
+    if (weight <= 0)
+        return c0;
+    ivec4 a = ivec4(c0);
+    ivec4 b = ivec4(sampleMip(tc, P, lvl + 1u, minLinear));
+    return uvec4((a + (((b - a) * weight) >> 8)) & 0xFF);
+}
+uvec4 sampleTexture(vec2 tc, Params P)
+{
+    int W = int(P.p0.w & 0xFFFFu);
+    int H = int(P.p0.w >> 16u);
+    bool linear = ((P.p1.x >> 4u) & 1u) != 0u;
+    return sampleLevel(tc, P, P.p0.x, P.p0.y, W, H, 0u, linear);
 }
 bool alphaTest(uint test, uint a)
 {
@@ -257,7 +310,8 @@ void main()
             tc = floor(vTex.xy * 16.0 + 0.5) / 16.0;
         else
             tc = vTex.xy;
-        uvec4 t = sampleTexture(tc, P);
+        // vTex.z carries the vertex Q in every mode (STQ divides by it; UV and sprite modes keep it for LOD).
+        uvec4 t = (P.p4.x & 1u) != 0u ? sampleTextureLod(tc, vTex.z, P) : sampleTexture(tc, P);
         bool tcc = ((f >> 5u) & 1u) != 0u;
         uint tfx = (f >> 6u) & 3u;
         if (tfx == 0u)

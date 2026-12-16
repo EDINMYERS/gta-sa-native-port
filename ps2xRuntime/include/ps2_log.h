@@ -123,13 +123,16 @@ inline void clear_runtime_log_entries()
     {                                                                                                                   \
         std::ostringstream _ps2_runtime_log_stream;                                                                     \
         _ps2_runtime_log_stream << x;                                                                                   \
-        const std::string _ps2_runtime_log_text = _ps2_runtime_log_stream.str();                                        \
+        std::string _ps2_runtime_log_text = _ps2_runtime_log_stream.str();                                              \
         if (_ps2_runtime_log_text.empty())                                                                            \
         {                                                                                                               \
             std::cout.flush();                                                                                          \
         }                                                                                                               \
         else                                                                                                            \
         {                                                                                                               \
+            /* One message per line: most callers give no newline, so their lines ran together in the log. */          \
+            if (_ps2_runtime_log_text.back() != '\n')                                                                   \
+                _ps2_runtime_log_text.push_back('\n');                                                                  \
             std::cout << _ps2_runtime_log_text;                                                                         \
             ps2_log::append_runtime_log_text(_ps2_runtime_log_text);                                                    \
         }                                                                                                               \
@@ -199,10 +202,17 @@ inline void print_saved_location()
 }
 }
 
+#if defined(PS2X_CALL_TRACE) && PS2X_CALL_TRACE
 #define PS_LOG_ENTRY(name) \
     ps2_log::log_entry(name); \
     struct _ps2_log_guard_ { const char *_n; _ps2_log_guard_(const char *n) : _n(n) {} \
         ~_ps2_log_guard_() { ps2_log::log_exit(_n); } } _ps2_log_guard_(name)
+#else
+// Compiled out of normal builds (12-16): the enter call and the exit guard ran in every generated function even with
+// tracing off (out of line in large functions; ~4% of runtime time on the game thread in the sampler). A developer
+// build with PS2X_CALL_TRACE=1 (CMake GTA_CALL_TRACE=ON) brings back PS2X_TRACE_CALLS=1.
+#define PS_LOG_ENTRY(name) ((void)0)
+#endif
 #define PS2_IF_AGRESSIVE_LOGS(code) \
     do                              \
     {                               \

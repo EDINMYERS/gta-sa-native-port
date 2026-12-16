@@ -120,6 +120,10 @@ namespace ps2x::input
     bool mouseLocked();                   // F2 toggles: cursor captured, mouse drives the right stick + buttons
     void onHostFrame();                   // call on the main (window) thread once per frame, after EndDrawing()
 
+    // Typed letters A-Z and number-row digits 0-9 in press order (0 = none), for game glue such as typed cheats.
+    // Thread-safe.
+    char popTypedLetter();
+
     // Vibration. DualShock 2: small motor on/off, large motor 0..255. Thread-safe; sends only on change.
     // Windows: XInput (left = large/low-frequency motor, right = small/high-frequency). Elsewhere: no-op.
     void setVibration(int port, uint8_t smallMotor, uint8_t largeMotor);

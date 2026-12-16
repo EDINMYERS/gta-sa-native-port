@@ -2270,6 +2270,30 @@ namespace ps2recomp
                     inst.mmioAddress = mmioIt->second;
                 }
 
+                auto condIt = m_config.conditionalPatches.find(address);
+                if (condIt != m_config.conditionalPatches.end())
+                {
+                    // Only straight-line instructions on both sides: control flow, function bounds and delay
+                    // slots are analysed from the original instruction and must not depend on the switch.
+                    Instruction alt = m_decoder->decodeInstruction(address, condIt->second.value, !m_config.lowMemoryMode);
+                    auto flows = [](const Instruction &i)
+                    { return i.isBranch || i.isJump || i.isCall || i.isReturn || i.hasDelaySlot; };
+                    std::ostringstream msg;
+                    msg << std::hex << "conditional patch at 0x" << address << " (0x" << rawInstruction << " / 0x"
+                        << condIt->second.value << ", bit " << std::dec << condIt->second.bit << ")";
+                    if (flows(inst) || flows(alt))
+                    {
+                        msg << " skipped: control-flow instruction";
+                        m_reporter.warningAt("patch", function.name, address, msg.str());
+                    }
+                    else
+                    {
+                        inst.conditionalAlt = std::make_shared<const Instruction>(std::move(alt));
+                        inst.conditionalBit = condIt->second.bit;
+                        m_reporter.info("patch", msg.str());
+                    }
+                }
+
                 instructions.push_back(inst);
             }
             catch (const std::exception &e)

@@ -1449,7 +1449,7 @@ void register_ps2_memory_tests()
                                      { captured.emplace_back(data, data + sizeBytes); });
 
             mem.writeIORegister(0x1000E000u, 1u | (2u << 4) | (2u << 6)); // DMAE, STS=fromSPR, STD=GIF
-            mem.writeIORegister(0x1000E020u, kBuffer);                    // D_STADR: nothing written yet
+            mem.writeIORegister(0x1000E060u, kBuffer);                    // D_STADR (0x1000E060): nothing written yet
             mem.writeIORegister(kGifCh + 0x30u, kChain);
             mem.writeIORegister(kGifCh + 0x00u, 0x105u);
             mem.processPendingTransfers();
