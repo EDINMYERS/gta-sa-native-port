@@ -1,0 +1,2 @@
+# No input at all: the opening cutscene plays to its end.
+0.1 0.1 LX=128

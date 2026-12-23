@@ -445,7 +445,10 @@ namespace detail
             const int bars = rd8(rdram, 0x006FF0CDu) != 0u ? 1 : 0;
             if (cut != s_lastCut || bars != s_lastBars)
             {
-                std::cerr << "[gta_sa:cutscene] ms_running=" << cut << " widescreen_bars=" << bars << std::endl;
+                static const auto s_start = std::chrono::steady_clock::now();
+                std::cerr << "[gta_sa:cutscene] ms_running=" << cut << " widescreen_bars=" << bars << " at "
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - s_start).count()
+                          << " ms" << std::endl;
                 s_lastCut = cut;
                 s_lastBars = bars;
             }

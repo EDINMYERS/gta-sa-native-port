@@ -1,8 +1,9 @@
 # Compiles gta_sa_native with Ninja, never more at once than the PC's memory allows. Finished files are kept, so it can be
 # stopped and started again. Build-FromIso.ps1 step 10 calls it.
 #
-# About 160 of the 1,700 batches hold the game's big functions: a compiler needs 1 to 4 GB for one of those. So these are
-# compiled first, a few at a time, then everything else. Six at once left 0.7 of 16 GB free; four were fine.
+# About 160 of the 1,700 batches hold the game's big functions: a compiler needs 1 to 4 GB for most of those, and about 7 GB was
+# seen once. So these are compiled first, a few at a time, then everything else. Six at once left 0.7 of 16 GB free; four were
+# fine. If one fails, for example because the memory ran out, the ones that are left are tried again one at a time.
 param(
     [Parameter(Mandatory)][string]$Native,   # Builds\native
     [Parameter(Mandatory)][string]$Runtime,  # checkout of the branch runtime
@@ -28,6 +29,7 @@ cmd /c "`"$Vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && set" | ForEach-Obje
 }
 Remove-Item Env:CL -ErrorAction SilentlyContinue
 
+# Returns whether everything was built.
 function Invoke-Ninja([int]$parallel, [string]$targets, [string]$log, [string]$what) {
     # Started directly: through cmd the list of big batches would be too long (it stops at 8,191 characters).
     $p = Start-Process $ninja -ArgumentList "-C `"$build`" -f build-Release.ninja -j $parallel -k 20 $targets" -NoNewWindow -PassThru `
@@ -38,10 +40,8 @@ function Invoke-Ninja([int]$parallel, [string]$targets, [string]$log, [string]$w
         if ($last -match '^\[(\d+)/(\d+)\]') { Write-Progress $what "$($Matches[1]) of $($Matches[2])" -PercentComplete (100 * [int]$Matches[1] / [int]$Matches[2]) }
     }
     Write-Progress $what -Completed
-    if ($p.ExitCode) {
-        Select-String -LiteralPath $log -Pattern 'error|FAILED' | Select-Object -First 5 | ForEach-Object { Write-Host $_.Line }
-        throw "compiling failed, see $log"
-    }
+    if ($p.ExitCode) { Select-String -LiteralPath $log -Pattern 'error|FAILED' | Select-Object -First 5 | ForEach-Object { Write-Host $_.Line } }
+    return $p.ExitCode -eq 0
 }
 
 $configureLog = Join-Path $LogDir 'configure.log'
@@ -69,8 +69,16 @@ $heavy += foreach ($dir in Get-ChildItem "$build\unity" -Directory) {
 Write-Host ('{0:HH:mm} compiling {1} big parts, {2} at a time ({3} GB of memory)' -f (Get-Date), $heavy.Count, $HeavyJobs, $memory)
 for ($i = 0; $i -lt $heavy.Count; $i += 250) {
     $part = $heavy[$i..([Math]::Min($i + 249, $heavy.Count - 1))] -join ' '
-    Invoke-Ninja $HeavyJobs $part (Join-Path $LogDir "compile-big$i.log") 'Compiling the big parts (1 of 2)'
+    $log = Join-Path $LogDir "compile-big$i.log"
+    $ok = Invoke-Ninja $HeavyJobs $part $log 'Compiling the big parts (1 of 2)'
+    if (-not $ok -and $HeavyJobs -gt 1) {
+        Write-Host ('{0:HH:mm} that did not work with {1} at a time; going on with one at a time' -f (Get-Date), $HeavyJobs)
+        $HeavyJobs = 1
+        $log = Join-Path $LogDir "compile-big$i-again.log"
+        $ok = Invoke-Ninja 1 $part $log 'Compiling the big parts, one at a time (1 of 2)'
+    }
+    if (-not $ok) { throw "compiling failed, see $log" }
 }
 Write-Host ('{0:HH:mm} compiling the rest, {1} at a time' -f (Get-Date), $Jobs)
-Invoke-Ninja $Jobs 'gta_sa_native' (Join-Path $LogDir 'compile.log') 'Compiling the rest (2 of 2)'
+if (-not (Invoke-Ninja $Jobs 'gta_sa_native' (Join-Path $LogDir 'compile.log') 'Compiling the rest (2 of 2)')) { throw "compiling failed, see $LogDir\compile.log" }
 Write-Host ('{0:HH:mm} compiled' -f (Get-Date))

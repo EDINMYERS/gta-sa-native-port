@@ -10,7 +10,9 @@
 //   Frame Limiter   ON = the game's 30 fps; OFF = the 60 FPS mode (byte 0x66804C, gta_sa_pcinput.inc).
 //   Mip Mapping     GPU renderer mipmaps (runtime g_ps2xGpuMipmap, gs_gpu_backend.cpp).
 //   Fullscreen      borderless fullscreen, same as F11 (runtime g_ps2xFullscreen, ps2_runtime.cpp).
-//   Anti Aliasing   FXAA when the frame is drawn to the window (runtime g_ps2xAntiAlias, ps2_runtime.cpp).
+//   Anti Aliasing   FXAA when the frame is drawn to the window (runtime g_ps2xAntiAlias, ps2_runtime.cpp), or X2 to X16:
+//                   the game is drawn with at least that many pixels for each one of the chosen Resolution, and the
+//                   graphics card shrinks the picture to it (g_ps2xGsOutput). Levels it cannot take are left out.
 //   Upscaling       OFF = plain scaling to the window, FSR = FSR 1 (runtime g_ps2xUpscale, ps2_present_upscale.h).
 //   Resolution      the usual 4:3 and 16:9 sizes (kResolutions). The GPU renderer draws in whole multiples of the PS2's
 //                   640x448 (g_ps2xGsScale), so a size picks the multiple that reaches its height; the picture is then
@@ -56,6 +58,8 @@ extern std::atomic<int> g_ps2xUpscale;   // ps2_runtime.cpp: 1 = FSR 1 when the 
 #endif
 #if GTA_HAVE_GS_SCALE
 extern std::atomic<int> g_ps2xGsScale;   // gs_gpu_backend.cpp: drawing resolution, times the PS2's
+extern std::atomic<int> g_ps2xGsMaxScale;      // the largest one this graphics card takes
+extern std::atomic<uint32_t> g_ps2xGsOutput;   // larger pictures are shrunk to this size, width << 16 | height; 0 = off
 extern std::atomic<uint32_t> g_ps2xWindowSize; // ps2_runtime.cpp: window size outside fullscreen, width << 16 | height
 #endif
 extern std::atomic<int> g_ps2xMouseInvertY; // ps2_pad.cpp: 1 = mouse up/down inverted (F3 flips it)
@@ -102,6 +106,35 @@ namespace gta_sa_pcmenu
     constexpr int kResolutionCount = static_cast<int>(sizeof(kResolutions) / sizeof(kResolutions[0]));
     inline bool isWide(const Resolution &r) { return r.width * 10 > r.height * 15; }
     int s_resolution = 0; // index in kResolutions; 0 = the PS2's own drawing size
+
+    // Anti Aliasing: 0 off, 1 FXAA, then drawn pixels per pixel of the resolution.
+    constexpr int kAaSamples[] = {1, 1, 2, 4, 8, 16};
+    constexpr int kAaCount = static_cast<int>(sizeof(kAaSamples) / sizeof(kAaSamples[0]));
+    int s_antiAlias = []() { const char *e = std::getenv("PS2X_AA"); return e ? std::clamp(std::atoi(e), 0, kAaCount - 1) : 0; }();
+    bool s_scaleGiven = std::getenv("PS2X_GS_SCALE") != nullptr; // by the launcher or a test: kept until the player changes something
+    // The multiple of the PS2's 640 x 448 that a resolution and level are drawn at (7 % fewer pixels still count).
+    int drawScale(int resolution, int level)
+    {
+        const Resolution &r = kResolutions[resolution];
+        int scale = r.scale;
+        while (kAaSamples[level] > 1 && scale * scale * 640.0 * 448.0 < 0.93 * kAaSamples[level] * r.width * r.height)
+            ++scale;
+        return scale;
+    }
+    bool levelFits(int level)
+    {
+        return kAaSamples[level] == 1 || drawScale(s_resolution, level) <= g_ps2xGsMaxScale.load(std::memory_order_relaxed);
+    }
+    void applyPicture()
+    {
+        const Resolution &r = kResolutions[s_resolution];
+        const uint32_t size = static_cast<uint32_t>(r.width) << 16 | static_cast<uint32_t>(r.height);
+        g_ps2xAntiAlias.store(s_antiAlias == 1 ? 1 : 0, std::memory_order_relaxed);
+        if (s_scaleGiven)
+            return;
+        g_ps2xGsOutput.store(kAaSamples[s_antiAlias] > 1 ? size : 0u, std::memory_order_relaxed);
+        g_ps2xGsScale.store(drawScale(s_resolution, s_antiAlias), std::memory_order_relaxed);
+    }
 #endif
 
     // min..max: the values a row steps through (0..1 = off / on).
@@ -110,7 +143,11 @@ namespace gta_sa_pcmenu
         {"PCX_FRM", "Frame Limiter", "FrameLimiter", "PS2X_GTA_60FPS"},
         {"PCX_MIP", "Mip Mapping", "MipMapping", "PS2X_GS_GPU_MIPMAP"},
         {"PCX_FSC", "Fullscreen", "Fullscreen", "PS2X_FULLSCREEN"},
+#if GTA_HAVE_GS_SCALE
+        {"PCX_AAS", "Anti Aliasing", "AntiAliasing", "PS2X_AA", 0, kAaCount - 1},
+#else
         {"PCX_AAS", "Anti Aliasing", "AntiAliasing", "PS2X_AA"},
+#endif
         {"PCX_UPS", "Upscaling", "Upscaling", "PS2X_UPSCALE"},
 #if GTA_HAVE_GS_SCALE
         {"PCX_RES", "Resolution", "Resolution", "PS2X_GS_SCALE", 0, kResolutionCount - 1},
@@ -163,7 +200,11 @@ namespace gta_sa_pcmenu
         case kFrameLimiter: return g_frameLimiter.load(std::memory_order_relaxed) != 0;
         case kMipMapping: return g_ps2xGpuMipmap.load(std::memory_order_relaxed) != 0;
         case kFullscreen: return g_ps2xFullscreen.load(std::memory_order_relaxed) != 0;
+#if GTA_HAVE_GS_SCALE
+        case kAntiAlias: return s_antiAlias;
+#else
         case kAntiAlias: return g_ps2xAntiAlias.load(std::memory_order_relaxed) != 0;
+#endif
         case kUpscale: return g_ps2xUpscale.load(std::memory_order_relaxed) != 0;
 #if GTA_HAVE_GS_SCALE
         case kResolution: return s_resolution;
@@ -180,14 +221,18 @@ namespace gta_sa_pcmenu
         case kFrameLimiter: g_frameLimiter.store(v, std::memory_order_relaxed); break;
         case kMipMapping: g_ps2xGpuMipmap.store(v, std::memory_order_relaxed); break;
         case kFullscreen: g_ps2xFullscreen.store(v, std::memory_order_relaxed); break;
+#if GTA_HAVE_GS_SCALE
+        case kAntiAlias: s_antiAlias = v; applyPicture(); break;
+#else
         case kAntiAlias: g_ps2xAntiAlias.store(v, std::memory_order_relaxed); break;
+#endif
         case kUpscale: g_ps2xUpscale.store(v, std::memory_order_relaxed); break;
 #if GTA_HAVE_GS_SCALE
         case kResolution:
         {
             s_resolution = v;
             const Resolution &r = kResolutions[v];
-            g_ps2xGsScale.store(r.scale, std::memory_order_relaxed);
+            applyPicture();
             g_ps2xWindowSize.store(static_cast<uint32_t>(r.width) << 16 | static_cast<uint32_t>(r.height), std::memory_order_relaxed);
             break;
         }
@@ -212,14 +257,14 @@ namespace gta_sa_pcmenu
 
     // Our labels and the values other than the game's own ON / OFF, in guest memory the game never touches (the
     // callback-stack area, as in gta_sa_hints.inc): kRowCount option labels, then these.
-    enum Text : uint32_t { kTextAdvanced = kRowCount, kTextBack, kTextFsr, kTextFirstRes,
+    enum Text : uint32_t { kTextAdvanced = kRowCount, kTextBack, kTextFsr, kTextFxaa, kTextX2, kTextX4, kTextX8, kTextX16, kTextFirstRes,
 #if GTA_HAVE_GS_SCALE
         kTextCount = kTextFirstRes + kResolutionCount
 #else
         kTextCount = kTextFirstRes
 #endif
     };
-    constexpr const char *kTexts[] = {"Advanced", "Back", "FSR"};
+    constexpr const char *kTexts[] = {"Advanced", "Back", "FSR", "FXAA", "X2", "X4", "X8", "X16"};
     inline const char *textFor(uint32_t i)
     {
         if (i < kRowCount)
@@ -256,6 +301,8 @@ namespace gta_sa_pcmenu
 #if GTA_HAVE_GS_SCALE
         if (o == kResolution)
             return textAddr(kTextFirstRes + static_cast<uint32_t>(s_resolution));
+        if (o == kAntiAlias && s_antiAlias > 0)
+            return textAddr(kTextFxaa + static_cast<uint32_t>(s_antiAlias) - 1u);
 #endif
         return 0u;
     }
@@ -391,6 +438,9 @@ namespace gta_sa_pcmenu
                 ++restored;
             }
         });
+#if GTA_HAVE_GS_SCALE
+        applyPicture(); // also when the launcher gave the values
+#endif
         for (int o = 0; o < kOptCount; ++o)
             s_loadedOpt[o] = optValue(o);
         std::cout << "[gta_sa:pcmenu] settings " << (restored ? "loaded" : "not found, defaults") << " ("
@@ -643,6 +693,18 @@ namespace gta_sa_pcmenu
 
     int s_drawnPage = -1; // the page the menu drew last
 
+#if GTA_HAVE_GS_SCALE
+    // A higher resolution or another graphics card may not reach the level that is set: the next lower one then.
+    void lowerAntiAlias()
+    {
+        int level = s_antiAlias;
+        while (!levelFits(level))
+            --level;
+        if (level != s_antiAlias)
+            setOpt(kAntiAlias, level);
+    }
+#endif
+
     int currentPage(uint8_t *rdram) { return static_cast<int8_t>(ram(rdram, kFem + gta_sa_frontend::kFemPage)[0]); }
 
     // The game calls this after every Cross (ra 0x23AA38) and Left / Right (ra 0x23ADD0, the step -1 / 1 still in s3).
@@ -663,10 +725,20 @@ namespace gta_sa_pcmenu
         constexpr uint32_t kRaLeftRight = 0x0023ADD0u;
         const bool down = getRegU32(ctx, 31) == kRaLeftRight && static_cast<int8_t>(getRegU32(ctx, 19)) < 0;
         const int first = down ? kOpts[o].max : kOpts[o].min, last = down ? kOpts[o].min : kOpts[o].max;
-        setOpt(o, optValue(o) == last ? first : optValue(o) + (down ? -1 : 1));
+        int value = optValue(o) == last ? first : optValue(o) + (down ? -1 : 1);
+#if GTA_HAVE_GS_SCALE
+        if (o == kResolution || o == kAntiAlias)
+            s_scaleGiven = false;
+        while (o == kAntiAlias && !levelFits(value)) // off always fits
+            value = value == last ? first : value + (down ? -1 : 1);
+#endif
+        setOpt(o, value);
 #if GTA_HAVE_GS_SCALE
         if (o == kResolution)
+        {
             ram(rdram, kFem + 0x4Fu)[0] = isWide(kResolutions[s_resolution]) ? 1u : 0u; // the game's own Widescreen setting
+            lowerAntiAlias();
+        }
 #endif
         std::cout << "[gta_sa:pcmenu] " << kOpts[o].label << " -> " << optValue(o) << std::endl;
         ctx->pc = getRegU32(ctx, 31); // the game's toggle is skipped (it would flip Subtitles)
@@ -675,6 +747,9 @@ namespace gta_sa_pcmenu
     void drawWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         ensurePatched(rdram);
+#if GTA_HAVE_GS_SCALE
+        lowerAntiAlias();
+#endif
         if (!s_restored)
             restoreGameFields(rdram);
         else

@@ -45,7 +45,8 @@ The setup asks before it installs anything. If you stop it, open the file again:
 ## What your PC needs
 
 - Windows 10 or 11, 64-bit, 15 GB free for the game and about 7 GB for the tools.
-- 16 GB of memory for building. (With less it compiles fewer parts at once; 8 GB is not tried.)
+- 16 GB of memory for building. With less it compiles fewer parts at once, but one part alone was seen taking about 7 GB, so 8 GB may
+  not be enough. Close other programs while it builds.
 - A graphics card with OpenGL 4.5 and its newest driver. Without it the game runs, but slowly.
 - A fast processor: on a Ryzen 7 3700X it runs at 30 fps almost everywhere, 27 in the busiest places.
 
@@ -53,8 +54,8 @@ The setup asks before it installs anything. If you stop it, open the file again:
 
 - Keyboard and mouse as in the 2005 PC version, with the mouse turning the camera directly, or a controller. Switch at any
   time; the hints on screen follow.
-- Display menu with an **Advanced** page: resolution from 640 x 480 to 3840 x 2160 (4:3 and 16:9), upscaling (FSR 1), anti aliasing,
-  widescreen, 60 fps, mip mapping, fullscreen. F11 switches fullscreen too.
+- Display menu with an **Advanced** page: resolution from 640 x 480 to 3840 x 2160 (4:3 and 16:9), upscaling (FSR 1), anti aliasing
+  (FXAA or X2 to X16), widescreen, 60 fps, mip mapping, fullscreen. F11 switches fullscreen too.
 - Cheats typed on the keyboard, as on the PC.
 - Saves in `Documents\GTA San Andreas User Files\PS2`; a replaced save is kept next to it.
 

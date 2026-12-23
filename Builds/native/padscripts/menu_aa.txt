@@ -1,0 +1,114 @@
+# Anti Aliasing check: 1920 x 1080, then every level (OFF, FXAA, X2, X4, X8, X16) for 8 s each in the game itself, to see the
+# picture and read the speed. The menu works as in menu_display.txt. Resolution and Anti Aliasing have to start at 640 x 480 and
+# OFF: delete gta_sa_port_settings.ini next to the save folder of the test first. Use with -ShotEvery 1 -Seconds 235.
+# start dur  buttons
+5      0.3  CROSS     # skip the opening cutscene
+8      0.3  CROSS
+22.0   0.15 START     
+23.8   0.15 RIGHT     
+25.0   0.15 DOWN      
+26.5   0.15 CROSS     
+28.0   0.15 DOWN      
+28.6   0.15 DOWN      
+29.2   0.15 DOWN      
+29.8   0.15 DOWN      
+30.4   0.15 DOWN      
+31.6   0.15 CROSS     
+33.2   0.15 DOWN      
+33.8   0.15 DOWN      
+34.4   0.15 DOWN      
+35.0   0.15 DOWN      
+35.6   0.15 DOWN      
+36.8   0.15 LEFT      # 3840 x 2160
+37.8   0.15 LEFT      
+38.8   0.15 LEFT      # 1920 x 1080
+39.8   0.15 UP        
+40.6   0.15 UP        # Anti Aliasing
+41.6   0.15 TRIANGLE  
+42.8   0.15 TRIANGLE  
+44.0   0.15 TRIANGLE  # play
+53.0   0.15 START     
+54.8   0.15 RIGHT     
+56.0   0.15 DOWN      
+57.5   0.15 CROSS     
+59.0   0.15 DOWN      
+59.6   0.15 DOWN      
+60.2   0.15 DOWN      
+60.8   0.15 DOWN      
+61.4   0.15 DOWN      
+62.6   0.15 CROSS     
+64.2   0.15 DOWN      
+64.8   0.15 DOWN      
+65.4   0.15 DOWN      
+66.4   0.15 RIGHT     # FXAA
+68.0   0.15 TRIANGLE  
+69.2   0.15 TRIANGLE  
+70.4   0.15 TRIANGLE  # play
+79.4   0.15 START     
+81.2   0.15 RIGHT     
+82.4   0.15 DOWN      
+83.9   0.15 CROSS     
+85.4   0.15 DOWN      
+86.0   0.15 DOWN      
+86.6   0.15 DOWN      
+87.2   0.15 DOWN      
+87.8   0.15 DOWN      
+89.0   0.15 CROSS     
+90.6   0.15 DOWN      
+91.2   0.15 DOWN      
+91.8   0.15 DOWN      
+92.8   0.15 RIGHT     # X2
+94.4   0.15 TRIANGLE  
+95.6   0.15 TRIANGLE  
+96.8   0.15 TRIANGLE  # play
+105.8  0.15 START     
+107.6  0.15 RIGHT     
+108.8  0.15 DOWN      
+110.3  0.15 CROSS     
+111.8  0.15 DOWN      
+112.4  0.15 DOWN      
+113.0  0.15 DOWN      
+113.6  0.15 DOWN      
+114.2  0.15 DOWN      
+115.4  0.15 CROSS     
+117.0  0.15 DOWN      
+117.6  0.15 DOWN      
+118.2  0.15 DOWN      
+119.2  0.15 RIGHT     # X4
+120.8  0.15 TRIANGLE  
+122.0  0.15 TRIANGLE  
+123.2  0.15 TRIANGLE  # play
+132.2  0.15 START     
+134.0  0.15 RIGHT     
+135.2  0.15 DOWN      
+136.7  0.15 CROSS     
+138.2  0.15 DOWN      
+138.8  0.15 DOWN      
+139.4  0.15 DOWN      
+140.0  0.15 DOWN      
+140.6  0.15 DOWN      
+141.8  0.15 CROSS     
+143.4  0.15 DOWN      
+144.0  0.15 DOWN      
+144.6  0.15 DOWN      
+145.6  0.15 RIGHT     # X8
+147.2  0.15 TRIANGLE  
+148.4  0.15 TRIANGLE  
+149.6  0.15 TRIANGLE  # play
+158.6  0.15 START     
+160.4  0.15 RIGHT     
+161.6  0.15 DOWN      
+163.1  0.15 CROSS     
+164.6  0.15 DOWN      
+165.2  0.15 DOWN      
+165.8  0.15 DOWN      
+166.4  0.15 DOWN      
+167.0  0.15 DOWN      
+168.2  0.15 CROSS     
+169.8  0.15 DOWN      
+170.4  0.15 DOWN      
+171.0  0.15 DOWN      
+172.0  0.15 RIGHT     # X16
+173.6  0.15 TRIANGLE  
+174.8  0.15 TRIANGLE  
+176.0  0.15 TRIANGLE  # play
