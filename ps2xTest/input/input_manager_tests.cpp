@@ -264,7 +264,21 @@ namespace
         void (*fn)();
     };
 
+    void two_player_slots()
+    {
+        const bool none[4] = {}, third[4] = {false, false, true, false}, two[4] = {false, true, false, true}, all[4] = {true, true, true, true};
+        EXPECT_EQ(splitControllers(none).first, -1);
+        EXPECT_EQ(splitControllers(none).second, -1);
+        EXPECT_EQ(splitControllers(third).first, -1); // player 1 keeps the keyboard and mouse
+        EXPECT_EQ(splitControllers(third).second, 2);
+        EXPECT_EQ(splitControllers(two).first, 1);
+        EXPECT_EQ(splitControllers(two).second, 3);
+        EXPECT_EQ(splitControllers(all).first, 0);
+        EXPECT_EQ(splitControllers(all).second, 1);
+    }
+
     const TestCase kTests[] = {
+        {"two_player_slots", two_player_slots},
         {"merge_buttons_or", merge_buttons_or},
         {"merge_axis_larger_magnitude", merge_axis_larger_magnitude},
         {"merge_raw_passthrough", merge_raw_passthrough},

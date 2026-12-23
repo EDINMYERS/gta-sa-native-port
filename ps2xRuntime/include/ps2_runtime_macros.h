@@ -611,19 +611,35 @@ static PS2X_FORCEINLINE void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m1
 #define FAST_WRITE128(addr, val) Ps2FastWrite128(rdram, (uint32_t)(addr), (val))
 
 // Guest memory. An address inside main RAM, as good as every access, costs one compare and the load or store itself.
-// All others go out of line: hardware registers, scratchpad and VU memory through the runtime, the mirrors of main RAM
+// All others go out of line: the scratchpad directly, hardware registers and VU memory through the runtime, the mirrors of main RAM
 // (uncached, 0x2.. and 0x3..) and an access across its end through the wrapping helpers above.
+// The scratchpad (16 KB at 0x70000000), or null for any other or unaligned address. A 32-bit store goes through Store32 all the
+// same: that is where finished DMA transfers are reported to the game.
+static inline uint8_t *Ps2ScratchpadAt(PS2Runtime *runtime, uint32_t addr, uint32_t bytes)
+{
+    return (addr & (~(PS2_SCRATCHPAD_SIZE - 1u) | (bytes - 1u))) == PS2_SCRATCHPAD_BASE
+               ? runtime->memory().getScratchpad() + (addr & (PS2_SCRATCHPAD_SIZE - 1u))
+               : nullptr;
+}
 #define PS2X_GUEST_ACCESS(bits, type)                                                                               \
     PS2_WRAP_NOINLINE inline type Ps2ReadGuestSlow##bits(PS2Runtime *runtime, uint8_t *rdram, R5900Context *ctx,    \
                                                          uint32_t addr)                                             \
     {                                                                                                               \
+        if (const uint8_t *at = Ps2ScratchpadAt(runtime, addr, sizeof(type)))                                       \
+        {                                                                                                           \
+            type value;                                                                                             \
+            std::memcpy(&value, at, sizeof(value));                                                                 \
+            return value;                                                                                           \
+        }                                                                                                           \
         return PS2Runtime::isSpecialAddress(addr) ? runtime->Load##bits(rdram, ctx, addr)                           \
                                                   : Ps2FastRead##bits(rdram, addr);                                 \
     }                                                                                                               \
     PS2_WRAP_NOINLINE inline void Ps2WriteGuestSlow##bits(PS2Runtime *runtime, uint8_t *rdram, R5900Context *ctx,   \
                                                           uint32_t addr, type value)                           \
     {                                                                                                               \
-        if (PS2Runtime::isSpecialAddress(addr))                                                                     \
+        if (uint8_t *at = bits != 32 ? Ps2ScratchpadAt(runtime, addr, sizeof(type)) : nullptr)                      \
+            std::memcpy(at, &value, sizeof(value));                                                                 \
+        else if (PS2Runtime::isSpecialAddress(addr))                                                                \
             runtime->Store##bits(rdram, ctx, addr, value);                                                          \
         else                                                                                                        \
             Ps2FastWrite##bits(rdram, addr, value);                                                                 \
@@ -967,7 +983,19 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
 #define FPU_MAX_S(a, b) ps2_fpu_max((float)(a), (float)(b))
 #define FPU_MIN_S(a, b) ps2_fpu_min((float)(a), (float)(b))
-#define FPU_CVT_S_W(a) ((float)(int32_t)(a))
+// The EE cuts off what a float cannot hold (the PC rounds to the nearest). Only integers above 2^24 have such digits.
+static PS2X_FORCEINLINE float ps2_cvt_s_w(int32_t value)
+{
+    const uint32_t size = value < 0 ? 0u - static_cast<uint32_t>(value) : static_cast<uint32_t>(value);
+    if (size >= (1u << 24u)) [[unlikely]]
+    {
+        const uint32_t kept = size & ~((1u << (8u - static_cast<uint32_t>(std::countl_zero(size)))) - 1u);
+        const float cut = static_cast<float>(kept);
+        return value < 0 ? -cut : cut;
+    }
+    return static_cast<float>(value);
+}
+#define FPU_CVT_S_W(a) ps2_cvt_s_w((int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
 #define FPU_CVT_W_S(a) ps2_cvt_w_s((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))

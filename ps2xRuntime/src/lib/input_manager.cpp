@@ -87,6 +87,21 @@ namespace ps2x::input
         return m_active;
     }
 
+    PlayerSlots splitControllers(const bool (&ready)[PadSelector::kSlots])
+    {
+        PlayerSlots slots;
+        for (int i = 0; i < PadSelector::kSlots; ++i)
+        {
+            if (!ready[i])
+                continue;
+            slots.first = slots.second; // the one found before; a third and fourth are not used
+            slots.second = i;
+            if (slots.first >= 0)
+                break;
+        }
+        return slots;
+    }
+
     int PadSelector::update(const bool (&connected)[kSlots], const bool (&significant)[kSlots])
     {
         int started = -1;

@@ -1,6 +1,7 @@
 #ifndef PS2_MEMORY_H
 #define PS2_MEMORY_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <array>
@@ -269,6 +270,45 @@ struct JumpTable
     std::vector<uint32_t> targets; // Jump targets
 };
 
+// The values written to hardware registers, by address. The registers lie in one 64 KB window, and the game writes them tens
+// of thousands of times a frame, so they are in a plain table; anything else goes to a map. As with a map, a register that
+// was never written is not there: find() gives null, [] makes it with 0.
+class Ps2IoRegisterFile
+{
+public:
+    uint32_t &operator[](uint32_t address)
+    {
+        if (!inTable(address))
+            return m_other[address];
+        const uint32_t index = (address - PS2_IO_BASE) >> 2u;
+        m_written[index >> 6u] |= 1ull << (index & 63u);
+        return m_values[index];
+    }
+    [[nodiscard]] uint32_t *find(uint32_t address)
+    {
+        if (!inTable(address))
+        {
+            const auto it = m_other.find(address);
+            return it != m_other.end() ? &it->second : nullptr;
+        }
+        const uint32_t index = (address - PS2_IO_BASE) >> 2u;
+        return (m_written[index >> 6u] >> (index & 63u) & 1u) != 0u ? &m_values[index] : nullptr;
+    }
+    [[nodiscard]] size_t count(uint32_t address) { return find(address) != nullptr ? 1u : 0u; }
+    void clear()
+    {
+        std::fill(m_values.begin(), m_values.end(), 0u);
+        std::fill(m_written.begin(), m_written.end(), 0u);
+        m_other.clear();
+    }
+
+private:
+    static bool inTable(uint32_t address) { return address - PS2_IO_BASE < PS2_IO_SIZE && (address & 3u) == 0u; }
+    std::vector<uint32_t> m_values = std::vector<uint32_t>(PS2_IO_SIZE / 4u);
+    std::vector<uint64_t> m_written = std::vector<uint64_t>(PS2_IO_SIZE / 256u);
+    std::unordered_map<uint32_t, uint32_t> m_other;
+};
+
 class PS2Memory
 {
 public:
@@ -393,7 +433,7 @@ public:
     std::atomic<uint64_t> m_vu0CodeGeneration{0};
     std::atomic<uint64_t> m_vu1CodeGeneration{0};
     // I/O registers
-    std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
+    Ps2IoRegisterFile m_ioRegisters;
 
     // Registers
     GSRegisters gs_regs;

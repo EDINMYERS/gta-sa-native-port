@@ -259,6 +259,19 @@ void register_ps2_float_semantics_tests()
             t.Equals(laneBits(flushed, 3), bitsOf(0.5f), "lane 3: 1 * 0.5 should be 0.5");
         });
 
+        tc.Run("CVT.S.W cuts the digits a float cannot hold", [](TestCase &t)
+        {
+            t.Equals(bitsOf(FPU_CVT_S_W(0)), 0u, "0 should be +0");
+            t.Equals(bitsOf(FPU_CVT_S_W(-7)), bitsOf(-7.0f), "small integers are exact");
+            t.Equals(bitsOf(FPU_CVT_S_W(0x01000001)), bitsOf(16777216.0f), "2^24 + 1 should lose its last digit");
+            t.Equals(bitsOf(FPU_CVT_S_W(0x01000003)), bitsOf(16777218.0f), "2^24 + 3 should go down to 2^24 + 2, not up to 2^24 + 4");
+            t.Equals(bitsOf(FPU_CVT_S_W(-0x01000003)), bitsOf(-16777218.0f), "negative values go toward zero as well");
+            t.Equals(bitsOf(FPU_CVT_S_W(0x7FFFFFFF)), 0x4EFFFFFFu, "the largest integer stays below 2^31");
+            t.Equals(bitsOf(FPU_CVT_S_W(static_cast<int32_t>(0x80000000u))), 0xCF000000u, "-2^31 is exact");
+            for (int32_t value = -70000; value <= 70000; value += 7)
+                t.Equals(bitsOf(FPU_CVT_S_W(value)), bitsOf(static_cast<float>(value)), "below 2^24 nothing changes");
+        });
+
         tc.Run("DIV.S, RSQRT.S, MAX.S and MIN.S translate to the PS2 semantics helpers", [](TestCase &t)
         {
             CodeGenerator gen({}, {});

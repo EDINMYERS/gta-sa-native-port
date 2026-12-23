@@ -136,18 +136,19 @@ namespace
     class PadScript
     {
     public:
-        PadScript()
+        // The second player's (PS2X_PAD2_SCRIPT) has no live mode.
+        explicit PadScript(const char *variable = "PS2X_PAD_SCRIPT", bool mayBeLive = true)
         {
             // PS2X_PAD_LIVE=<file>: interactive play. The file is re-read whenever it changes and its clock restarts at
             // 0 at that moment (no on-foot gate), so a driver outside the game can send one move at a time.
-            if (const char *live = std::getenv("PS2X_PAD_LIVE"); live && *live)
+            if (const char *live = mayBeLive ? std::getenv("PS2X_PAD_LIVE") : nullptr; live && *live)
             {
                 m_livePath = live;
                 m_enabled = true;
                 std::printf("[padscript] live mode on %s\n", live);
                 return;
             }
-            const char *path = std::getenv("PS2X_PAD_SCRIPT");
+            const char *path = std::getenv(variable);
             if (!path || !*path)
                 return;
             load(path);
@@ -303,6 +304,15 @@ namespace
     std::mutex g_trackerMutex;
     ActiveDeviceTracker g_tracker{Device::KeyboardMouse};
     PadSelector g_padSelector; // game thread (port 0 reads) only
+
+    // Two players: F4 gives a controller to the game's port 2 (splitControllers). Off, every device is player 1.
+    std::atomic<bool> g_twoPlayers{[]() { const char *e = std::getenv("PS2X_TWO_PLAYERS"); return e && e[0] == '1'; }()};
+    VirtualPad g_secondPad; // game thread: read with port 0, handed out with port 1
+    PadScript &secondPadScript()
+    {
+        static PadScript script("PS2X_PAD2_SCRIPT", false);
+        return script;
+    }
     MouseAccumulator g_mouse;
     // PS2X_PAD_SCRIPT_ONLY=1, for unattended tests: only the script plays. The real mouse, keyboard and controllers are not
     // read, and the mouse is not captured, so somebody can use the PC meanwhile.
@@ -674,6 +684,12 @@ namespace ps2x::input
             s_skipFrames = 2;
         }
 
+        if (IsKeyPressed(KEY_F4) && !scriptOnly())
+        {
+            const bool on = !g_twoPlayers.load(std::memory_order_relaxed);
+            g_twoPlayers.store(on, std::memory_order_relaxed);
+            std::printf("[input] F4: %s\n", on ? "two players, a controller is player 2" : "one player, every device");
+        }
         if (IsKeyPressed(KEY_F3))
         {
             const int invert = g_ps2xMouseInvertY.load(std::memory_order_relaxed) ? 0 : 1;
@@ -758,6 +774,17 @@ namespace ps2x::input
     }
 }
 
+static void writePad(uint8_t *data, const VirtualPad &pad)
+{
+    const uint16_t btns = static_cast<uint16_t>(~pad.pressed); // active-low on the wire
+    data[2] = static_cast<uint8_t>(btns & 0xFF);
+    data[3] = static_cast<uint8_t>(btns >> 8);
+    data[4] = pad.rx;
+    data[5] = pad.ry;
+    data[6] = pad.lx;
+    data[7] = pad.ly;
+}
+
 bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
@@ -765,7 +792,14 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 
     writeNeutral(data);
     if (port != 0)
+    {
+        VirtualPad second = g_secondPad;
+        if (port == 1 && secondPadScript().enabled())
+            secondPadScript().apply(second, gameContext() != GameContext::Menu);
+        if (port == 1)
+            writePad(data, second);
         return true;
+    }
 
     const Config &cfg = config();
 
@@ -779,13 +813,24 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
             pads[i] = readGamepad(i);
         significant[i] = connected[i] && padIsSignificant(pads[i], cfg.stickDetectThreshold);
     }
-    const int slot = g_padSelector.update(connected, significant);
-    const bool padUsable = g_padSelector.usable(); // connected and seen idle since (a stuck device reads neutral)
+    int slot = g_padSelector.update(connected, significant);
+    bool padUsable = g_padSelector.usable(); // connected and seen idle since (a stuck device reads neutral)
+    PlayerSlots players;
+    if (g_twoPlayers.load(std::memory_order_relaxed))
+    {
+        bool ready[PadSelector::kSlots] = {};
+        for (int i = 0; i < PadSelector::kSlots; ++i)
+            ready[i] = connected[i] && g_padSelector.ready(i);
+        players = splitControllers(ready);
+        padUsable = players.first >= 0;
+        slot = padUsable ? players.first : slot;
+    }
     // Without focus (Alt+Tab, minimised) the pad reads neutral, like the keyboard and mouse: it used to steer the game
     // behind another program, and a stick held while minimising stayed held. PS2X_PAD_BACKGROUND=1: as before.
     static const bool s_background = []() { const char *v = std::getenv("PS2X_PAD_BACKGROUND"); return v && v[0] == '1'; }();
     const bool padFocused = s_background || IsWindowFocused();
     const VirtualPad pad = padUsable && padFocused ? pads[slot] : VirtualPad{};
+    g_secondPad = players.second >= 0 && padFocused ? pads[players.second] : VirtualPad{};
     const bool locked = g_mouseLocked.load(std::memory_order_relaxed);
     const bool pcKeys = g_pcKeys.load(std::memory_order_relaxed);
     const GameContext ctx = gameContext();
@@ -864,12 +909,6 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
         merged.lx = static_cast<uint8_t>((ap >> 16) & 0xFFu);
         merged.ly = static_cast<uint8_t>(g_autopilotLy.load(std::memory_order_relaxed));
     }
-    const uint16_t btns = static_cast<uint16_t>(~merged.pressed); // active-low on the wire
-    data[2] = static_cast<uint8_t>(btns & 0xFF);
-    data[3] = static_cast<uint8_t>(btns >> 8);
-    data[4] = merged.rx;
-    data[5] = merged.ry;
-    data[6] = merged.lx;
-    data[7] = merged.ly;
+    writePad(data, merged);
     return true;
 }

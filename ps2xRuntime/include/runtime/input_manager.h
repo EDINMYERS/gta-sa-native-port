@@ -110,6 +110,8 @@ namespace ps2x::input
         int current() const { return m_current; }
         // False when the chosen slot is not connected or has not been idle yet (read it as a neutral pad).
         bool usable() const { return m_usable; }
+        // Connected at the last update and seen idle since.
+        bool ready(int slot) const { return m_seenIdle[slot]; }
 
     private:
         int m_current = 0;
@@ -117,6 +119,14 @@ namespace ps2x::input
         bool m_seenIdle[kSlots] = {};
         bool m_usable = false;
     };
+
+    // Two players (F4): which controller belongs to whom, -1 = none. With one controller it is player 2's, and player 1 has
+    // the keyboard and mouse; with more, the first is player 1's (next to the keyboard and mouse) and the second player 2's.
+    struct PlayerSlots
+    {
+        int first = -1, second = -1;
+    };
+    PlayerSlots splitControllers(const bool (&ready)[PadSelector::kSlots]);
 
     // Accumulates host-frame mouse motion (main thread) until the game's next pad read (game thread).
     class MouseAccumulator
