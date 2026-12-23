@@ -52,6 +52,9 @@ std::atomic<int> g_ps2xAntiAlias{[]() { const char *e = std::getenv("PS2X_AA"); 
 // How the picture is enlarged to the window: 0 = bilinear (default), 1 = FSR 1 (ps2_present_upscale.h). PS2X_UPSCALE sets
 // the start value; game glue may set it (PC-style Display option, 12-23).
 std::atomic<int> g_ps2xUpscale{[]() { const char *e = std::getenv("PS2X_UPSCALE"); return (e && e[0] == '1') ? 1 : 0; }()};
+// Wanted size of the window's picture area outside fullscreen, width << 16 | height; 0 (default) = leave the window alone.
+// Game glue sets it (PC-style Resolution option). The render loop follows a change once, so the player can still drag it.
+std::atomic<uint32_t> g_ps2xWindowSize{0};
 
 namespace
 {
@@ -3110,6 +3113,28 @@ void PS2Runtime::run()
                 ToggleBorderlessWindowed();
                 if (want) // raylib also makes it topmost, so Alt+Tab left the game in front of everything
                     ClearWindowState(FLAG_WINDOW_TOPMOST);
+            }
+            static uint32_t s_windowSize = 0u;
+            const uint32_t size = g_ps2xWindowSize.load(std::memory_order_relaxed);
+            if (!s_isFullscreen && size != s_windowSize)
+            {
+                s_windowSize = size;
+                const int monitor = GetCurrentMonitor();
+                // Room for the frame and the taskbar; a larger size is shrunk in its own shape.
+                const float roomX = static_cast<float>(GetMonitorWidth(monitor)) - 20.0f;
+                const float roomY = static_cast<float>(GetMonitorHeight(monitor)) - 90.0f;
+                const float w = static_cast<float>(size >> 16), h = static_cast<float>(size & 0xFFFFu);
+                if (w > 0.0f && h > 0.0f && roomX > 320.0f && roomY > 240.0f)
+                {
+                    const float fit = std::min({1.0f, roomX / w, roomY / h});
+                    const int width = static_cast<int>(w * fit + 0.5f), height = static_cast<int>(h * fit + 0.5f);
+                    if (IsWindowMaximized())
+                        RestoreWindow();
+                    SetWindowSize(width, height);
+                    const Vector2 corner = GetMonitorPosition(monitor);
+                    SetWindowPosition(static_cast<int>(corner.x) + (GetMonitorWidth(monitor) - width) / 2,
+                                      static_cast<int>(corner.y) + 30 + std::max(0, (GetMonitorHeight(monitor) - 90 - height) / 2));
+                }
             }
         }
         uint32_t presentWidth = FB_WIDTH;
