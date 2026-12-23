@@ -45,6 +45,13 @@ namespace ps2x::iop::detail
         [[nodiscard]] static bool readElfFromGuest(IopHost &host, uint32_t guestAddress, std::vector<uint8_t> &bytes);
         [[nodiscard]] static bool readElfFromIopRam(const IopMemory &memory, uint32_t iopAddress, std::vector<uint8_t> &bytes);
         [[nodiscard]] static IopImageLoadResult load(std::span<const uint8_t> image, IopMemory &memory);
+        // GTA San Andreas, CDSTREAM.IRX: cures a deadlock in the game's own sound code. One thread of IOPAUDIO (the
+        // loader) reads sound banks on channel 2 and also the music that another thread asks for on channel 3, and each
+        // side locks the drive for its channel. If the music locks it just after the loader looked for music requests,
+        // the loader's own lock is refused ("Channel 3 is already locked") and its read waits for channel 3, which waits
+        // for the loader: nothing is read any more and the game shows "Error reading the disc". With the fix the loader
+        // takes the lock over; the music gets its turn right after. Returns true if the module was found and changed.
+        static bool fixStreamLockDeadlock(IopMemory &memory, uint32_t base, uint32_t size);
         // Lays out the (argc, argv) a module entry receives, as loadcore does: argv[0] is the module
         // name, then each NUL-terminated string of the SIF argument block, then a NULL terminator.
         // The block is meant to be copied to IOP address `base`; argv pointers are absolute.

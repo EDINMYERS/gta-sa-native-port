@@ -945,6 +945,9 @@ namespace ps2x::iop::detail
             if (!loaded.relocationsComplete)
                 log(LogLevel::Warning, "[IOP] one or more IRX relocations were unsupported");
             imports.forgetDecodedStubs();
+            const char *lockFix = std::getenv("PS2X_IOP_STREAM_LOCK_FIX"); // 0 = off
+            if (!(lockFix && lockFix[0] == '0') && IopModuleLoader::fixStreamLockDeadlock(memory, loaded.base, loaded.size))
+                log(LogLevel::Info, "[IOP] cdstream: the sound loader takes the drive lock over (deadlock fix)");
 
             Module module;
             module.id = nextModuleId++;

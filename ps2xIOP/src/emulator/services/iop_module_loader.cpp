@@ -589,6 +589,42 @@ namespace ps2x::iop::detail
         return result;
     }
 
+    bool IopModuleLoader::fixStreamLockDeadlock(IopMemory &memory, uint32_t base, uint32_t size)
+    {
+        constexpr uint32_t kExportMagic = 0x41C00000u;
+        constexpr uint32_t kLockOrdinal = 9u;
+        constexpr uint32_t kNameLow = 0x74736463u;  // "cdst"
+        constexpr uint32_t kNameHigh = 0x6D616572u; // "ream"
+        for (uint32_t table = base; table + 20u + (kLockOrdinal + 1u) * 4u <= base + size; table += 4u)
+        {
+            if (memory.read32(table) != kExportMagic || memory.read32(table + 12u) != kNameLow ||
+                memory.read32(table + 16u) != kNameHigh)
+                continue;
+            const uint32_t lock = memory.read32(table + 20u + kLockOrdinal * 4u);
+            if (lock < base || lock + 0x44u > base + size)
+                return false;
+            const auto word = [&](uint32_t offset)
+            { return memory.read32(lock + offset); };
+            // lock(channel, 1): "if (owner == -1) owner = channel; else print(already locked, owner);"
+            const bool known = word(0x1Cu) == 0x10A30006u &&                 // beq a1, v1 (-1), take
+                               word(0x20u) == 0u &&                          // nop
+                               (word(0x24u) & 0xFFFF0000u) == 0x3C040000u && // lui a0, text
+                               (word(0x28u) >> 26u) == 3u &&                 // jal print
+                               (word(0x2Cu) & 0xFFFF0000u) == 0x24840000u && // addiu a0, text
+                               word(0x30u) == 0x10000020u &&                 // b end
+                               word(0x3Cu) == 0x1000001Du &&                 // take: b end
+                               (word(0x40u) & 0xFFFF0000u) == 0xAC240000u;   // sw a0, owner
+            if (!known)
+                return false;
+            memory.write32(lock + 0x20u, 0x24030002u); // addiu v1, zero, 2 (delay slot)
+            memory.write32(lock + 0x24u, 0x10830004u); // beq a0, v1, take
+            memory.write32(lock + 0x28u, 0u);
+            memory.write32(lock + 0x2Cu, 0u);
+            return true;
+        }
+        return false;
+    }
+
     std::vector<uint8_t> IopModuleLoader::buildStartArguments(std::string_view moduleName,
                                                               std::span<const uint8_t> arguments,
                                                               uint32_t base,

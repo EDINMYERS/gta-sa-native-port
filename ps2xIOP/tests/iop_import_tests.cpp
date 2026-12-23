@@ -714,6 +714,56 @@ namespace
         return expect(cpu.gpr[7] == 0x44332211u, "an lwl/lwr pair should load the unaligned word");
     }
 
+    // The drive lock of GTA San Andreas' CDSTREAM.IRX (our own words, same shape): the sound loader (channel 2) must get the
+    // lock while the music (channel 3) holds it, because the music waits for the loader. Nobody else may take it over.
+    bool testStreamLockDeadlockFix()
+    {
+        constexpr uint32_t kBase = 0x1000u, kOwner = 0x3000u, kReturn = 0x5000u;
+        IopMemory memory;
+        IopCpuCore core(memory);
+        const uint32_t lock[] = {
+            0x27BDFFE8u, 0xAFBF0014u, // addiu sp, -24; sw ra, 20(sp)
+            0x10A0000Eu, 0x00000000u, // beq a1, zero, unlock
+            0x3C010000u, 0x8C253000u, // a1 = owner
+            0x2403FFFFu,              // v1 = -1
+            0x10A30006u, 0x00000000u, // beq a1, v1, take
+            0x3C040000u, 0x0C000600u, 0x24840100u, // print(text)
+            0x10000020u, 0x00000000u, // b end
+            0x3C010000u, 0x1000001Du, 0xAC243000u, // take: owner = a0; b end
+        };
+        const uint32_t end[] = {0x8FBF0014u, 0u, 0x03E00008u, 0x27BD0018u}; // lw ra; nop; jr ra; addiu sp, 24
+        const uint32_t print[] = {0x03E00008u, 0x00000000u};
+        const uint32_t table[] = {kExportMagic, 0u, 0x101u, 0x74736463u, 0x6D616572u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, kBase, 0u};
+        (void)memory.writeRam(kBase, lock, sizeof(lock));
+        (void)memory.writeRam(kBase + 0xB4u, end, sizeof(end));
+        (void)memory.writeRam(0x1800u, print, sizeof(print));
+        (void)memory.writeRam(0x1200u, table, sizeof(table));
+        const auto ownerAfter = [&](uint32_t owner, uint32_t channel)
+        {
+            memory.write32(kOwner, owner);
+            IopCpuState cpu{};
+            cpu.pc = kBase;
+            cpu.gpr[4] = channel;
+            cpu.gpr[5] = 1u;
+            cpu.gpr[29] = 0x8000u;
+            cpu.gpr[31] = kReturn;
+            for (int i = 0; i < 60 && cpu.pc != kReturn; ++i)
+                (void)core.executeInstruction(cpu);
+            return cpu.pc == kReturn && cpu.gpr[29] == 0x8000u ? memory.read32(kOwner) : 0xBADu;
+        };
+        if (!expect(ownerAfter(3u, 2u) == 3u && ownerAfter(0xFFFFFFFFu, 3u) == 3u, "the test's lock should behave like the game's"))
+            return false;
+        if (!expect(IopModuleLoader::fixStreamLockDeadlock(memory, kBase, 0x300u), "the lock should be found through the export table"))
+            return false;
+        if (!expect(ownerAfter(3u, 2u) == 2u, "the loader should take the lock over from the music") ||
+            !expect(ownerAfter(2u, 3u) == 2u, "the music should not take the lock from the loader") ||
+            !expect(ownerAfter(0xFFFFFFFFu, 3u) == 3u && ownerAfter(0xFFFFFFFFu, 2u) == 2u, "a free lock should go to whoever asks"))
+            return false;
+        return expect(!IopModuleLoader::fixStreamLockDeadlock(memory, kBase, 0x300u) &&
+                          !IopModuleLoader::fixStreamLockDeadlock(memory, 0x9000u, 0x300u),
+                      "other code should be left alone");
+    }
+
     // IOP pad drivers (and sio2d's memory card path) expect a controller in port 1 to answer on SIO2.
     bool testSio2DualShock2()
     {
@@ -989,6 +1039,7 @@ int main()
         !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
+        !testStreamLockDeadlockFix() ||
         !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testKprintfAndFormatterEdgeCases() ||
         !testLookCtypeTableClassifiesCharacters())
