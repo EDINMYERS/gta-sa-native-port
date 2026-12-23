@@ -91,6 +91,37 @@ namespace
         EXPECT_EQ(mouseToStick(-1000.0f, 1.0f / 60.0f, 3.0f), 0);
     }
 
+    void mouse_look()
+    {
+        MouseLook look;
+        float dx = 9.0f, dy = 9.0f;
+        EXPECT_EQ(look.active(1000), false);
+
+        // Motion from before the camera ran is dropped.
+        look.add(50.0f, 50.0f);
+        EXPECT_EQ(look.take(1000, dx, dy), false);
+        EXPECT_EQ(dx, 0.0f);
+        EXPECT_EQ(dy, 0.0f);
+        EXPECT_EQ(look.active(1000), true);
+
+        // All host frames since the last take, once, with no maximum.
+        look.add(300.0f, -5.0f);
+        look.add(400.0f, -5.0f);
+        EXPECT_EQ(look.take(1033, dx, dy), true);
+        EXPECT_EQ(dx, 700.0f);
+        EXPECT_EQ(dy, -10.0f);
+        EXPECT_EQ(look.take(1033, dx, dy), false);
+        EXPECT_EQ(dx, 0.0f);
+
+        // The camera stopped (menu): the stick path takes over, and the motion made meanwhile is dropped.
+        look.add(80.0f, 0.0f);
+        EXPECT_EQ(look.active(1033 + MouseLook::kIdleMs), false);
+        EXPECT_EQ(look.take(1033 + MouseLook::kIdleMs, dx, dy), false);
+        look.add(3.0f, 0.0f);
+        look.reset();
+        EXPECT_EQ(look.take(1300, dx, dy), false);
+    }
+
     void mouse_accumulator()
     {
         Config cfg;
@@ -160,6 +191,73 @@ namespace
         EXPECT_EQ(t.active() == Device::Pad, true);
     }
 
+    void pad_selector_slots()
+    {
+        PadSelector s;
+        const bool none[4] = {};
+        const bool only1[4] = {false, true, false, false};
+        const bool both[4] = {true, true, false, false};
+        const bool sig0[4] = {true, false, false, false};
+        const bool sig1[4] = {false, true, false, false};
+        const bool sigBoth[4] = {true, true, false, false};
+        EXPECT_EQ(s.update(none, none), 0);
+        // Plugged in mid-game in the second slot: used at once, no button press needed.
+        EXPECT_EQ(s.update(only1, none), 1);
+        // An idle device in the first slot does not take the pad away.
+        EXPECT_EQ(s.update(both, sig1), 1);
+        EXPECT_EQ(s.update(both, none), 1);
+        // The other controller is picked up: it takes over, and keeps the pad while idle.
+        EXPECT_EQ(s.update(both, sig0), 0);
+        EXPECT_EQ(s.update(both, none), 0);
+        // The same press on both slots at once (a pad and its virtual copy): stay.
+        EXPECT_EQ(s.update(both, sigBoth), 0);
+        // Unplugged: fall back to the one still connected.
+        EXPECT_EQ(s.update(only1, none), 1);
+    }
+
+    void pad_selector_stuck_device()
+    {
+        PadSelector s;
+        const bool both[4] = {true, true, false, false};
+        const bool stuck0[4] = {true, false, false, false};
+        const bool stuck0real1[4] = {true, true, false, false};
+        // Slot 0 has never been idle: it is ignored from the start and the real controller has the pad.
+        EXPECT_EQ(s.update(both, stuck0), 1);
+        EXPECT_EQ(s.usable(), true);
+        EXPECT_EQ(s.update(both, stuck0real1), 1);
+        EXPECT_EQ(s.update(both, stuck0), 1);
+        EXPECT_EQ(s.update(both, stuck0real1), 1);
+        // Only the stuck device left: it is not used (neutral pad, the keyboard stays the active device).
+        const bool only0[4] = {true, false, false, false};
+        s.update(only0, stuck0);
+        EXPECT_EQ(s.usable(), false);
+        // Once it goes quiet it is a normal controller.
+        const bool none[4] = {};
+        EXPECT_EQ(s.update(only0, none), 0);
+        EXPECT_EQ(s.usable(), true);
+    }
+
+    void pad_selector_held_input_keeps_pad()
+    {
+        PadSelector s;
+        const bool both[4] = {true, true, false, false};
+        const bool none[4] = {};
+        const bool sig1[4] = {false, true, false, false};
+        const bool sigBoth[4] = {true, true, false, false};
+        const bool sig0[4] = {true, false, false, false};
+        EXPECT_EQ(s.update(both, none), 0);
+        EXPECT_EQ(s.update(both, sig1), 1);
+        // Slot 1 holds the accelerator; a bump on slot 0 does not take the pad.
+        EXPECT_EQ(s.update(both, sigBoth), 1);
+        EXPECT_EQ(s.update(both, sig1), 1);
+        // Slot 1 released while slot 0 is still held: no new press, so slot 1 keeps it.
+        EXPECT_EQ(s.update(both, sigBoth), 1);
+        EXPECT_EQ(s.update(both, sig0), 1);
+        // A fresh press on slot 0 while slot 1 is idle takes over.
+        EXPECT_EQ(s.update(both, none), 1);
+        EXPECT_EQ(s.update(both, sig0), 0);
+    }
+
     struct TestCase
     {
         const char *name;
@@ -173,9 +271,13 @@ namespace
         {"pad_significance", pad_significance},
         {"mouse_to_stick", mouse_to_stick},
         {"mouse_accumulator", mouse_accumulator},
+        {"mouse_look", mouse_look},
         {"tracker_switch", tracker_switch},
         {"tracker_hysteresis", tracker_hysteresis},
         {"tracker_no_flap_when_both_active", tracker_no_flap_when_both_active},
+        {"pad_selector_slots", pad_selector_slots},
+        {"pad_selector_stuck_device", pad_selector_stuck_device},
+        {"pad_selector_held_input_keeps_pad", pad_selector_held_input_keeps_pad},
     };
 }
 

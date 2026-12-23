@@ -282,7 +282,28 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
-    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // Called at every guest function call and loop end: counts the cycles and says whether the guest has to return to the
+    // scheduler. Usually only the compares here run; the hardware behind it (IPU, timers, IOP) gets the time in portions
+    // of kCheckpointBatchCycles, so a timer it reads can be that much behind (under 1 microsecond).
+    // A raised flag, a due event and the end of the time slice are still seen at once.
+    static constexpr uint32_t kCheckpointBatchCycles = 256u;
+    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
+    {
+        const uint32_t batched = m_batchedCycles + cycles;
+        const uint64_t eeCycle = m_eeCycle + cycles;
+        if (batched < m_batchLimit && cycles != 0u && eeCycle < m_sliceEndCycle &&
+            !m_checkpointPending.load(std::memory_order_acquire) && !m_stopRequested.load(std::memory_order_acquire))
+        {
+            const uint64_t deadline = m_nextDeadlineCycle.load(std::memory_order_acquire);
+            if (deadline == 0u || eeCycle < deadline)
+            {
+                m_batchedCycles = batched;
+                m_eeCycle = eeCycle;
+                return false;
+            }
+        }
+        return checkpointDueSlow(cycles);
+    }
     // Advances EE time and runs the IOP up to it immediately.
     void accountCycles(uint32_t cycles) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
@@ -389,6 +410,7 @@ private:
 
     void assertExecutor() const;
     void advanceGuestCycles(uint32_t cycles) noexcept;
+    bool checkpointDueSlow(uint32_t cycles) noexcept;
     void flushIopCycles() noexcept;
     [[nodiscard]] int allocateThreadId();
     GuestThread &acquireInvocationThread();
@@ -448,6 +470,8 @@ private:
     bool m_dmacDrainPending = false; // IPU output finished draining: run queued DMAC handlers at the checkpoint
     uint64_t m_eeCycle = 0;
     uint64_t m_iopPendingEeCycles = 0;
+    uint32_t m_batchedCycles = 0; // already in m_eeCycle, not yet given to the IPU, the timers and the IOP
+    uint32_t m_batchLimit = 0;    // kCheckpointBatchCycles; 0 = every check takes the long way (diagnostics)
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};

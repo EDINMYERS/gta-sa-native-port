@@ -5,7 +5,6 @@
 
 #include <array>
 #include <atomic>
-#include <cfenv>
 #include <cstdio>
 #include <mutex>
 
@@ -16,7 +15,7 @@ namespace hle
     namespace
     {
         std::atomic<int> g_override{-1};
-        std::atomic<uint64_t> g_runs{0}, g_partial{0}, g_declined{0}, g_rolledBack{0};
+        std::atomic<uint64_t> g_runs{0}, g_partial{0}, g_declined{0}, g_rolledBack{0}, g_retried{0};
 
         bool envEnabled()
         {
@@ -48,14 +47,20 @@ namespace hle
             {"worldA", 0x2648u, 0x429670de61cf32f1ull, {0x0000u, 0x2468u, ~0u, ~0u}, &runWorldA},
             // RenderWare PS2 skinned pipeline (GTA SA peds/characters: 4-bone matrix blend, lights, cull/clip,
             // projection). Two variants loaded by the game share [0, 0x3110). pc 0: MSCAL, 0x2f38: MSCNT.
-            {"skin", 0x3110u, 0x0be158e9500054e5ull, {0x2f38u, ~0u, ~0u, ~0u}, &runSkin},
+            {"skin", 0x3110u, 0x0be158e9500054e5ull, {0x0000u, 0x2f38u, ~0u, ~0u}, &runSkin},
             // RenderWare PS2 day/night building pipeline (GTA SA buildings with two prelight colours blended by
             // 974: decompression, strip cull, projection). Several variants share [0, 0x27c8) (they differ in the
             // clipper's output routine). pc 0: MSCAL, 0x25e8: MSCNT.
             {"buildingDN", 0x27c8u, 0xea80a4f8dc5e4b4cull, {0x0000u, 0x25e8u, ~0u, ~0u}, &runBuildingDN},
             // RenderWare PS2 lit pipeline with a per-material extra pass chosen from 969.w (GTA SA gameplay, probably
             // vehicles: decompression, light list, projection). pc 0: MSCAL, 0x2c98: MSCNT.
+            // The first entry also knows the extra passes (0x2f18 - 0x38d0); it must come before the shorter region.
+            {"litFX+passes", 0x38d0u, 0xd175396864fab3b5ull, {0x0000u, 0x2c98u, ~0u, ~0u}, &runLitFXPasses},
             {"litFX", 0x2f18u, 0xe58bc1a9f982740cull, {0x0000u, 0x2c98u, ~0u, ~0u}, &runLitFX},
+            // The same lit pipeline without extra passes (other buffers, one output). pc 0: MSCAL, 0x29d0: MSCNT.
+            {"lit", 0x29e0u, 0x83dec4adf9ea31d1ull, {0x0000u, 0x29d0u, ~0u, ~0u}, &runLitPlain},
+            // Points to rotated quads (GTA SA gameplay, 2D-projected sprites). pc 0: MSCAL, 0x3c8: MSCNT.
+            {"sprites", 0x3d8u, 0x46007d73c954ff2eull, {0x0000u, 0x03c8u, ~0u, ~0u}, &runSprites},
         };
 
         struct CacheEntry
@@ -78,6 +83,52 @@ namespace hle
             }
             return mask;
         }
+
+        // Hash of the whole micro memory, four independent lanes: about 0.6 us for 16 KiB. hash64 over every program's
+        // region takes about 5 us, and the game uploads microcode many times a frame.
+        uint64_t codeKey(const uint8_t *code, uint32_t codeSize)
+        {
+            constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+            uint64_t h[4] = {codeSize, 0x87C37B91114253D5ull, 0x4CF5AD432745937Full, 0xC2B2AE3D27D4EB4Full};
+            const auto mix = [](uint64_t v, uint64_t w)
+            {
+                v = (v ^ w) * kMul;
+                return (v << 29) | (v >> 35);
+            };
+            uint32_t i = 0;
+            for (; i + 32u <= codeSize; i += 32u)
+            {
+                uint64_t w[4];
+                std::memcpy(w, code + i, 32);
+                h[0] = mix(h[0], w[0]);
+                h[1] = mix(h[1], w[1]);
+                h[2] = mix(h[2], w[2]);
+                h[3] = mix(h[3], w[3]);
+            }
+            for (; i < codeSize; ++i)
+                h[0] = mix(h[0], code[i]);
+            return mix(mix(mix(h[0], h[1]), h[2]), h[3]);
+        }
+
+        // Programs of a microcode seen before on this thread, by codeKey.
+        int knownPrograms(const uint8_t *code, uint32_t codeSize)
+        {
+            struct Known
+            {
+                uint64_t key;
+                int mask;
+            };
+            thread_local std::vector<Known> known;
+            const uint64_t key = codeKey(code, codeSize);
+            for (const Known &k : known)
+                if (k.key == key)
+                    return k.mask;
+            const int mask = matchPrograms(code, codeSize);
+            if (known.size() >= 512u)
+                known.clear();
+            known.push_back({key, mask});
+            return mask;
+        }
     }
 
     void setOverride(int value) { g_override.store(value, std::memory_order_relaxed); }
@@ -97,6 +148,7 @@ namespace hle
         s.partial = g_partial.load(std::memory_order_relaxed);
         s.declined = g_declined.load(std::memory_order_relaxed);
         s.rolledBack = g_rolledBack.load(std::memory_order_relaxed);
+        s.retried = g_retried.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -106,6 +158,7 @@ namespace hle
         g_partial.store(0);
         g_declined.store(0);
         g_rolledBack.store(0);
+        g_retried.store(0);
     }
 
     std::vector<std::string> programNames()
@@ -132,7 +185,7 @@ namespace hle
             mask = t_cache.programMask;
         else
         {
-            mask = matchPrograms(code, codeSize);
+            mask = knownPrograms(code, codeSize);
             if (generation != 0u)
                 t_cache = {code, generation, codeSize, mask};
         }
@@ -156,12 +209,25 @@ namespace hle
             kicks.clear();
             const VU1State saved = state;
             dataBackup.assign(data, data + dataSize);
+            static const bool bulk = kHostVuMode && []() { const char *v = std::getenv("PS2X_VU1_HLE_BULK"); return !(v && v[0] == '0'); }();
             Ctx ctx{state, data, dataSize, kicks};
-            const int previousRounding = std::fegetround();
-            std::fesetround(FE_TOWARDZERO);
-            const Result r = p.run(ctx, state.pc, false);
-            if (previousRounding != -1)
-                std::fesetround(previousRounding);
+            Result r;
+            {
+                const RunMode mode;
+                ctx.bulk = bulk;
+                r = p.run(ctx, state.pc, false);
+                if (ctx.bulkFailed)
+                {
+                    g_retried.fetch_add(1u, std::memory_order_relaxed);
+                    state = saved;
+                    std::memcpy(data, dataBackup.data(), dataSize);
+                    kicks.clear();
+                    ctx.bulk = ctx.bulkFailed = false;
+                    ctx.cycles = 0;
+                    ctx.stickyOr = 0;
+                    r = p.run(ctx, state.pc, false);
+                }
+            }
             if ((r == Result::Done || r == Result::Continue) && ctx.cycles <= maxCycles)
             {
                 size_t o = 0;

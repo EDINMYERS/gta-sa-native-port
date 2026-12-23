@@ -22,8 +22,8 @@ namespace ps2x::input::pckeys
             {PageDown, btn::Cross, NoStick}, {Z, btn::Cross, NoStick},  // PED_SNIPER_ZOOM_OUT: PgDn, [Z], wheel down
             {Enter, btn::Triangle, NoStick}, {F, btn::Triangle, NoStick}, // VEHICLE_ENTER_EXIT: Enter, [F]
             {V, btn::Select, NoStick}, {Home, btn::Select, NoStick},  // CAMERA_CHANGE_VIEW_ALL_SITUATIONS: V, [Home]
-            {LShift, btn::Square, NoStick}, {RCtrl, btn::Square, NoStick}, // PED_JUMPING: LShift, [RCtrl]
-            {Space, btn::Cross, NoStick},                             // PED_SPRINT: Space
+            {Space, btn::Square, NoStick}, {RCtrl, btn::Square, NoStick}, // PED_JUMPING: Space, [RCtrl] (PC default: LShift; swapped with sprint for the owner, 12-23)
+            {LShift, btn::Cross, NoStick},                             // PED_SPRINT: LShift (PC default: Space)
             {Kp1, btn::R3, NoStick}, {MouseMiddle, btn::R3, NoStick}, // PED_LOOKBEHIND: Num 1, MMB
             {C, btn::L3, NoStick},                                    // PED_DUCK: C
             {Tab, btn::L1, NoStick},                                  // PED_ANSWER_PHONE (action): Tab

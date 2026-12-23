@@ -146,6 +146,8 @@ namespace
                 }
                 loadedHash = r.header.codeHash;
             }
+            // Records need not follow each other (PS2X_VU1_CAPTURE_EVERY): drop what the last one left in the pipelines.
+            vu->reset();
             std::memcpy(mem.getVU1Data(), r.data.data(), std::min<size_t>(r.data.size(), PS2_VU1_DATA_SIZE));
             std::memcpy(&vu->state(), r.state.data(), sizeof(VU1State));
             gifOut.clear();

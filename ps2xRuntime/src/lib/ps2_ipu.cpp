@@ -1,8 +1,11 @@
 #include "runtime/ps2_ipu.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <iterator>
 
@@ -10,6 +13,72 @@
 #define PS2X_IPU_SSE2 1
 #include <emmintrin.h>
 #endif
+
+namespace
+{
+    // Debug aid: PS2X_IPU_TRACE=1 keeps the last 256 completed IPU commands and, for the first few commands that
+    // end with ECD set, prints them with the stream bits that follow. Kept here, not in ps2_ipu.h, because that
+    // header reaches the precompiled header of every generated function.
+    struct IpuTraceRecord
+    {
+        uint64_t sequence = 0;
+        uint8_t kind = 0; // 0 command, 1 DMA pull (a=MADR before, b=quadwords, c=QWC after), 2 DMA start (a=MADR, b=QWC, c=TADR), 3 CTRL write (a=value)
+        uint32_t a = 0;
+        uint32_t b = 0;
+        uint32_t c = 0;
+        uint32_t cmd = 0;
+        uint32_t ctrl = 0;
+        uint32_t bitPosBefore = 0;
+        uint32_t bitPosAfter = 0;
+        uint32_t fifoBytes = 0;
+        uint32_t data = 0;
+        uint64_t streamBit = 0; // input bits pulled since reset, minus those still unread
+        bool error = false;
+        bool startCode = false;
+    };
+
+    struct IpuTrace
+    {
+        bool enabled = false;
+        uint64_t sequence = 0;
+        uint64_t pulledBytes = 0;
+        int dumps = 0;
+        std::array<IpuTraceRecord, 256> ring{};
+    };
+
+    IpuTrace &ipuTrace()
+    {
+        static IpuTrace trace = []
+        {
+            IpuTrace t;
+            t.enabled = std::getenv("PS2X_IPU_TRACE") != nullptr;
+            return t;
+        }();
+        return trace;
+    }
+
+    const char *ipuCommandName(uint32_t cmd)
+    {
+        static const char *const kNames[16] = {"BCLR", "IDEC", "BDEC", "VDEC", "FDEC", "SETIQ", "SETVQ", "CSC",
+                                               "PACK", "SETTH", "?A", "?B", "?C", "?D", "?E", "?F"};
+        return kNames[(cmd >> 28) & 0xFu];
+    }
+}
+
+// Called from the toIPU DMA code in ps2_memory.cpp (declared there) to interleave DMA events with IPU commands.
+void ps2IpuTraceNote(int kind, uint32_t a, uint32_t b, uint32_t c)
+{
+    IpuTrace &trace = ipuTrace();
+    if (!trace.enabled)
+        return;
+    IpuTraceRecord &record = trace.ring[trace.sequence % trace.ring.size()];
+    record = IpuTraceRecord{};
+    record.sequence = trace.sequence++;
+    record.kind = static_cast<uint8_t>(kind);
+    record.a = a;
+    record.b = b;
+    record.c = c;
+}
 
 namespace
 {
@@ -516,20 +585,23 @@ uint32_t Ps2Ipu::readRegister(uint32_t address) const
     {
         // BSTOP shows the next 32 bits without consuming them; reads must not disturb the stream.
         Ps2Ipu &self = const_cast<Ps2Ipu &>(*this);
-        const Snapshot state = self.snapshot();
-        uint32_t value = 0;
-        try
+        if (self.ensureBits(32u))
+            return self.peekBits(32u);
+        // Fewer than 32 bits have arrived: those come first, the rest reads 0, and BUSY (below) says so.
+        uint32_t value = 0u;
+        for (uint32_t bit = 0u; bit < 32u; ++bit)
         {
-            value = self.peekBits(32);
+            const size_t position = static_cast<size_t>(m_bitPos) + bit;
+            const uint32_t next = position < m_fifo.size() * 8u ? (m_fifo[position / 8u] >> (7u - position % 8u)) & 1u : 0u;
+            value = (value << 1u) | next;
         }
-        catch (const NeedInput &)
-        {
-        }
-        self.restore(state);
         return value;
     }
     case kRegTop + 4u:
-        return busy() ? kCtrlBusy : 0u;
+        // Also BUSY while fewer than 32 bits are there. libmpeg then takes only the 32 - (BP & 31) bits left in the last
+        // word. Without the flag it took 32 zero bits for "end of slice" when the first packet of a movie ran out, and
+        // skipped the rest of that macroblock row: a green bar for half a second at the start of each movie (GTA SA).
+        return busy() || !const_cast<Ps2Ipu &>(*this).ensureBits(32u) ? kCtrlBusy : 0u;
     default:
         return 0u;
     }
@@ -546,6 +618,7 @@ void Ps2Ipu::writeRegister(uint32_t address, uint32_t value)
         runCommand();
         break;
     case kRegCtrl:
+        ps2IpuTraceNote(3, value, 0u, 0u);
         if ((value & kCtrlRst) != 0u)
         {
             const std::array<uint8_t, 64> intra = m_intraMatrix;
@@ -658,9 +731,65 @@ void Ps2Ipu::restore(const Snapshot &state)
 void Ps2Ipu::runCommand()
 {
     const Snapshot state = snapshot();
+    IpuTrace &trace = ipuTrace();
+    const uint32_t bitPosBefore = m_bitPos;
+    const uint32_t fifoBefore = static_cast<uint32_t>(m_fifo.size());
     try
     {
         executeCommand();
+        if (trace.enabled)
+        {
+            IpuTraceRecord &record = trace.ring[trace.sequence % trace.ring.size()];
+            record = IpuTraceRecord{};
+            record.sequence = trace.sequence++;
+            record.cmd = m_cmd;
+            record.ctrl = m_ctrl;
+            record.bitPosBefore = bitPosBefore;
+            record.bitPosAfter = m_bitPos;
+            record.fifoBytes = fifoBefore;
+            record.data = m_cmdData;
+            record.streamBit = trace.pulledBytes * 8u - (static_cast<uint64_t>(m_fifo.size()) * 8u - m_bitPos);
+            record.error = m_commandError;
+            record.startCode = m_startCodeSeen;
+            if (m_commandError && trace.dumps < 6)
+            {
+                ++trace.dumps;
+                std::cerr << "[ipu-trace] ECD after " << ipuCommandName(m_cmd) << " #" << record.sequence
+                          << "; last commands (oldest first):" << std::endl;
+                const uint64_t first = trace.sequence > trace.ring.size() ? trace.sequence - trace.ring.size() : 0u;
+                for (uint64_t s = first; s < trace.sequence; ++s)
+                {
+                    const IpuTraceRecord &r = trace.ring[s % trace.ring.size()];
+                    if (r.kind != 0u)
+                    {
+                        static const char *const kKinds[4] = {"cmd", "DMA-pull", "DMA-start", "CTRL"};
+                        std::cerr << "  #" << std::dec << r.sequence << ' ' << kKinds[r.kind & 3u] << std::hex
+                                  << " a=0x" << r.a << " b=0x" << r.b << " c=0x" << r.c << std::dec << std::endl;
+                        continue;
+                    }
+                    std::cerr << "  #" << std::dec << r.sequence << ' ' << std::setw(5) << ipuCommandName(r.cmd)
+                              << " cmd=0x" << std::hex << std::setw(8) << std::setfill('0') << r.cmd
+                              << " pct=" << ((r.ctrl >> 24) & 7u) << " bp=" << std::dec << std::setfill(' ')
+                              << r.bitPosBefore << "->" << r.bitPosAfter << " fifo=" << r.fifoBytes
+                              << " data=0x" << std::hex << r.data << std::dec << " stream=" << r.streamBit
+                              << (r.error ? " ECD" : "") << (r.startCode ? " SCD" : "") << std::endl;
+                }
+                const Snapshot here = snapshot();
+                try
+                {
+                    const uint32_t hi = peekBits(32);
+                    skipBits(32);
+                    const uint32_t lo = peekBits(32);
+                    std::cerr << "  next 64 bits: " << std::hex << std::setw(8) << std::setfill('0') << hi << ' '
+                              << std::setw(8) << lo << std::dec << std::setfill(' ') << std::endl;
+                }
+                catch (const NeedInput &)
+                {
+                    std::cerr << "  next 64 bits: (not yet in the FIFO)" << std::endl;
+                }
+                restore(here);
+            }
+        }
         m_pending = false;
         m_busy = false;
         discardConsumed();
@@ -749,6 +878,7 @@ void Ps2Ipu::refill()
     const size_t wantQuadwords = (kFifoBytes - liveFifoBytes()) / 16u;
     uint8_t buffer[kFifoBytes];
     const size_t got = m_inputSource(buffer, wantQuadwords);
+    ipuTrace().pulledBytes += got * 16u;
     m_fifo.insert(m_fifo.end(), buffer, buffer + got * 16u);
 }
 

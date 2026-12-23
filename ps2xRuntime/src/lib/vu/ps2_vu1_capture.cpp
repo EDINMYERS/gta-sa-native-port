@@ -2,6 +2,7 @@
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_memory.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -70,6 +71,7 @@ namespace
         std::FILE *file = nullptr;
         uint32_t maxRecords = 2000u;
         uint32_t skip = 0u;
+        uint32_t every = 1; // PS2X_VU1_CAPTURE_EVERY=N: record one run in N, so a capture spans a whole play session
         uint64_t seen = 0u;
         uint32_t written = 0u;
         std::unordered_set<uint64_t> codeHashes;
@@ -118,6 +120,7 @@ namespace
         }
         c.maxRecords = envU32("PS2X_VU1_CAPTURE_MAX", 2000u);
         c.skip = envU32("PS2X_VU1_CAPTURE_SKIP", 0u);
+        c.every = std::max(1u, envU32("PS2X_VU1_CAPTURE_EVERY", 1u));
         c.enabled = true;
         std::fprintf(stderr, "[vu1capture] writing up to %u VU1 runs (skipping %u) to %s\n", c.maxRecords, c.skip,
                      c.dir.string().c_str());
@@ -144,7 +147,7 @@ bool ps2vu::capture::begin(uint32_t kind, const VU1State &state, const uint8_t *
     if (!c.enabled || c.active)
         return false;
     const uint64_t index = c.seen++;
-    if (index < c.skip)
+    if (index < c.skip || (index - c.skip) % c.every != 0u)
         return false;
     if (c.written >= c.maxRecords)
     {

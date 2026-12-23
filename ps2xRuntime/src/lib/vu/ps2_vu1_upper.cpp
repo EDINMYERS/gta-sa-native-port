@@ -46,6 +46,12 @@ void VU1Interpreter::execUpper(uint32_t instr)
     const float q = normalizeOperand(m_state.q);
     const float i = normalizeOperand(m_state.i);
     float result[4];
+    // MAX / MINI compare raw bits (see ps2_vu1_detail.h); the cleaned values are only for A/B.
+    const float *rawVs = g_vuMaxMinRaw ? m_state.vf[fs] : vs;
+    const float *rawVt = g_vuMaxMinRaw ? m_state.vf[ft] : vt;
+    const float rawI = g_vuMaxMinRaw ? m_state.i : i;
+    auto vmaxf = [](float a, float b) { return g_vuMaxMinRaw ? vuMaxRaw(a, b) : ((a > b) ? a : b); };
+    auto vminf = [](float a, float b) { return g_vuMaxMinRaw ? vuMinRaw(a, b) : ((a < b) ? a : b); };
 
     // Upper opcode decoding (bits 5:0 of upper word)
     switch (op)
@@ -99,9 +105,8 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x12:
     case 0x13: // MAXbc
     {
-        float bc = broadcast(vt, op & 3);
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] > bc) ? vs[c] : bc;
+            result[c] = vmaxf(rawVs[c], rawVt[op & 3]);
         applyDest(vd, result, dest);
         return;
     }
@@ -110,9 +115,8 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x16:
     case 0x17: // MINIbc
     {
-        float bc = broadcast(vt, op & 3);
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] < bc) ? vs[c] : bc;
+            result[c] = vminf(rawVs[c], rawVt[op & 3]);
         applyDest(vd, result, dest);
         return;
     }
@@ -134,7 +138,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x1D: // MAXi
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] > i) ? vs[c] : i;
+            result[c] = vmaxf(rawVs[c], rawI);
         applyDest(vd, result, dest);
         return;
     case 0x1E: // MULi
@@ -144,7 +148,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x1F: // MINIi
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] < i) ? vs[c] : i;
+            result[c] = vminf(rawVs[c], rawI);
         applyDest(vd, result, dest);
         return;
     case 0x20: // ADDq
@@ -204,7 +208,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x2B: // MAX
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] > vt[c]) ? vs[c] : vt[c];
+            result[c] = vmaxf(rawVs[c], rawVt[c]);
         applyDest(vd, result, dest);
         return;
     case 0x2C: // SUB
@@ -226,7 +230,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x2F: // MINI
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] < vt[c]) ? vs[c] : vt[c];
+            result[c] = vminf(rawVs[c], rawVt[c]);
         applyDest(vd, result, dest);
         return;
 

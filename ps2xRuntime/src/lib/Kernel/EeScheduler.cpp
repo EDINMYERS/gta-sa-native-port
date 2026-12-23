@@ -431,6 +431,17 @@ namespace
     // stay well under a period: VBlanks later than a period are re-anchored to "now", so waiting a whole
     // period before catching up fired every other VBlank only (30 Hz).
     constexpr auto kCatchupSlack = std::chrono::microseconds(1000);
+    // PS2X_VBLANK_BACKLOG=<n> (1..30 VBlanks, default 0 = off; needs PS2X_VSYNC_CATCHUP): how many overdue VBlanks are
+    // still delivered instead of dropped. Guest time (EE timers, IOP, sound) moves with the VBlanks, so every dropped
+    // one is lost time: at 25 VBlanks/s GTA SA runs in slow motion with slow sound, although it measures its frame
+    // time and would take larger steps, as it does on the console. The limit keeps one long stall (loading) from being
+    // replayed.
+    const std::chrono::microseconds kVBlankBacklog = []()
+    {
+        const char *v = std::getenv("PS2X_VBLANK_BACKLOG");
+        const long n = v ? std::strtol(v, nullptr, 10) : 0;
+        return kVBlankPeriod * (n < 0 ? 0 : (n > 30 ? 30 : n));
+    }();
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
 
@@ -511,6 +522,13 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_pendingEeTimerInterrupts = 0u;
     m_eeCycle = 0u;
     m_iopPendingEeCycles = 0u;
+    m_batchedCycles = 0u;
+    {
+        // PS2X_CHECKPOINT_BATCH=0: every check takes the long way, as before 2026-12-23.
+        const char *batch = std::getenv("PS2X_CHECKPOINT_BATCH");
+        const bool off = (batch != nullptr && batch[0] == '0') || g_checkpointStats || g_eeCycleRate != 100u;
+        m_batchLimit = off ? 0u : kCheckpointBatchCycles;
+    }
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
     m_checkpointPending.store(false, std::memory_order_release);
@@ -770,7 +788,7 @@ void EeScheduler::postEvent(EeEvent event)
     m_eventCv.notify_one();
 }
 
-bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
 {
     // PS2X_CHECKPOINT_STATS=1 (g_checkpointStats): every 2^22 checks, print why checkpoints were due.
     const bool s_stats = g_checkpointStats;
@@ -814,13 +832,13 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         return true;
     }
 
-    // PS2X_VSYNC_CATCHUP: look at the host clock every 1024 checks (a few µs of guest work) and
+    // PS2X_VSYNC_CATCHUP: look at the host clock every 1024 checks (64 when they are batched; some 10 µs of guest work) and
     // take a checkpoint once a VBlank is overdue (kCatchupSlack); processDueDeadlines then
     // advances the EE clock to it.
     if (ps2x_eeprof::g_vsyncCatchup)
     {
         static uint32_t s_catchupPoll = 0u;
-        if ((++s_catchupPoll & 0x3FFu) == 0u &&
+        if ((++s_catchupPoll & (m_batchLimit != 0u ? 0x3Fu : 0x3FFu)) == 0u &&
             static_cast<int64_t>(ps2x_eeprof::nowNs()) >=
                 ps2x_eeprof::g_catchupHostDeadlineNs.load(std::memory_order_relaxed))
         {
@@ -870,8 +888,9 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
 
 void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
 {
-    const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
+    uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
+    elapsed += std::exchange(m_batchedCycles, 0u);
     // fromIPU drains here, as EE time passes. Its completion queues a DMAC cause, but the handler ran only on
     // the next guest Store32, and a decoder spinning on a flag the handler sets (libmpeg's CSC/BDEC waits)
     // stores nothing, so each wait lasted until a timeslice or VBlank: ~6 movie pictures/s instead of 30.
@@ -1776,19 +1795,28 @@ int EeScheduler::setIrqHandlerEnabled(bool dmac, int id, bool enabled)
 int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
 {
     assertExecutor();
-    if (cause < 32u)
+    // Kernel semantics: return 1 if this call changed the cause's state, 0 if it was already
+    // enabled/disabled. Games use DisableIntc's result to decide whether to re-enable afterwards.
+    if (cause >= 32u)
     {
-        uint32_t &mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
-        if (enabled)
-        {
-            mask |= 1u << cause;
-        }
-        else
-        {
-            mask &= ~(1u << cause);
-        }
+        return 0;
     }
-    return KE_OK;
+    uint32_t &mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
+    const uint32_t bit = 1u << cause;
+    const bool wasEnabled = (mask & bit) != 0u;
+    if (wasEnabled == enabled)
+    {
+        return 0;
+    }
+    if (enabled)
+    {
+        mask |= bit;
+    }
+    else
+    {
+        mask &= ~bit;
+    }
+    return 1;
 }
 
 void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
@@ -2455,7 +2483,15 @@ void EeScheduler::processDueDeadlines()
                 // backlog of past deadlines that fire back-to-back once the load drops, running
                 // the game faster than real time until the debt is repaid.
                 const auto now = std::chrono::steady_clock::now();
-                const auto hostBase = (now - scheduled.hostDeadline > kVBlankPeriod) ? now : scheduled.hostDeadline;
+                auto hostBase = scheduled.hostDeadline;
+                if (now - scheduled.hostDeadline > kVBlankPeriod)
+                {
+                    // PS2X_VBLANK_BACKLOG: only the part beyond the limit is dropped. The EE clock jumps to each
+                    // overdue VBlank (PS2X_VSYNC_CATCHUP), so the debt is repaid at once, not by running faster later.
+                    hostBase = (kVBlankBacklog.count() > 0 && ps2x_eeprof::g_vsyncCatchup)
+                                   ? std::max<std::chrono::steady_clock::time_point>(scheduled.hostDeadline, now - kVBlankBacklog)
+                                   : now;
+                }
                 if (ps2x_eeprof::g_enabled)
                 {
                     // Lag = how long after its host deadline this VBlank fired. A large lag with

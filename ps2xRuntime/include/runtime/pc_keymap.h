@@ -111,6 +111,10 @@ namespace ps2x::input
     GameContext gameContext();
     // Game glue test driver (autopilot): while active, its sticks replace the left stick and its buttons are ORed in.
     void setAutopilotPad(bool active, uint16_t buttons, uint8_t lx, uint8_t ly);
+    // True when Enter, Num Enter or Space went down in the last pad read (PC key mode), whatever they are mapped to in
+    // the current context: the cutscene skip keys. Same lifetime as the game's own "just pressed": one game frame.
+#define PS2X_PC_KEYMAP_HAS_SKIP_KEY 1
+    bool skipKeyJustPressed();
 }
 
 #endif

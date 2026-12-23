@@ -4,6 +4,7 @@
 #include "ps2_host_backend.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -13,9 +14,23 @@
 #include <mutex>
 #include <vector>
 
+#if defined(_WIN32)
+// Declared by hand: windows.h and raylib.h define the same names (CloseWindow, ShowCursor, Rectangle...).
+extern "C"
+{
+    __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
+    __declspec(dllimport) unsigned int __stdcall MapVirtualKeyW(unsigned int code, unsigned int mapType);
+    __declspec(dllimport) void *__stdcall GetForegroundWindow(void);
+    __declspec(dllimport) unsigned long __stdcall GetWindowThreadProcessId(void *window, unsigned long *processId);
+    __declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
+    int glfwGetKeyScancode(int key); // part of raylib's desktop platform; callable from any thread
+}
+#endif
+
 // Live PS2 pad mapping (Pad.cpp's own keyboard/gamepad mapping is only a fallback that is never reached).
 //
-// Gamepad (raylib pad 0) and keyboard+mouse are BOTH always read and merged into one virtual DualShock 2:
+// Gamepad (the controller slot used last, see PadSelector) and keyboard+mouse are BOTH always read and merged into
+// one virtual DualShock 2, so the player can change between them at any moment:
 // buttons OR'd, each stick axis takes whichever device is deflected further. Pad stick bytes are passed
 // through raw (128 + axis*127): no host deadzone or curve, so the game's own stick handling is untouched.
 //
@@ -35,12 +50,15 @@
 // menu) to the PS2 button the PS2 game uses for the same action. The table above is then unused. The gamepad
 // is unchanged. Mouse buttons and the wheel still need the F2 lock.
 
+// Mouse up/down inverted (1) or not (0). F3 flips it, PS2X_MOUSE_INVERT_Y=1 starts with it on, game glue may set it (it
+// keeps the setting between sessions). Global like g_ps2xFullscreen, so the glue needs no header for it.
+std::atomic<int> g_ps2xMouseInvertY{[]() { const char *e = std::getenv("PS2X_MOUSE_INVERT_Y"); return (e && e[0] == '1') ? 1 : 0; }()};
+
 namespace
 {
     using namespace ps2x::input;
 
     constexpr uint8_t kPadAnalogMarker = 0x73;
-    constexpr int kGamepad = 0;
 
     // Typed letters and digits: the main thread fills, game glue pops (popTypedLetter).
     constexpr size_t kTypedMax = 64;
@@ -106,12 +124,14 @@ namespace
 
     std::atomic<uint8_t> g_activeDevice{static_cast<uint8_t>(Device::KeyboardMouse)};
     std::atomic<bool> g_mouseLocked{false};
-    std::atomic<bool> g_mouseFlipY{false}; // F3 toggle: invert the mouse's vertical axis everywhere
+    // Inverted now, but not at the start, or the other way round: MouseAccumulator applies the start value (cfg) itself.
+    bool mouseFlipped() { return (g_ps2xMouseInvertY.load(std::memory_order_relaxed) != 0) != config().mouseInvertY; }
 
     // PS2X_PAD_SCRIPT=<file>: scripted pad for unattended play tests. Times count from the first frame the game
     // context is on foot (gameplay start; a game without a context source starts at the first pad read).
     // Each line: <start_s> <duration_s> <token>...   tokens: CROSS SQUARE TRIANGLE CIRCLE L1 R1 L2 R2 L3 R3
-    // START SELECT UP DOWN LEFT RIGHT, LX=n LY=n RX=n RY=n (0..255, 128 = centre). '#' starts a comment.
+    // START SELECT UP DOWN LEFT RIGHT, LX=n LY=n RX=n RY=n (0..255, 128 = centre), MX=n MY=n (mouse, pixels per
+    // second). '#' starts a comment.
     // Steps may overlap (buttons OR together, the later step's sticks win). Merged on top of the real devices.
     class PadScript
     {
@@ -167,6 +187,7 @@ namespace
         }
 
         bool enabled() const { return m_enabled; }
+        float mouseDx = 0.0f, mouseDy = 0.0f; // scripted mouse motion of the last apply()
 
         void apply(VirtualPad &pad, bool gameplay)
         {
@@ -201,6 +222,9 @@ namespace
                 std::printf("[padscript] clock started\n");
             }
             const double t = std::chrono::duration<double>(clock::now() - m_t0).count();
+            const float dt = static_cast<float>(std::clamp(t - m_lastT, 0.0, 0.1));
+            m_lastT = t;
+            mouseDx = mouseDy = 0.0f;
             for (size_t i = 0; i < m_steps.size(); ++i)
             {
                 const Step &s = m_steps[i];
@@ -216,6 +240,8 @@ namespace
                 if (s.ly >= 0) pad.ly = static_cast<uint8_t>(s.ly);
                 if (s.rx >= 0) pad.rx = static_cast<uint8_t>(s.rx);
                 if (s.ry >= 0) pad.ry = static_cast<uint8_t>(s.ry);
+                mouseDx += static_cast<float>(s.mx) * dt;
+                mouseDy += static_cast<float>(s.my) * dt;
             }
         }
 
@@ -225,6 +251,7 @@ namespace
             double start = 0.0, end = 0.0;
             uint16_t buttons = 0;
             int lx = -1, ly = -1, rx = -1, ry = -1;
+            int mx = 0, my = 0;
         };
 
         static void parseToken(const char *tok, Step &s)
@@ -240,6 +267,11 @@ namespace
                     s.buttons |= n.bit;
                     return;
                 }
+            if (std::strncmp(tok, "MX=", 3) == 0 || std::strncmp(tok, "MY=", 3) == 0)
+            {
+                (tok[1] == 'X' ? s.mx : s.my) = std::clamp(std::atoi(tok + 3), -20000, 20000);
+                return;
+            }
             int *axis = nullptr;
             if (std::strncmp(tok, "LX=", 3) == 0) axis = &s.lx;
             else if (std::strncmp(tok, "LY=", 3) == 0) axis = &s.ly;
@@ -255,6 +287,7 @@ namespace
         bool m_enabled = false;
         bool m_started = false;
         size_t m_logged = 0;
+        double m_lastT = 0.0;
         std::chrono::steady_clock::time_point m_t0;
         std::string m_livePath;
         std::filesystem::file_time_type m_liveStamp{};
@@ -269,10 +302,28 @@ namespace
     std::atomic<bool> g_kbmPulse{false}; // a runtime hotkey (F2) counts as keyboard use
     std::mutex g_trackerMutex;
     ActiveDeviceTracker g_tracker{Device::KeyboardMouse};
+    PadSelector g_padSelector; // game thread (port 0 reads) only
     MouseAccumulator g_mouse;
+    // PS2X_PAD_SCRIPT_ONLY=1, for unattended tests: only the script plays. The real mouse, keyboard and controllers are not
+    // read, and the mouse is not captured, so somebody can use the PC meanwhile.
+    bool scriptOnly()
+    {
+        static const bool s_only = []() { const char *v = std::getenv("PS2X_PAD_SCRIPT_ONLY"); return v && v[0] == '1'; }();
+        return s_only;
+    }
+
+    // The centre stays the centre: 127 would count as a mouse in use and keep the controller from taking over.
+    uint8_t turnedOver(uint8_t axis)
+    {
+        return axis == kStickCenter ? axis : static_cast<uint8_t>(255u - axis);
+    }
+
+    MouseAccumulator g_scriptMouse; // PS2X_PAD_SCRIPT mouse motion on the stick path (game thread only)
+    MouseLook g_mouseLook; // the same motion for a camera hook, see takeMouseLook()
 
     // PC key mode
     std::atomic<bool> g_pcKeys{false};
+    std::atomic<bool> g_skipKeyPressed{false}; // see skipKeyJustPressed()
     std::atomic<uint8_t> g_gameCtx{static_cast<uint8_t>(GameContext::Unknown)};
     std::atomic<bool> g_zoomWeapon{false};
     std::atomic<int> g_wheelNotches{0}; // main thread adds, game thread consumes
@@ -305,8 +356,8 @@ namespace
     // Tap latch. The game reads the pad once per game frame (20-30 per second in heavy scenes), the host polls input
     // once per host frame (60). A tap that starts and ends between two game reads was lost: the cutscene skip, which
     // checks "just pressed", missed short taps (audit 12-12, A4). onHostFrame records every key seen down; the next
-    // game read reports it as down too, then the latch is cleared. Held keys are unchanged; a release can show one
-    // game frame late. PS2X_PAD_TAP_LATCH=0 turns it off.
+    // game read reports it as down too, then the latch is cleared. Held keys and releases are unchanged.
+    // PS2X_PAD_TAP_LATCH=0 turns it off.
     constexpr size_t kPcKeyCount = sizeof(kPcKeys) / sizeof(kPcKeys[0]);
     constexpr size_t kLatchWords = (kPcKeyCount + 3u + 63u) / 64u; // + 3 mouse buttons
     std::atomic<uint64_t> g_keyLatch[kLatchWords]{};
@@ -337,6 +388,56 @@ namespace
                 g_keyLatch[w].fetch_or(words[w], std::memory_order_relaxed);
     }
 
+    // The keyboard as it is now. IsKeyDown is the state of the last host frame (EndDrawing polls the events), up to
+    // 17 ms old when the game reads its pad; asking Windows directly removes that part of the input delay.
+    // PS2X_PAD_LIVE_KEYS=0: the host frame's state, as before. Numpad keys always use it: with Num Lock off they share
+    // key codes with the arrows, so while one is held the arrows and the keys around them use it too.
+    class LiveKeys
+    {
+    public:
+        LiveKeys()
+        {
+#if defined(_WIN32)
+            static const bool enabled = []() { const char *e = std::getenv("PS2X_PAD_LIVE_KEYS"); return !(e && e[0] == '0'); }();
+            if (!enabled || !IsWindowFocused())
+                return;
+            unsigned long owner = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &owner);
+            m_live = owner == GetCurrentProcessId();
+            for (int key = KEY_KP_0; m_live && key <= KEY_KP_DECIMAL; ++key)
+                m_numpad = m_numpad || IsKeyDown(key);
+#endif
+        }
+
+        bool down(size_t index) const
+        {
+            const int key = kPcKeys[index].key;
+#if defined(_WIN32)
+            static const std::array<int, kPcKeyCount> codes = []()
+            {
+                std::array<int, kPcKeyCount> c{};
+                for (size_t i = 0; i < kPcKeyCount; ++i)
+                {
+                    if (kPcKeys[i].key >= KEY_KP_0 && kPcKeys[i].key <= KEY_KP_EQUAL)
+                        continue;
+                    const int scan = glfwGetKeyScancode(kPcKeys[i].key);
+                    if (scan > 0)
+                        c[i] = static_cast<int>(MapVirtualKeyW(scan >= 0x100 ? 0xE000u | (scan & 0xFFu) : static_cast<unsigned int>(scan), 3u));
+                }
+                return c;
+            }();
+            const bool navigation = key >= KEY_INSERT && key <= KEY_END;
+            if (m_live && codes[index] != 0 && !(navigation && m_numpad))
+                return (GetAsyncKeyState(codes[index]) & 0x8000) != 0;
+#endif
+            return IsKeyDown(key);
+        }
+
+    private:
+        bool m_live = false;
+        bool m_numpad = false;
+    };
+
     pckeys::KeyState readPcKeys(bool mouseLocked)
     {
         uint64_t latch[kLatchWords]{};
@@ -355,10 +456,16 @@ namespace
         }
         auto latched = [&latch](size_t i) { return (latch[i / 64u] >> (i % 64u)) & 1u; };
 
+        // The latch only stands for a tap no read has seen: a key the last read reported and that is up now was
+        // released, and must not stay down for one more game frame.
+        static std::array<bool, kPcKeyCount> s_reported{}; // game thread only
+        const LiveKeys live;
         pckeys::KeyState ks;
         for (size_t i = 0; i < kPcKeyCount; ++i)
         {
-            if (IsKeyDown(kPcKeys[i].key) || latched(i))
+            const bool down = live.down(i) || (latched(i) && !s_reported[i]);
+            s_reported[i] = down;
+            if (down)
                 ks.set(kPcKeys[i].pc);
         }
         if (mouseLocked)
@@ -368,6 +475,16 @@ namespace
             ks.set(pckeys::MouseMiddle, IsMouseButtonDown(MOUSE_BUTTON_MIDDLE) || latched(kPcKeyCount + 2u));
         }
         return ks;
+    }
+
+    // Per key, so a key still held from before the scene (Space = handbrake) does not count and does not hide another one.
+    void noteSkipKeys(const pckeys::KeyState &ks)
+    {
+        static uint64_t s_previous = 0; // game thread only
+        constexpr uint64_t mask = (1ull << pckeys::Enter) | (1ull << pckeys::KpEnter) | (1ull << pckeys::Space);
+        const uint64_t down = ks.bits & mask;
+        g_skipKeyPressed.store((down & ~s_previous) != 0u, std::memory_order_relaxed);
+        s_previous = down;
     }
 
     uint64_t nowMs()
@@ -384,23 +501,23 @@ namespace
         return negative ? 0x00u : 0xFFu;
     }
 
-    uint8_t padAxis(int axis)
+    uint8_t padAxis(int slot, int axis)
     {
-        return static_cast<uint8_t>(128 + GetGamepadAxisMovement(kGamepad, axis) * 127);
+        return static_cast<uint8_t>(128 + GetGamepadAxisMovement(slot, axis) * 127);
     }
 
-    VirtualPad readGamepad()
+    VirtualPad readGamepad(int slot)
     {
         VirtualPad pad;
         for (const PadBinding &b : kPadButtons)
         {
-            if (IsGamepadButtonDown(kGamepad, b.button))
+            if (IsGamepadButtonDown(slot, b.button))
                 pad.pressed |= b.ps2;
         }
-        pad.lx = padAxis(GAMEPAD_AXIS_LEFT_X);
-        pad.ly = padAxis(GAMEPAD_AXIS_LEFT_Y);
-        pad.rx = padAxis(GAMEPAD_AXIS_RIGHT_X);
-        pad.ry = padAxis(GAMEPAD_AXIS_RIGHT_Y);
+        pad.lx = padAxis(slot, GAMEPAD_AXIS_LEFT_X);
+        pad.ly = padAxis(slot, GAMEPAD_AXIS_LEFT_Y);
+        pad.rx = padAxis(slot, GAMEPAD_AXIS_RIGHT_X);
+        pad.ry = padAxis(slot, GAMEPAD_AXIS_RIGHT_Y);
         return pad;
     }
 
@@ -457,6 +574,11 @@ namespace ps2x::input
         g_autopilot.store(active ? (0x80000000u | (static_cast<uint32_t>(lx) << 16) | buttons) : 0u, std::memory_order_release);
     }
 
+    bool skipKeyJustPressed()
+    {
+        return g_skipKeyPressed.load(std::memory_order_relaxed);
+    }
+
     GameContext gameContext()
     {
         return static_cast<GameContext>(g_gameCtx.load(std::memory_order_relaxed));
@@ -467,6 +589,16 @@ namespace ps2x::input
         return static_cast<Device>(g_activeDevice.load(std::memory_order_relaxed));
     }
 
+    bool takeMouseLook(float &dx, float &dy)
+    {
+        const Config &cfg = config();
+        const bool moved = g_mouseLook.take(nowMs(), dx, dy);
+        const float scale = cfg.mouseSensitivity / 3.0f;
+        dx *= scale;
+        dy *= g_ps2xMouseInvertY.load(std::memory_order_relaxed) ? -scale : scale;
+        return moved;
+    }
+
     bool mouseLocked()
     {
         return g_mouseLocked.load(std::memory_order_relaxed);
@@ -474,6 +606,8 @@ namespace ps2x::input
 
     void onHostFrame()
     {
+        if (scriptOnly())
+            return;
         // Main thread only: GLFW cursor calls are not thread-safe. Input state was just refreshed by EndDrawing().
         static int s_skipFrames = 0;
         static bool s_hiddenForPad = false;
@@ -498,6 +632,7 @@ namespace ps2x::input
                 g_mouseLocked.store(false, std::memory_order_relaxed);
                 EnableCursor();
                 g_mouse.reset();
+                g_mouseLook.reset();
             }
             else if (focused && !locked && !IsKeyPressed(KEY_F2) &&
                      ((!s_userReleased && !s_wasFocused) || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)))
@@ -510,6 +645,7 @@ namespace ps2x::input
                 s_hiddenForPad = false;
                 s_skipFrames = 2;
                 g_mouse.reset();
+                g_mouseLook.reset();
                 std::printf("[input] mouse captured (F2 releases, click to re-capture)\n");
             }
         }
@@ -528,6 +664,7 @@ namespace ps2x::input
             s_userReleased = !locked;
             s_skipFrames = 2; // DisableCursor recentres the cursor; drop that jump
             g_mouse.reset();
+            g_mouseLook.reset();
             std::printf("[input] mouse %s\n", locked ? "locked (mouse-look on, F2 to release)" : "released");
         }
         else if (locked && !IsCursorHidden())
@@ -539,16 +676,20 @@ namespace ps2x::input
 
         if (IsKeyPressed(KEY_F3))
         {
-            const bool flip = !g_mouseFlipY.load(std::memory_order_relaxed);
-            g_mouseFlipY.store(flip, std::memory_order_relaxed);
-            std::printf("[input] F3: mouse vertical %s\n", flip ? "inverted" : "normal");
+            const int invert = g_ps2xMouseInvertY.load(std::memory_order_relaxed) ? 0 : 1;
+            g_ps2xMouseInvertY.store(invert, std::memory_order_relaxed);
+            std::printf("[input] F3: mouse vertical %s\n", invert ? "inverted" : "normal");
         }
 
         const Vector2 delta = GetMouseDelta();
         if (s_skipFrames > 0)
             --s_skipFrames;
         else
+        {
             g_mouse.add(delta.x, delta.y, GetFrameTime());
+            if (locked)
+                g_mouseLook.add(delta.x, delta.y);
+        }
 
         // PC key mode: mouse-wheel notches (only while locked, so scrolling the debug panel is safe).
         static float s_wheelAcc = 0.0f;
@@ -628,23 +769,42 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 
     const Config &cfg = config();
 
-    const bool padConnected = IsGamepadAvailable(kGamepad);
-    const VirtualPad pad = padConnected ? readGamepad() : VirtualPad{};
+    bool connected[PadSelector::kSlots] = {};
+    bool significant[PadSelector::kSlots] = {};
+    VirtualPad pads[PadSelector::kSlots];
+    for (int i = 0; i < PadSelector::kSlots; ++i)
+    {
+        connected[i] = !scriptOnly() && IsGamepadAvailable(i);
+        if (connected[i])
+            pads[i] = readGamepad(i);
+        significant[i] = connected[i] && padIsSignificant(pads[i], cfg.stickDetectThreshold);
+    }
+    const int slot = g_padSelector.update(connected, significant);
+    const bool padUsable = g_padSelector.usable(); // connected and seen idle since (a stuck device reads neutral)
+    // Without focus (Alt+Tab, minimised) the pad reads neutral, like the keyboard and mouse: it used to steer the game
+    // behind another program, and a stick held while minimising stayed held. PS2X_PAD_BACKGROUND=1: as before.
+    static const bool s_background = []() { const char *v = std::getenv("PS2X_PAD_BACKGROUND"); return v && v[0] == '1'; }();
+    const bool padFocused = s_background || IsWindowFocused();
+    const VirtualPad pad = padUsable && padFocused ? pads[slot] : VirtualPad{};
     const bool locked = g_mouseLocked.load(std::memory_order_relaxed);
     const bool pcKeys = g_pcKeys.load(std::memory_order_relaxed);
     const GameContext ctx = gameContext();
-    VirtualPad kbm = pcKeys ? g_pcMapper.map(readPcKeys(locked), ctx, g_zoomWeapon.load(std::memory_order_relaxed),
+    const pckeys::KeyState keys = pcKeys && !scriptOnly() ? readPcKeys(locked) : pckeys::KeyState{};
+    noteSkipKeys(keys);
+    VirtualPad kbm = pcKeys ? g_pcMapper.map(keys, ctx, g_zoomWeapon.load(std::memory_order_relaxed),
                                              g_wheelNotches.exchange(0, std::memory_order_relaxed))
-                            : readKeyboard();
+                            : scriptOnly() ? VirtualPad{} : readKeyboard();
 
     uint8_t mouseRx = kStickCenter, mouseRy = kStickCenter;
     float mouseMoved = 0.0f;
     g_mouse.consume(cfg, mouseRx, mouseRy, mouseMoved);
-    if (locked && !(pcKeys && ctx == GameContext::Menu)) // mouse = camera (right stick), on foot and in vehicles
+    // Mouse = camera (right stick), on foot and in vehicles, unless the game's camera takes the motion itself.
+    if (locked && !(pcKeys && ctx == GameContext::Menu) && !g_mouseLook.active(nowMs()))
     {
-        // F3 (g_mouseFlipY) inverts the mouse's vertical axis, for players who want the other feel.
-        if (g_mouseFlipY.load(std::memory_order_relaxed))
-            mouseRy = static_cast<uint8_t>(255u - mouseRy);
+        // The game looks down when the stick goes up, but the mouse must look up when it goes up. F3 (mouseFlipped)
+        // turns that over, for players who want the other feel.
+        if (!mouseFlipped())
+            mouseRy = turnedOver(mouseRy);
         kbm.rx = mergeAxis(kbm.rx, mouseRx);
         kbm.ry = mergeAxis(kbm.ry, mouseRy);
     }
@@ -660,17 +820,44 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
                                 kbm.rx != kStickCenter || kbm.ry != kStickCenter ||
                                 mouseMoved >= cfg.mouseDetectPixels ||
                                 g_kbmPulse.exchange(false, std::memory_order_relaxed);
-    const bool padSignificant = padConnected && padIsSignificant(pad, cfg.stickDetectThreshold);
+    const bool padSignificant = padUsable && padFocused && significant[slot];
     {
         std::lock_guard<std::mutex> lock(g_trackerMutex);
         g_tracker.setHysteresis(cfg.hysteresisMs);
         const Device active = g_tracker.update(nowMs(), padSignificant, kbmSignificant);
-        g_activeDevice.store(static_cast<uint8_t>(active), std::memory_order_relaxed);
+        const uint8_t previous = g_activeDevice.exchange(static_cast<uint8_t>(active), std::memory_order_relaxed);
+        static int s_switchLogs = 0;
+        if (previous != static_cast<uint8_t>(active) && s_switchLogs < 40)
+        {
+            ++s_switchLogs;
+            if (active == Device::Pad)
+                std::printf("[input] now using the controller (slot %d)\n", slot);
+            else
+                std::printf("[input] now using the keyboard/mouse\n");
+        }
     }
 
     VirtualPad merged = merge(pad, kbm);
     if (padScript().enabled())
-        padScript().apply(merged, !pcKeys || ctx != GameContext::Menu);
+    {
+        PadScript &script = padScript();
+        script.apply(merged, !pcKeys || ctx != GameContext::Menu);
+        if (script.mouseDx != 0.0f || script.mouseDy != 0.0f)
+        {
+            g_mouseLook.add(script.mouseDx, script.mouseDy);
+            if (!g_mouseLook.active(nowMs())) // same path as a real mouse without a camera hook
+            {
+                g_scriptMouse.add(script.mouseDx, script.mouseDy, 1.0f / 60.0f);
+                uint8_t rx = kStickCenter, ry = kStickCenter;
+                float moved = 0.0f;
+                g_scriptMouse.consume(cfg, rx, ry, moved);
+                if (!mouseFlipped())
+                    ry = turnedOver(ry);
+                merged.rx = mergeAxis(merged.rx, rx);
+                merged.ry = mergeAxis(merged.ry, ry);
+            }
+        }
+    }
     if (const uint32_t ap = g_autopilot.load(std::memory_order_acquire); ap & 0x80000000u)
     {
         merged.pressed |= static_cast<uint16_t>(ap & 0xFFFFu);

@@ -324,6 +324,10 @@ public:
     uint32_t advanceEeTimers(uint64_t eeCycles) noexcept;
     [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
     void resetEeTimers() noexcept;
+    // The timers catch up in batches: cycles are only counted until the next timer interrupt is due (or a
+    // batch is full), and a timer register access applies them first. Interrupt timing stays exact.
+    // Returns the interrupts raised by the cycles applied now. PS2X_EE_TIMER_BATCH=0: no batching.
+    uint32_t flushEeTimers() noexcept;
 
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
@@ -461,6 +465,11 @@ public:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
+    uint64_t m_eeTimerPendingCycles = 0;  // EE cycles not yet applied to the timers
+    uint64_t m_eeTimerFlushAt = 0;        // apply them once this many are pending
+    uint32_t m_eeTimerIrqStash = 0;       // interrupts raised by a flush in a register access
+    uint32_t runEeTimers(uint64_t eeCycles) noexcept;
+    void flushEeTimersForAccess() noexcept;
     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
     bool tryStartIpuDma(uint32_t channelBase, uint32_t chcr);
     void serviceIpuDma();

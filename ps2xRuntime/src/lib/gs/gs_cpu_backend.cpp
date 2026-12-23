@@ -906,6 +906,25 @@ namespace
         }
         return count;
     }
+
+    // Display page 0 is all black: may a draw buffer be shown in its place? Meant for boot, when a game draws to
+    // another page and has not put a picture on page 0 yet. Once page 0 has had a picture of its own, black is what
+    // the game shows (a fade, a loading screen), and the draw buffer would flash a half-drawn or old picture.
+    // PS2X_GS_BLACK_FALLBACK=1: always (the old behaviour), 0: never.
+    bool blackDisplayFallbackAllowed(bool displayHasPicture)
+    {
+        static const int mode = []() {
+            const char *value = std::getenv("PS2X_GS_BLACK_FALLBACK");
+            return value == nullptr || value[0] == '\0' ? -1 : (value[0] == '0' ? 0 : 1);
+        }();
+        static std::atomic<bool> s_hadPicture{false}; // static: a new presenter is set up for every frame
+        if (displayHasPicture)
+        {
+            s_hadPicture.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        return mode >= 0 ? mode != 0 : !s_hadPicture.load(std::memory_order_relaxed);
+    }
 }
 
 GSCpuBackend::GSCpuBackend()
@@ -5045,7 +5064,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         if (pixels.empty() && !CopyFrameToHostRgba(displayFrame, width, height, pixels, preserveAlpha, true, true, origin.x, origin.y))
             return false;
 
-        if (!usedPreferred && displayFrame.fbp == 0u && countNonBlackPixels(pixels, width, height) == 0u)
+        if (!usedPreferred && displayFrame.fbp == 0u && blackDisplayFallbackAllowed(countNonBlackPixels(pixels, width, height) != 0u))
         {
             for (const GSFrameReg &candidate : request.contextFrames)
             {

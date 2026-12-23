@@ -12,6 +12,8 @@
 #include "ps2_vu1_fast_impl.h"
 #include "ps2_vu1_hle.h"
 
+#include <cfenv>
+
 namespace ps2vu
 {
 namespace hle
@@ -42,6 +44,8 @@ namespace hle
         std::vector<uint8_t> &kicks; // PATH1 packets, [u32 size][bytes]..., submitted when the run succeeds
         uint64_t cycles = 0;          // estimate
         uint32_t stickyOr = 0;        // status sticky bits (Z S U O) accumulated by flag-tracked FMACs
+        bool bulk = false;            // the loops of ps2_vu1_hle_bulk.h may be used
+        bool bulkFailed = false;      // one of them met values it is not exact for: start the run over without them
 
         // Engine qword addressing (qaddr): (qword * 16) & (dataSize - 1).
         VU_INLINE uint32_t byteAddr(int32_t qword) const { return (static_cast<uint32_t>(qword) * 16u) & (dataSize - 1u); }
@@ -154,8 +158,6 @@ namespace hle
     {
         static_assert(kLongDoubleIsDouble, "VU1 HLE needs long double == double (as the fast engine's SSE exact path)");
         const bool cross = arith == AR_OPMSUB || arith == AR_OPMULA;
-        alignas(16) float res[4];
-        _mm_store_ps(res, r);
         uint32_t extraSticky = 0u;
         const __m128d slo = _mm_cvtps_pd(left), shi = _mm_cvtps_pd(_mm_movehl_ps(left, left));
         const __m128d tlo = _mm_cvtps_pd(right), thi = _mm_cvtps_pd(_mm_movehl_ps(right, right));
@@ -195,20 +197,7 @@ namespace hle
         const uint32_t uc = ef.under & destC;
         const uint32_t oc = ef.over & destC;
         if ((zc | oc) != 0u)
-        {
-            for (uint32_t c = 0; c < 4u; ++c)
-            {
-                const uint32_t bit = 1u << c;
-                uint32_t bits = (ef.sign & bit) ? 0x80000000u : 0u;
-                if (zc & bit)
-                    std::memcpy(&res[c], &bits, 4);
-                else if (oc & bit)
-                {
-                    bits |= 0x7F7FFFFFu;
-                    std::memcpy(&res[c], &bits, 4);
-                }
-            }
-        }
+            r = patchFmacLanes(r, zc, oc, ef.sign);
         if (flags)
         {
             flags->mac = kRev4[zc] | (static_cast<uint32_t>(kRev4[sc]) << 4) | (static_cast<uint32_t>(kRev4[uc]) << 8) |
@@ -217,14 +206,14 @@ namespace hle
             flags->extraSticky = product ? extraSticky : 0u;
         }
         (void)product;
-        return _mm_load_ps(res);
+        return r;
     }
 
-    // One FMAC (execFmacBody): s, t and a are the raw register values (t already broadcast for bc/q/i forms;
+    // One FMAC (execFmacBody), in plain round-toward-zero mode: s, t and a are the raw register values (t already broadcast for bc/q/i forms;
     // a = ACC for MADD/MSUB/OPMSUB). Returns all four lanes; flags (optional) for dest != 0. `product`:
     // MADD/MSUB/OPMSUB and the ACC forms MADDA/MSUBA (not OPMULA).
     template <uint32_t AR>
-    VU_INLINE __m128 fmac(__m128 s, __m128 t, __m128 a, uint32_t destC, FmacFlags *flags = nullptr)
+    VU_INLINE __m128 fmacChecked(__m128 s, __m128 t, __m128 a, uint32_t destC, FmacFlags *flags = nullptr)
     {
         constexpr bool usesAcc = AR == AR_MADD || AR == AR_MSUB || AR == AR_OPMSUB;
         constexpr bool cross = AR == AR_OPMSUB || AR == AR_OPMULA;
@@ -328,11 +317,155 @@ namespace hle
         return fmacExactPath(AR, left, right, va, r, destC, product, flags);
     }
 
+    // The same operation for runs with FTZ and DAZ on (RunMode below), where the host does nearly all of the VU's
+    // rules by itself. With finite operands and rounding toward zero:
+    //   - denormal operands read as +-0 (DAZ) and tiny results become +-0 with the sign of the exact result (FTZ);
+    //   - an overflow gives +-FLT_MAX, never infinity.
+    // So ADD, SUB, MUL and OPMULA are exact unless an operand was infinite or NaN, and then the result is too: one
+    // check of the result's exponent. MADD / MSUB / OPMSUB round twice (product, sum) while the engines patch the
+    // result by the exact sum, so there the product must be 0 because a factor is, or in [2^-78, 2^127) (its rounding
+    // error, at least 2^-126, then cannot turn a cancelled sum into an underflow), and the sum below 2^127.
+    // Everything else goes through fmacChecked in the plain mode.
+    template <uint32_t AR>
+    VU_NOINLINE __m128 fmacPlain(__m128 s, __m128 t, __m128 a, uint32_t destC, FmacFlags *flags)
+    {
+        return fmacChecked<AR>(s, t, a, destC, flags);
+    }
+#if !defined(USE_SSE2NEON)
+    inline constexpr bool kHostVuMode = true;
+    inline constexpr uint32_t kCsrFtzDaz = 0x8040u;
+    template <uint32_t AR>
+    VU_NOINLINE __m128 fmacSlow(__m128 s, __m128 t, __m128 a, uint32_t destC, FmacFlags *flags)
+    {
+        const uint32_t csr = _mm_getcsr();
+        _mm_setcsr(csr & ~kCsrFtzDaz);
+        const __m128 r = fmacPlain<AR>(s, t, a, destC, flags);
+        _mm_setcsr(csr);
+        return r;
+    }
+
+    template <uint32_t AR>
+    VU_INLINE __m128 fmac(__m128 s, __m128 t, __m128 a, uint32_t destC, FmacFlags *flags = nullptr)
+    {
+        constexpr bool cross = AR == AR_OPMSUB || AR == AR_OPMULA;
+        constexpr bool product = AR == AR_MADD || AR == AR_MSUB || AR == AR_OPMSUB;
+        const __m128i absMask = _mm_set1_epi32(0x7FFFFFFF);
+        __m128 left = s, right = t;
+        if constexpr (cross)
+        {
+            const __m128 xyz = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+            left = _mm_and_ps(_mm_shuffle_ps(s, s, _MM_SHUFFLE(3, 0, 2, 1)), xyz);
+            right = _mm_and_ps(_mm_shuffle_ps(t, t, _MM_SHUFFLE(3, 1, 0, 2)), xyz);
+        }
+        __m128 r, p = _mm_setzero_ps();
+        uint32_t bad;
+        if constexpr (!product)
+        {
+            if constexpr (AR == AR_ADD) r = _mm_add_ps(left, right);
+            else if constexpr (AR == AR_SUB) r = _mm_sub_ps(left, right);
+            else r = _mm_mul_ps(left, right);
+            const __m128i ra = _mm_and_si128(_mm_castps_si128(r), absMask);
+            bad = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(ra, _mm_set1_epi32(0x7F7FFFFF))))) & destC;
+        }
+        else
+        {
+            p = _mm_mul_ps(left, right);
+            r = AR == AR_MADD ? _mm_add_ps(a, p) : _mm_sub_ps(a, p);
+            if constexpr (cross)
+                r = _mm_and_ps(r, _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0)));
+            const __m128i ra = _mm_and_si128(_mm_castps_si128(r), absMask);
+            const __m128i pa = _mm_and_si128(_mm_castps_si128(p), absMask);
+            // pa in [2^-78, 2^127): shifted so that the range starts at INT_MIN.
+            constexpr uint32_t kLow = (127u - 78u) << 23, kHigh = (127u + 127u) << 23;
+            const __m128i ps = _mm_add_epi32(pa, _mm_set1_epi32(static_cast<int>(0x80000000u - kLow)));
+            const __m128i pOk = _mm_cmplt_epi32(ps, _mm_set1_epi32(static_cast<int>(0x80000000u + (kHigh - kLow))));
+            const __m128i rBig = _mm_cmpgt_epi32(ra, _mm_set1_epi32(static_cast<int>(kHigh - 1u)));
+            bad = ~static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_andnot_si128(rBig, pOk)))) & destC;
+            if constexpr (cross)
+                bad &= 7u;
+            if (bad)
+            {
+                // A zero product because of a zero factor is fine (r = a + +-0), unless r itself is out of range.
+                const __m128 zero = _mm_setzero_ps();
+                const __m128 zf = _mm_or_ps(_mm_cmpeq_ps(left, zero), _mm_cmpeq_ps(right, zero)); // DAZ: denormals too
+                const __m128 zeroP = _mm_and_ps(zf, _mm_cmpeq_ps(p, zero));
+                bad &= ~static_cast<uint32_t>(_mm_movemask_ps(_mm_andnot_ps(_mm_castsi128_ps(rBig), zeroP)));
+            }
+        }
+        if (bad)
+            return fmacSlow<AR>(s, t, a, destC, flags);
+        if (flags)
+        {
+            const __m128 zero = _mm_setzero_ps();
+            const uint32_t zc = static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpeq_ps(r, zero))) & destC;
+            const uint32_t sc = static_cast<uint32_t>(_mm_movemask_ps(r)) & destC;
+            if (zc)
+            {
+                // Exactly zero, or an underflow (another flag) / a sum whose product had a rounding error?
+                __m128 exact;
+                if constexpr (AR == AR_ADD) exact = _mm_cmpeq_ps(left, _mm_xor_ps(right, _mm_set1_ps(-0.0f)));
+                else if constexpr (AR == AR_SUB) exact = _mm_cmpeq_ps(left, right);
+                else if constexpr (product) exact = _mm_cmpeq_ps(p, zero); // checked above: a factor is 0
+                else exact = _mm_or_ps(_mm_cmpeq_ps(left, zero), _mm_cmpeq_ps(right, zero));
+                if ((zc & ~static_cast<uint32_t>(_mm_movemask_ps(exact))) != 0u)
+                    return fmacSlow<AR>(s, t, a, destC, flags);
+            }
+            flags->mac = kRev4[zc] | (static_cast<uint32_t>(kRev4[sc]) << 4);
+            flags->status = statusFromFlags(zc, sc, 0u, 0u);
+            uint32_t sticky = 0u;
+            if constexpr (product)
+            {
+                const uint32_t pz = static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpeq_ps(p, zero))) & destC;
+                const uint32_t ps = static_cast<uint32_t>(_mm_movemask_ps(p)) & destC;
+                sticky = statusFromFlags(pz, ps, 0u, 0u);
+            }
+            flags->extraSticky = sticky;
+        }
+        return r;
+    }
+#else
+    inline constexpr bool kHostVuMode = false;
+    template <uint32_t AR>
+    VU_INLINE __m128 fmac(__m128 s, __m128 t, __m128 a, uint32_t destC, FmacFlags *flags = nullptr)
+    {
+        return fmacChecked<AR>(s, t, a, destC, flags);
+    }
+#endif
+
+    // Host float mode of a native run: round toward zero, FTZ and DAZ (see fmac). Restored when it goes out of scope;
+    // the engines need the plain mode.
+    class RunMode
+    {
+    public:
+        RunMode() : m_rounding(std::fegetround())
+        {
+            std::fesetround(FE_TOWARDZERO);
+#if !defined(USE_SSE2NEON)
+            m_csr = _mm_getcsr();
+            _mm_setcsr(m_csr | kCsrFtzDaz);
+#endif
+        }
+        ~RunMode()
+        {
+#if !defined(USE_SSE2NEON)
+            _mm_setcsr(m_csr);
+#endif
+            if (m_rounding != -1)
+                std::fesetround(m_rounding);
+        }
+        RunMode(const RunMode &) = delete;
+        RunMode &operator=(const RunMode &) = delete;
+
+    private:
+        int m_rounding;
+        uint32_t m_csr = 0;
+    };
+
     // The ACC forms MADDA/MSUBA use product sticky flags; OPMULA does not (calculateFmacProductSticky).
     // fmac<AR_MADD>/<AR_MSUB> already do; fmac<AR_OPMULA> does not.
 
-    VU_INLINE __m128 vmax(__m128 s, __m128 t) { return _mm_max_ps(normPs(s), normPs(t)); }
-    VU_INLINE __m128 vmin(__m128 s, __m128 t) { return _mm_min_ps(normPs(s), normPs(t)); }
+    VU_INLINE __m128 vmax(__m128 s, __m128 t) { return g_vuMaxMinRaw ? vuMaxRawPs(s, t) : _mm_max_ps(normPs(s), normPs(t)); }
+    VU_INLINE __m128 vmin(__m128 s, __m128 t) { return g_vuMaxMinRaw ? vuMinRawPs(s, t) : _mm_min_ps(normPs(s), normPs(t)); }
 
     // ITOF0/4/12/15 (scale = 0, 4, 12, 15).
     VU_INLINE __m128 itof(__m128 v, uint32_t scale)
@@ -386,8 +519,12 @@ namespace hle
     // Program implementations.
     Result runWorldA(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runSkin(Ctx &ctx, uint32_t entryPc, bool mscal);
+    void runSkinInit(Ctx &ctx);
     Result runBuildingDN(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runLitFX(Ctx &ctx, uint32_t entryPc, bool mscal);
+    Result runLitFXPasses(Ctx &ctx, uint32_t entryPc, bool mscal);
+    Result runLitPlain(Ctx &ctx, uint32_t entryPc, bool mscal);
+    Result runSprites(Ctx &ctx, uint32_t entryPc, bool mscal);
 }
 }
 

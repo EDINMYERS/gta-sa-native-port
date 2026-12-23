@@ -4,6 +4,7 @@
 #include "ps2_stubs.h"
 #include "runtime/ps2_mc_root.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -13,6 +14,11 @@
 #include <cstring>
 #include <cstdlib>
 #include <chrono>
+#include <iterator>
+#if defined(_WIN32)
+#include <io.h>
+#include <sys/locking.h>
+#endif
 
 using namespace ps2_syscalls;
 
@@ -163,6 +169,117 @@ namespace
             ioPaths.cdRoot = paths.cdRoot;
             ioPaths.mcRoot = paths.mcRoot;
             PS2Runtime::setIoPaths(ioPaths);
+        }
+    };
+
+    std::string readHostFile(const std::filesystem::path &path)
+    {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+
+    void writeHostFile(const std::filesystem::path &path, const std::string &content)
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << content;
+    }
+
+    // A card with the save folder of GTA SA, and the calls the game makes on it. The folder name is not ASCII on purpose.
+    struct SaveCard
+    {
+        static constexpr uint32_t kPathAddr = GUEST_STRING_AREA_START + 0x400;
+        static constexpr uint32_t kDataAddr = 0x10000;
+
+        TestContext test;
+        std::filesystem::path root = test.paths.base / std::filesystem::path(u8"Kärte 存档");
+        std::filesystem::path previousRoot = test.paths.base / std::filesystem::path(u8"Kärte 存档 previous saves");
+        std::filesystem::path card = root / "BASLUS-20946GTA50000";
+        std::filesystem::path previous = previousRoot / "BASLUS-20946GTA50000";
+        std::filesystem::path note = previousRoot / "save in progress.txt";
+
+        SaveCard()
+        {
+            std::filesystem::create_directories(card);
+            PS2Runtime::IoPaths ioPaths = PS2Runtime::getIoPaths();
+            ioPaths.mcRoot = root;
+            PS2Runtime::setIoPaths(ioPaths);
+            start();
+        }
+
+        int32_t call(void (*stub)(uint8_t *, R5900Context *, PS2Runtime *), uint32_t a0, uint32_t a1 = 0u,
+                     uint32_t a2 = 0u, uint32_t a3 = 0u, uint32_t t0 = 0u, uint32_t t1 = 0u)
+        {
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, a0);
+            setRegU32(test.ctx, 5, a1);
+            setRegU32(test.ctx, 6, a2);
+            setRegU32(test.ctx, 7, a3);
+            setRegU32(test.ctx, 8, t0);
+            setRegU32(test.ctx, 9, t1);
+            stub(test.rdram.data(), &test.ctx, nullptr);
+            return syncMc(test.rdram);
+        }
+
+        uint32_t path(const std::string &name)
+        {
+            writeGuestString(test.rdram.data(), kPathAddr, name);
+            return kPathAddr;
+        }
+
+        // Also a start after a crash: files that are still open are given up, nothing is finished.
+        void start()
+        {
+            clearContext(test.ctx);
+            ps2_stubs::sceMcInit(test.rdram.data(), &test.ctx, nullptr);
+            call(ps2_stubs::sceMcChdir, 0u, 0u, path("/BASLUS-20946GTA50000"));
+        }
+
+        int32_t remove(const std::string &name) { return call(ps2_stubs::sceMcDelete, 0u, 0u, path(name)); }
+        int32_t open(const std::string &name) { return call(ps2_stubs::sceMcOpen, 0u, 0u, path(name), 0x203u); }
+        int32_t close(int32_t fd) { return call(ps2_stubs::sceMcClose, static_cast<uint32_t>(fd)); }
+
+        int32_t write(int32_t fd, const std::string &data)
+        {
+            std::memcpy(test.rdram.data() + kDataAddr, data.data(), data.size());
+            return call(ps2_stubs::sceMcWrite, static_cast<uint32_t>(fd), kDataAddr, static_cast<uint32_t>(data.size()));
+        }
+
+        int32_t save(const std::string &name, const std::string &data)
+        {
+            const int32_t fd = open(name);
+            write(fd, data);
+            return close(fd);
+        }
+
+        // What the game sees in the save folder, without "." and "..".
+        std::string list()
+        {
+            const int32_t count = call(ps2_stubs::sceMcGetDir, 0u, 0u, path("*"), 0u, 24u, GUEST_MC_TABLE_ADDR);
+            const auto *entries = reinterpret_cast<const SceMcTblGetDir *>(test.rdram.data() + GUEST_MC_TABLE_ADDR);
+            std::string names;
+            for (int32_t i = 2; i < count; ++i)
+            {
+                names += (names.empty() ? "" : "|") + std::string(entries[i].entryName);
+            }
+            return names;
+        }
+
+        // The files kept for this folder.
+        std::string listPrevious()
+        {
+            std::vector<std::string> found;
+            std::error_code ec;
+            for (const auto &entry : std::filesystem::directory_iterator(previous, ec))
+            {
+                found.push_back(entry.path().filename().string());
+            }
+            std::sort(found.begin(), found.end());
+            std::string names;
+            for (const std::string &name : found)
+            {
+                names += (names.empty() ? "" : "|") + name;
+            }
+            return names;
         }
     };
 }
@@ -557,6 +674,26 @@ void register_ps2_runtime_io_tests()
             t.Equals(syncMc(test.rdram, &cmd), 0, "sceMcClose should finish successfully");
             t.Equals(cmd, 0x03, "sceMcSync should report CLOSE as the last command");
 
+            // GTA SA keeps the handle in one byte, so handles must be used again instead of growing with every open.
+            for (int i = 0; i < 200; ++i)
+            {
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, 0u);
+                setRegU32(test.ctx, 5, 0u);
+                setRegU32(test.ctx, 6, fileAddr);
+                setRegU32(test.ctx, 7, PS2_FIO_O_RDWR);
+                ps2_stubs::sceMcOpen(test.rdram.data(), &test.ctx, nullptr);
+                const int32_t again = syncMc(test.rdram, &cmd);
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, static_cast<uint32_t>(again));
+                ps2_stubs::sceMcClose(test.rdram.data(), &test.ctx, nullptr);
+                if (again != fd || syncMc(test.rdram, &cmd) != 0)
+                {
+                    t.IsTrue(false, "sceMcOpen should use a closed handle again");
+                    break;
+                }
+            }
+
             const std::filesystem::path hostPath = test.paths.mcRoot / "SAVEDATA" / "test.bin";
             t.IsTrue(std::filesystem::exists(hostPath), "sceMcOpen/sceMcWrite should create the host file under mcRoot");
         });
@@ -656,6 +793,180 @@ void register_ps2_runtime_io_tests()
             t.IsTrue(syncMc(test.rdram, &cmd) <= -10, "slot 2 (mc1) should report no card (result <= -10)");
             t.Equals(readGuestS32(test.rdram.data(), typeAddr), 0, "slot 2 (mc1) should report card type 0 (none)");
         });
+
+        const std::string oldSave(1000u, 'A');
+        const std::string newSave(1000u, 'B');
+
+        tc.Run("replacing a save keeps the version before it, one per slot, out of the game's sight", [=](TestCase &t)
+        {
+            SaveCard mc;
+            writeHostFile(mc.card / "1  Big Smoke.b", oldSave);
+            writeHostFile(mc.card / "2Ryder.b", "slot 2");
+            constexpr uint32_t freeAddr = GUEST_BUFFER_AREA_START + 0x904;
+            mc.call(ps2_stubs::sceMcGetInfo, 0u, 0u, 0u, freeAddr);
+            const int32_t freeBefore = readGuestS32(mc.test.rdram.data(), freeAddr);
+
+            t.Equals(mc.remove("1  Big Smoke.b"), 0, "deleting the old save should succeed");
+            t.IsFalse(std::filesystem::exists(mc.card / "1  Big Smoke.b"), "the old save should leave the card");
+            const int32_t fd = mc.open("1Sweet.b");
+            t.IsTrue(fd > 0, "the new save should open");
+            t.IsTrue(std::filesystem::exists(mc.note), "a replacement should be noted until it is complete");
+            t.Equals(mc.write(fd, newSave), 1000, "the new save should be written");
+            t.Equals(mc.close(fd), 0, "the new save should close");
+
+            t.IsFalse(std::filesystem::exists(mc.note), "the note should go when the new save is complete");
+            t.Equals(mc.listPrevious(), std::string("1  Big Smoke.b"), "the old save should be kept");
+            t.Equals(readHostFile(mc.previous / "1  Big Smoke.b"), oldSave, "the old save should be kept unchanged");
+            t.Equals(mc.list(), std::string("1Sweet.b|2Ryder.b"), "the game should only see the card");
+            mc.call(ps2_stubs::sceMcGetInfo, 0u, 0u, 0u, freeAddr);
+            t.Equals(readGuestS32(mc.test.rdram.data(), freeAddr), freeBefore, "kept saves should not take space on the card");
+            mc.start();
+            t.Equals(mc.list(), std::string("1Sweet.b|2Ryder.b"), "a complete save should survive the next start");
+
+            mc.remove("1Sweet.b");
+            t.Equals(mc.save("1OG Loc.b", oldSave), 0, "a second replacement should succeed");
+            mc.remove("2Ryder.b");
+            t.Equals(mc.save("2Ryder.b", newSave), 0, "a replacement under the same name should succeed");
+            t.Equals(mc.listPrevious(), std::string("1Sweet.b|2Ryder.b"), "one version should be kept per slot");
+            t.Equals(readHostFile(mc.previous / "2Ryder.b"), std::string("slot 2"), "slot 2 should keep its own old save");
+        });
+
+        tc.Run("a save that was cut off is replaced by the version before it at the next start", [=](TestCase &t)
+        {
+            for (const std::string name : {"1Sweet.b", "1  Big Smoke.b"}) // another name, the same name
+            {
+                for (const size_t written : {size_t{0}, size_t{400}})
+                {
+                    SaveCard mc;
+                    writeHostFile(mc.card / "1  Big Smoke.b", oldSave);
+                    const auto time = std::filesystem::last_write_time(mc.card / "1  Big Smoke.b") - std::chrono::hours(5);
+                    std::filesystem::last_write_time(mc.card / "1  Big Smoke.b", time);
+
+                    mc.remove("1  Big Smoke.b");
+                    const int32_t fd = mc.open(name);
+                    mc.write(fd, newSave.substr(0u, written));
+                    mc.start();
+                    t.Equals(mc.list(), std::string("1  Big Smoke.b"), "the old save should be back, alone in its slot");
+                    t.Equals(readHostFile(mc.card / "1  Big Smoke.b"), oldSave, "the old save should be back unchanged");
+                    t.IsTrue(std::filesystem::last_write_time(mc.card / "1  Big Smoke.b") == time,
+                             "the old save should keep its date: the game loads the newest one");
+                    t.IsFalse(std::filesystem::exists(mc.note), "the note should be used once");
+
+                    mc.remove("1  Big Smoke.b");
+                    t.Equals(mc.save(name, newSave), 0, "saving should work again after that");
+                    t.Equals(mc.listPrevious(), std::string("1  Big Smoke.b"), "and keep the old save again");
+                }
+            }
+        });
+
+        tc.Run("a save comes back by itself only when the game was replacing it", [=](TestCase &t)
+        {
+            {
+                SaveCard mc;
+                writeHostFile(mc.card / "1  Big Smoke.b", oldSave);
+                mc.remove("1  Big Smoke.b");
+                mc.start();
+                t.Equals(mc.list(), std::string(), "a delete alone may be meant: it should stay deleted");
+                t.Equals(mc.listPrevious(), std::string("1  Big Smoke.b"), "but the save should be kept");
+            }
+            {
+                SaveCard mc;
+                writeHostFile(mc.card / "1  Big Smoke.b", oldSave);
+                mc.remove("1  Big Smoke.b");
+                mc.list(); // the menu looks at the card after deleting a save
+                mc.write(mc.open("1Sweet.b"), "cut off");
+                mc.start();
+                t.Equals(mc.list(), std::string("1Sweet.b"), "a save deleted in the menu should not come back");
+                t.Equals(mc.listPrevious(), std::string("1  Big Smoke.b"), "but it should be kept");
+            }
+            {
+                SaveCard mc;
+                writeHostFile(mc.card / "1  Big Smoke.b", oldSave);
+                mc.remove("1  Big Smoke.b");
+                mc.write(mc.open("2Sweet.b"), "cut off");
+                mc.start();
+                t.Equals(mc.list(), std::string("2Sweet.b"), "another slot is not a replacement");
+            }
+            {
+                SaveCard mc;
+                writeHostFile(mc.card / "1  Big Smoke.b", oldSave);
+                mc.remove("1  Big Smoke.b");
+                mc.write(mc.open("1Sweet.b"), newSave);
+                mc.start();
+                t.Equals(mc.list(), std::string("1Sweet.b"), "a new save of full size should stay");
+                t.Equals(mc.listPrevious(), std::string("1  Big Smoke.b"), "with the old one kept");
+            }
+            {
+                SaveCard mc;
+                writeHostFile(mc.card / "1  Big Smoke.b", oldSave);
+                mc.remove("1  Big Smoke.b");
+                mc.write(mc.open("1Sweet.b"), "cut off");
+                writeHostFile(mc.card / "1Copied by hand.b", oldSave);
+                mc.start();
+                t.Equals(mc.list(), std::string("1Copied by hand.b|1Sweet.b"), "a slot with another save should be left alone");
+            }
+        });
+
+        tc.Run("a cut off save does not push out the complete version that is kept", [=](TestCase &t)
+        {
+            SaveCard mc;
+            std::filesystem::create_directories(mc.previous);
+            writeHostFile(mc.previous / "1  Big Smoke.b", oldSave);
+            writeHostFile(mc.card / "1Sweet.b", "cut off");
+            t.Equals(mc.remove("1Sweet.b"), 0, "the cut off save should be deleted");
+            const int32_t fd = mc.open("1Ryder.b");
+            t.Equals(mc.listPrevious(), std::string("1  Big Smoke.b"), "the complete save should still be kept");
+            mc.write(fd, "cut off again");
+            mc.start();
+            t.Equals(mc.list(), std::string("1  Big Smoke.b"), "and come back when the next save is cut off as well");
+        });
+
+        tc.Run("a file that is overwritten without a delete is kept too", [=](TestCase &t)
+        {
+            SaveCard mc;
+            writeHostFile(mc.card / "1  Big Smoke.b", oldSave);
+            t.Equals(mc.save("1  Big Smoke.b", newSave), 0, "overwriting should succeed");
+            t.Equals(readHostFile(mc.card / "1  Big Smoke.b"), newSave, "the card should hold the new save");
+            t.Equals(readHostFile(mc.previous / "1  Big Smoke.b"), oldSave, "the old save should be kept");
+            t.Equals(mc.listPrevious(), std::string("1  Big Smoke.b"), "nothing else should be left there");
+            t.IsFalse(std::filesystem::exists(mc.note), "the note should be gone");
+        });
+
+        tc.Run("saving works when the previous version cannot be kept", [=](TestCase &t)
+        {
+            SaveCard mc;
+            writeHostFile(mc.previousRoot, "a file where the folder should be");
+            writeHostFile(mc.card / "1  Big Smoke.b", oldSave);
+            t.Equals(mc.remove("1  Big Smoke.b"), 0, "deleting should succeed");
+            t.Equals(mc.save("1Sweet.b", newSave), 0, "saving should succeed");
+            mc.start();
+            t.Equals(mc.list(), std::string("1Sweet.b"), "the card should hold the new save only");
+            t.Equals(readHostFile(mc.card / "1Sweet.b"), newSave, "the new save should be complete");
+        });
+
+#if defined(_WIN32)
+        tc.Run("a save that fails leaves the version before it in its slot", [=](TestCase &t)
+        {
+            SaveCard mc;
+            writeHostFile(mc.card / "1  Big Smoke.b", oldSave);
+            mc.remove("1  Big Smoke.b");
+            const int32_t fd = mc.open("1Sweet.b");
+            t.Equals(mc.write(fd, newSave.substr(0u, 400u)), 400, "the first block should be written");
+
+            // Another program locks the next bytes, so the second write fails.
+            FILE *other = ::_wfopen((mc.card / "1Sweet.b").c_str(), L"r+b");
+            std::fseek(other, 400, SEEK_SET);
+            t.Equals(::_locking(::_fileno(other), _LK_NBLCK, 600), 0, "the test should get its lock");
+            t.IsTrue(mc.write(fd, newSave.substr(0u, 600u)) < 0, "the second block should fail");
+            std::fseek(other, 400, SEEK_SET);
+            ::_locking(::_fileno(other), _LK_UNLCK, 600);
+            std::fclose(other);
+
+            t.IsTrue(mc.close(fd) < 0, "the game should hear that saving failed");
+            t.Equals(mc.list(), std::string("1  Big Smoke.b"), "the old save should be back at once");
+            t.Equals(readHostFile(mc.card / "1  Big Smoke.b"), oldSave, "the old save should be unchanged");
+        });
+#endif
 
         tc.Run("mc0 root precedence: PS2X_MC0_DIR > Documents > legacy", [](TestCase &t)
         {

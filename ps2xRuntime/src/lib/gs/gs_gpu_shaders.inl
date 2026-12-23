@@ -117,11 +117,18 @@ void main()
 //  p4: LOD control (bit0 LOD on, bit1 LCM, bits2-4 max level, bit5 mipmap linear, bit6 MMAG linear, bit7 MMIN
 //      linear, bits8-9 L), K as float bits, level 1, level 2   (level n = tbp | tbw << 14)
 //  p5: levels 3-6
+// RES (kDrawFsBody, kLoadFsBody, kFlushCsBody): render-target pixels per GS pixel and axis, a #define put in front of the
+// body (see resDefine in gs_gpu_backend.cpp). RES 1 compiles exactly the text without the scaled parts.
+// RES > 1 and p1.x bit 12: the texture is a render target, sampled at its own resolution (uDirect); then
+//  p2.y: its rows in GS pixels | its width / 64 << 12 | 16-bit target << 31
 static const char *kDrawFsBody = R"GLSL(
 layout(std430, binding = 2) readonly buffer ClutBuf { uint clut[]; };
 struct Params { uvec4 p0; uvec4 p1; uvec4 p2; uvec4 p3; uvec4 p4; uvec4 p5; };
 layout(std430, binding = 3) readonly buffer ParamBuf { Params params[]; };
 layout(binding = 1) uniform sampler2D uFrame;
+#if RES > 1
+layout(binding = 2) uniform sampler2D uDirect;
+#endif
 uniform uint uPass;
 noperspective in vec4 vColor;
 noperspective in vec3 vTex;
@@ -195,6 +202,98 @@ uvec4 fetchTexelAt(uint bp, uint bw, int u, int v, Params P)
 {
     return convertTexel(readPixel(P.p0.z, bp, bw, uint(u), uint(v)), P);
 }
+#if RES > 1
+// Wraps a render-target pixel coordinate in GS texels, keeping the position inside the texel; a clamped coordinate
+// takes the outermost pixel of the edge texel.
+int wrapDirect(int h, int size, uint mode, uint mn, uint mx)
+{
+    int c = h >= 0 ? h / RES : -((RES - 1 - h) / RES);
+    int fr = h - c * RES;
+    int w = wrapCoord(c, size, mode, mn, mx);
+    if (mode == 1u || mode == 2u)
+        fr = w > c ? 0 : (w < c ? RES - 1 : fr);
+    return w * RES + fr;
+}
+// sampleTexture and sampleTextureLod in one, for RES > 1: the same LOD rules and filter, but as a loop with a single texel
+// fetch. Written out per case as below, the driver's compiler needed minutes and gigabytes for it.
+// Direct source (p1.x bit 12): coordinates are its own pixels; pixels outside it come from local memory.
+uvec4 sampleScaled(vec2 tc, float q, Params P)
+{
+    uint f = P.p1.x;
+    uint lc = P.p4.x;
+    bool direct = ((f >> 12u) & 1u) != 0u;
+    bool linear = ((f >> 4u) & 1u) != 0u;
+    uint lvl = 0u;
+    int weight = 0;
+    if ((lc & 1u) != 0u)
+    {
+        uint maxLevel = (lc >> 2u) & 7u;
+        float k = uintBitsToFloat(P.p4.y);
+        float aq = abs(q) > 1.0e-8 ? abs(q) : 1.0;
+        float lod = ((lc >> 1u) & 1u) != 0u ? k : k - log2(aq) * float(1u << ((lc >> 8u) & 3u));
+        bool minify = lod > 0.0;
+        linear = ((lc >> (minify ? 7u : 6u)) & 1u) != 0u;
+        if (minify && maxLevel != 0u)
+        {
+            bool blendLevels = ((lc >> 5u) & 1u) != 0u;
+            lvl = min(uint(min(blendLevels ? lod : floor(lod + 0.5), 7.0)), maxLevel);
+            if (blendLevels && lvl < maxLevel)
+                weight = int((lod - float(lvl)) * 256.0);
+        }
+    }
+    uint psm = P.p0.z;
+    uint wrapU = f & 3u, wrapV = (f >> 2u) & 3u;
+    int levels = weight > 0 ? 2 : 1;
+    int taps = linear ? 4 : 1;
+    ivec4 result = ivec4(0);
+    for (int i = 0; i < levels; ++i)
+    {
+        uint l = lvl + uint(i);
+        uint packed = l == 0u ? 0u : (l < 3u ? P.p4[l + 1u] : P.p5[l - 3u]);
+        uint bp = l == 0u ? P.p0.x : packed & 0x3FFFu;
+        uint bw = l == 0u ? P.p0.y : max((packed >> 14u) & 0x3Fu, 1u);
+        int W = max(int(P.p0.w & 0xFFFFu) >> l, 1), H = max(int(P.p0.w >> 16u) >> l, 1);
+        uint minU = (P.p1.y & 0xFFFFu) >> l, maxU = (P.p1.y >> 16u) >> l;
+        uint minV = (P.p1.z & 0xFFFFu) >> l, maxV = (P.p1.z >> 16u) >> l;
+        vec2 at = tc * (direct ? float(RES) : 1.0 / float(1u << l)) - (linear ? 0.5 : 0.0);
+        vec2 c0 = floor(at);
+        vec2 fr = at - c0;
+        vec4 sum = vec4(0.0);
+        for (int n = 0; n < taps; ++n)
+        {
+            ivec2 o = ivec2(n & 1, n >> 1);
+            ivec2 c = ivec2(c0) + o;
+            uint raw;
+            uvec2 g;
+            bool inside = false;
+            if (direct)
+            {
+                c = ivec2(wrapDirect(c.x, W, wrapU, minU, maxU), wrapDirect(c.y, H, wrapV, minV, maxV));
+                g = uvec2(c) / uint(RES);
+                inside = g.y < (P.p2.y & 0xFFFu) && g.x < ((P.p2.y >> 12u) & 0x3Fu) * 64u;
+            }
+            else
+                g = uvec2(wrapCoord(c.x, W, wrapU, minU, maxU), wrapCoord(c.y, H, wrapV, minV, maxV));
+            if (inside)
+            {
+                vec4 t = clamp(texelFetch(uDirect, c, 0), 0.0, 1.0);
+                bool sixteen = (P.p2.y >> 31u) != 0u;
+                uvec4 b = uvec4(round(t * (sixteen ? vec4(31.0, 31.0, 31.0, 1.0) : vec4(255.0))));
+                raw = sixteen ? b.r | (b.g << 5u) | (b.b << 10u) | (b.a << 15u) : b.r | (b.g << 8u) | (b.b << 16u) | (b.a << 24u);
+                if (packedBits(psm) == 24u)
+                    raw &= 0xFFFFFFu;
+            }
+            else
+                raw = readPixel(psm, bp, bw, g.x, g.y);
+            vec4 t = vec4(convertTexel(raw, P));
+            sum += linear ? t * ((o.x != 0 ? fr.x : 1.0 - fr.x) * (o.y != 0 ? fr.y : 1.0 - fr.y)) : t;
+        }
+        ivec4 r = ivec4(clamp(floor(sum + 0.5), 0.0, 255.0));
+        result = i == 0 ? r : (result + (((r - result) * weight) >> 8)) & 0xFF;
+    }
+    return uvec4(result);
+}
+#else
 // One level: base pointer bp, buffer width bw, size W x H, REGION_CLAMP bounds shifted by the level.
 uvec4 sampleLevel(vec2 tc, Params P, uint bp, uint bw, int W, int H, uint lvl, bool linear)
 {
@@ -272,7 +371,10 @@ uvec4 sampleTexture(vec2 tc, Params P)
     bool linear = ((P.p1.x >> 4u) & 1u) != 0u;
     return sampleLevel(tc, P, P.p0.x, P.p0.y, W, H, 0u, linear);
 }
-bool alphaTest(uint test, uint a)
+#endif
+)GLSL"
+    // (two literals: MSVC takes at most 16,380 characters in one)
+    R"GLSL(bool alphaTest(uint test, uint a)
 {
     if ((test & 1u) == 0u)
         return true;
@@ -310,8 +412,17 @@ void main()
             tc = floor(vTex.xy * 16.0 + 0.5) / 16.0;
         else
             tc = vTex.xy;
+#if RES > 1
+        // A direct source has finer pixels than the 1/16 texel steps of UV: keep the exact position.
+        if (((f >> 12u) & 1u) != 0u && (mode == 1u || mode == 2u))
+            tc = mode == 1u ? vTex.xy / 16.0 : vTex.xy;
+#endif
         // vTex.z carries the vertex Q in every mode (STQ divides by it; UV and sprite modes keep it for LOD).
+#if RES > 1
+        uvec4 t = sampleScaled(tc, vTex.z, P);
+#else
         uvec4 t = (P.p4.x & 1u) != 0u ? sampleTextureLod(tc, vTex.z, P) : sampleTexture(tc, P);
+#endif
         bool tcc = ((f >> 5u) & 1u) != 0u;
         uint tfx = (f >> 6u) & 3u;
         if (tfx == 0u)
@@ -341,8 +452,13 @@ void main()
         discard;
     uint ctl = P.p2.w;
     uint scan = (ctl >> 9u) & 3u;
+#if RES > 1
+    if (scan != 0u && ((uint(gl_FragCoord.y) / uint(RES)) & 1u) == scan - 1u)
+        discard;
+#else
     if (scan != 0u && (uint(gl_FragCoord.y) & 1u) == scan - 1u)
         discard;
+#endif
     bool abe = ((ctl >> 24u) & 1u) != 0u;
     uint fix = (ctl >> 16u) & 0xFFu;
     if (((ctl >> 26u) & 1u) != 0u)
@@ -435,6 +551,9 @@ out vec4 oColor;
 void main()
 {
     uvec2 p = uvec2(gl_FragCoord.xy);
+#if RES > 1
+    p /= uint(RES);
+#endif
     uint v = readPixel(uRt.x, uRt.y, uRt.z, p.x, p.y);
     if (uRt.w == 0u)
         oColor = vec4(float(v & 0xFFu), float((v >> 8u) & 0xFFu), float((v >> 16u) & 0xFFu), float(v >> 24u)) / 255.0;
@@ -461,7 +580,17 @@ void main()
     uvec2 p = gl_GlobalInvocationID.xy + uOrigin;
     if (p.x >= uSize.x || p.y >= uSize.y)
         return;
+#if RES > 1
+    // The value at the GS pixel's centre, not an average of its pixels: local memory then holds what RES 1 would have
+    // written there. At an even RES the centre lies between four pixels: their mean for colours; depth and alpha (masks)
+    // keep one pixel's value.
+    ivec2 at = ivec2(p) * RES + (RES - 1) / 2;
+    vec4 t = clamp(texelFetch(uSrc, at, 0), 0.0, 1.0);
+    if ((RES & 1) == 0 && uRt.w != 2u)
+        t.rgb = clamp((t.rgb + texelFetch(uSrc, at + ivec2(1, 0), 0).rgb + texelFetch(uSrc, at + ivec2(0, 1), 0).rgb + texelFetch(uSrc, at + 1, 0).rgb) * 0.25, 0.0, 1.0);
+#else
     vec4 t = clamp(texelFetch(uSrc, ivec2(p), 0), 0.0, 1.0);
+#endif
     uint v;
     if (uRt.w == 0u)
     {
@@ -479,6 +608,50 @@ void main()
         v = uint(min(round(t.r * scale), scale - 1.0));
     }
     writePixel(uRt.x, uRt.y, uRt.z, p.x, p.y, v);
+}
+)GLSL";
+
+// Presentation at the drawing resolution: the CRTC merge of GSCpuBackend::PresentFromLocalMemory, from the displayed
+// buffers' render targets. uC1/uC2 = (DBX, DBY, 0 off / 1 32-bit / 2 24-bit / 3 16-bit, line doubling); uS1/uS2 = shown
+// size in GS pixels; uMerge = (both circuits, factor from ALP, ALP, SLBG); uBack = BGCOLOR. Used with RES > 1 only.
+static const char *kPresentFsBody = R"GLSL(
+layout(binding = 0) uniform sampler2D uSrc1;
+layout(binding = 1) uniform sampler2D uSrc2;
+uniform uvec4 uC1, uC2, uMerge;
+uniform uvec2 uS1, uS2;
+uniform uint uBack;
+out vec4 oColor;
+uvec4 circuit(sampler2D s, uvec4 c, uvec2 at)
+{
+    vec4 t = clamp(texelFetch(s, ivec2(c.xy * uint(RES) + uvec2(at.x, c.w != 0u ? at.y / 2u : at.y)), 0), 0.0, 1.0);
+    if (c.z == 3u)
+    {
+        uvec4 v = uvec4(round(t * vec4(31.0, 31.0, 31.0, 1.0)));
+        return uvec4((v.rgb << 3u) | (v.rgb >> 2u), v.a << 7u);
+    }
+    uvec4 v = uvec4(round(t * 255.0));
+    return uvec4(v.rgb, c.z == 2u ? 255u : v.a);
+}
+void main()
+{
+    uvec2 at = uvec2(gl_FragCoord.xy);
+    ivec3 o;
+    if (uMerge.x == 0u)
+        o = ivec3((uC1.z != 0u ? circuit(uSrc1, uC1, at) : circuit(uSrc2, uC2, at)).rgb);
+    else
+    {
+        o = ivec3(uBack & 0xFFu, (uBack >> 8u) & 0xFFu, (uBack >> 16u) & 0xFFu);
+        if (uMerge.w == 0u && all(lessThan(at, uS2 * uint(RES))))
+            o = ivec3(circuit(uSrc2, uC2, at).rgb);
+        if (all(lessThan(at, uS1 * uint(RES))))
+        {
+            uvec4 c = circuit(uSrc1, uC1, at);
+            int factor = int(uMerge.y != 0u ? uMerge.z : min(255u, c.a * 2u));
+            ivec3 d = (ivec3(c.rgb) - o) * factor;
+            o = clamp(o + sign(d) * (abs(d) / 255), ivec3(0), ivec3(255));
+        }
+    }
+    oColor = vec4(vec3(o) / 255.0, 1.0);
 }
 )GLSL";
 

@@ -20,6 +20,7 @@
 #include "ps2_audio_stream.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "ps2_vif1_async.h"
+#include "ps2_present_upscale.h"
 #include "ps2_guest_layout.h"
 
 #include <cmath>
@@ -48,6 +49,9 @@ std::atomic<int> g_ps2xFullscreen{[]() { const char *e = std::getenv("PS2X_FULLS
 // FXAA on the presented frame (1) or not (0, default: the PS2 look). PS2X_AA=1 starts with it on; game glue may set
 // it (PC-style Display option, 12-16).
 std::atomic<int> g_ps2xAntiAlias{[]() { const char *e = std::getenv("PS2X_AA"); return (e && e[0] == '1') ? 1 : 0; }()};
+// How the picture is enlarged to the window: 0 = bilinear (default), 1 = FSR 1 (ps2_present_upscale.h). PS2X_UPSCALE sets
+// the start value; game glue may set it (PC-style Display option, 12-23).
+std::atomic<int> g_ps2xUpscale{[]() { const char *e = std::getenv("PS2X_UPSCALE"); return (e && e[0] == '1') ? 1 : 0; }()};
 
 namespace
 {
@@ -89,6 +93,36 @@ void main()
     finalColor = vec4(rgb, texM.a) * colDiffuse * fragColor;
 }
 )glsl";
+
+    // 12-12: scale the PS2 frame to the window with bilinear filtering, like PCSX2's default (raylib's default is
+    // nearest, which shows every PS2 pixel as a square block at 1080p..4K). PS2X_PRESENT_FILTER=nearest keeps the old look.
+    void setFrameFilter(const Texture2D &tex)
+    {
+        static const bool s_nearest = []() { const char *e = std::getenv("PS2X_PRESENT_FILTER"); return e && std::strcmp(e, "nearest") == 0; }();
+        SetTextureFilter(tex, s_nearest ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
+    }
+
+    void fitFrameTexture(Texture2D &tex, int width, int height)
+    {
+        if (tex.width == width && tex.height == height)
+            return;
+        const Image blank = GenImageColor(width, height, BLANK);
+        UnloadTexture(tex);
+        tex = LoadTextureFromImage(blank);
+        UnloadImage(blank);
+        setFrameFilter(tex);
+    }
+
+    // FSR sharpening in stops below the strongest: PS2X_FSR_SHARPNESS, 0 (sharpest) .. 2, default 0.2 (AMD's own default).
+    float fsrSharpness()
+    {
+        static const float s_value = []() {
+            const char *e = std::getenv("PS2X_FSR_SHARPNESS");
+            const float stops = (e && *e) ? std::clamp(static_cast<float>(std::atof(e)), 0.0f, 2.0f) : 0.2f;
+            return std::exp2(-stops);
+        }();
+        return s_value;
+    }
 }
 
 // Conditional recompiler patches ([patches].conditional in the TOML): generated code runs the patched version of
@@ -150,6 +184,9 @@ namespace
         const char *value = std::getenv("PS2X_EE_PROFILE");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
+
+    // PS2X_DISPATCH_PROFILE and the EE profile count every lookup, so all calls then go through lookupFunction.
+    const bool g_countLookups = g_eeProfile || std::getenv("PS2X_DISPATCH_PROFILE") != nullptr;
 
     // Times one memory-mapped access for [perf:ee]: io_w/io_r for registers and VU memory, kick
     // (with EE-thread CPU share, so blocking on the GS thread shows as cpu < 100%) for DMAC CHCR
@@ -620,8 +657,10 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                 const uint64_t underruns = spu2AudioUnderruns();
                 const uint64_t audioDrops = spu2AudioLatencyDroppedFrames();
                 const uint64_t pushed = spu2AudioPushedFrames();
+                double trailMs = 0.0, trailMaxMs = 0.0;
+                ps2vif1async::takePictureTrail(trailMs, trailMaxMs);
                 std::fprintf(stderr,
-                             "[perf] vsync=%llu guest_vps=%.1f host_fps=%.1f black_frames=%u last_black(tick=%llu dispfbp=0x%x srcfbp=0x%x) audio_rate=%.0f audio_underruns=+%llu audio_dropped_frames=+%llu\n",
+                             "[perf] vsync=%llu guest_vps=%.1f host_fps=%.1f black_frames=%u last_black(tick=%llu dispfbp=0x%x srcfbp=0x%x) audio_rate=%.0f audio_underruns=+%llu audio_dropped_frames=+%llu picture_behind_ms=%.0f max=%.0f\n",
                              static_cast<unsigned long long>(currentTick),
                              static_cast<double>(currentTick - s_lastTick) / elapsed,
                              static_cast<double>(s_hostFrames) / elapsed,
@@ -631,7 +670,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                              s_lastBlackSourceFbp,
                              static_cast<double>(pushed - s_lastPushed) / elapsed,
                              static_cast<unsigned long long>(underruns - s_lastUnderruns),
-                             static_cast<unsigned long long>(audioDrops - s_lastAudioDrops));
+                             static_cast<unsigned long long>(audioDrops - s_lastAudioDrops),
+                             trailMs, trailMaxMs);
                 s_lastReport = now;
                 s_lastTick = currentTick;
                 s_hostFrames = 0u;
@@ -670,6 +710,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &usedPreferredDisplaySource))
     {
         Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
+        fitFrameTexture(tex, FB_WIDTH, FB_HEIGHT);
         UpdateTexture(tex, blank.data);
         UnloadImage(blank);
         outWidth = FB_WIDTH;
@@ -731,6 +772,20 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastPreferred = usedPreferredDisplaySource;
     s_lastWidth = width;
     s_lastHeight = height;
+
+    // A frame larger than the PS2's (the GPU renderer's resolution setting) gets a texture of its own size; back to the
+    // usual one when frames are PS2-sized again (movies, resolution 1x).
+    const bool large = (width > FB_WIDTH || height > FB_HEIGHT) && s_scratch.size() >= static_cast<size_t>(width) * height * 4u;
+    const int texWidth = large ? static_cast<int>(width) : FB_WIDTH, texHeight = large ? static_cast<int>(height) : FB_HEIGHT;
+    fitFrameTexture(tex, texWidth, texHeight);
+    if (large)
+    {
+        UpdateTexture(tex, s_scratch.data());
+        outWidth = width;
+        outHeight = height;
+        s_hasUploadedFrame = true;
+        return;
+    }
 
     std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
     if (!s_scratch.empty() && width != 0u && height != 0u)
@@ -1037,7 +1092,9 @@ bool PS2Runtime::initialize(const char *title)
 #if defined(PLATFORM_VITA)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
-        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+        // An unattended test (see PS2X_PAD_SCRIPT_ONLY in ps2_pad.cpp) must not take the keyboard from another program.
+        const char *scriptOnly = std::getenv("PS2X_PAD_SCRIPT_ONLY");
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | (scriptOnly && scriptOnly[0] == '1' ? FLAG_WINDOW_UNFOCUSED : 0));
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
@@ -1858,9 +1915,13 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
+    // The usual case, a function of the main program, needs one table read; hasFunction and lookupFunction below read it again.
+    uint32_t tableSlot = 0u;
+    RecompiledFunction targetFn = generatedFunctionTableSlot(targetPc, tableSlot) ? g_ps2RecompiledFunctionTable[tableSlot] : nullptr;
+
     if (!isCall)
     {
-        if (!hasFunction(targetPc))
+        if (targetFn == nullptr && !hasFunction(targetPc))
         {
             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
         }
@@ -1870,7 +1931,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    if (!hasFunction(targetPc))
+    if (targetFn == nullptr && !hasFunction(targetPc))
     {
         reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
 
@@ -1892,7 +1953,10 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    RecompiledFunction targetFn = lookupFunction(targetPc);
+    if (targetFn == nullptr || g_countLookups)
+        targetFn = lookupFunction(targetPc);
+    else
+        pushDispatchPc(targetPc);
     const uint32_t entryPc = ctx->pc;
     targetFn(rdram, ctx, this);
 
@@ -2926,13 +2990,9 @@ void PS2Runtime::run()
     Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
     Texture2D frameTex = LoadTextureFromImage(blank);
     UnloadImage(blank);
-    // 12-12: scale the PS2 frame to the window with bilinear filtering, like PCSX2's default (raylib's default is
-    // nearest, which shows every PS2 pixel as a square block at 1080p..4K). PS2X_PRESENT_FILTER=nearest keeps the old look.
-    {
-        const char *pf = std::getenv("PS2X_PRESENT_FILTER");
-        const bool nearest = pf && std::strcmp(pf, "nearest") == 0;
-        SetTextureFilter(frameTex, nearest ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
-    }
+    setFrameFilter(frameTex);
+
+    ps2x::present::FsrUpscaler upscaler;
 
     std::atomic<bool> gameThreadFinished{false};
 
@@ -3021,6 +3081,21 @@ void PS2Runtime::run()
 
             }
         });
+#if !defined(PLATFORM_VITA)
+        // Started without a sound device (headset off): look again every 5 s, so sound starts when one appears.
+        if (!IsAudioDeviceReady())
+        {
+            static double s_nextAudioTry = 5.0; // GetTime() counts from the window's start
+            if (GetTime() >= s_nextAudioTry)
+            {
+                InitAudioDevice();
+                m_audioBackend.setAudioReady(IsAudioDeviceReady());
+                if (IsAudioDeviceReady())
+                    std::cout << "[audio] sound device found" << std::endl;
+                s_nextAudioTry = GetTime() + 5.0;
+            }
+        }
+#endif
         // F11: borderless fullscreen on the window's monitor, and back. PS2X_FULLSCREEN=1 starts in it. (Not Alt+Enter:
         // Enter is the pad's Start.) The game image is scaled to the window size below, so nothing else changes.
         // g_ps2xFullscreen is the wanted state (F11 and game glue change it); the window follows it here.
@@ -3033,6 +3108,8 @@ void PS2Runtime::run()
             {
                 s_isFullscreen = want;
                 ToggleBorderlessWindowed();
+                if (want) // raylib also makes it topmost, so Alt+Tab left the game in front of everything
+                    ClearWindowState(FLAG_WINDOW_TOPMOST);
             }
         }
         uint32_t presentWidth = FB_WIDTH;
@@ -3066,7 +3143,7 @@ void PS2Runtime::run()
         {
             wantAspect = 4.0f / 3.0f;
             const int rows = g_ps2xLetterboxRows.load(std::memory_order_relaxed);
-            if (g_ps2xGameWidescreen.load(std::memory_order_relaxed) == 1 && rows > 0 && rows * 4 < static_cast<int>(srcHeight))
+            if (g_ps2xGameWidescreen.load(std::memory_order_relaxed) == 1 && rows > 0 && rows * 4 < std::min(static_cast<int>(srcHeight), FB_HEIGHT))
             {
                 cropRows = static_cast<float>(rows) * srcHeight / 448.0f;
                 wantAspect = (4.0f / 3.0f) * srcHeight / (srcHeight - 2.0f * cropRows);
@@ -3104,12 +3181,20 @@ void PS2Runtime::run()
         {
             const float texel[2] = {1.0f / static_cast<float>(std::max(1, frameTex.width)),
                                     1.0f / static_cast<float>(std::max(1, frameTex.height))};
-            BeginShaderMode(s_fxaa);
             SetShaderValue(s_fxaa, s_fxaaTexelLoc, texel, SHADER_UNIFORM_VEC2);
         }
-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
-        if (fxaaReady)
-            EndShaderMode();
+        // Upscaling (g_ps2xUpscale): with FSR the anti-aliasing runs first, at the picture's own size. The plain draw is
+        // also what remains when the picture is not enlarged or a shader did not compile.
+        const bool upscaled = g_ps2xUpscale.load(std::memory_order_relaxed) == 1 &&
+                              upscaler.draw(frameTex, srcRect, dstRect, fxaaReady ? &s_fxaa : nullptr, fsrSharpness());
+        if (!upscaled)
+        {
+            if (fxaaReady)
+                BeginShaderMode(s_fxaa);
+            DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+            if (fxaaReady)
+                EndShaderMode();
+        }
         if (const ps2x::overlay::Fn overlay = ps2x::overlay::callback())
         {
             overlay(*this, dstRect.x, dstRect.y, dstRect.width, dstRect.height);
@@ -3165,6 +3250,7 @@ void PS2Runtime::run()
         m_debugUiShutdownCallback(*this, m_debugUiUserData);
         m_debugUiInitialized = false;
     }
+    upscaler.unload();
     UnloadTexture(frameTex);
     CloseWindow();
 

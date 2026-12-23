@@ -12,10 +12,11 @@
 //   0x0350  restore vi06-09; lighting setup and the light loop at 0x3d8 (one block per light type) -> 0xfc0.
 //   0x0fc0  back-face cull / clip / projection paths (vi15), XGKICK, E-bit at 0x2f28.
 //
-// Implemented natively: 0x2f38 -> skinning loop; the run is handed to the engine at 0x350 with empty pipelines and
-// everything live there exact (Result::Continue).
+// Implemented natively: MSCAL at 0 and MSCNT at 0x2f38, to the end of the run; point lights, list culls and clipped
+// triangles that are drawn are handed to the engine with empty pipelines and everything live there exact
+// (Result::Continue).
 
-#include "ps2_vu1_hle_impl.h"
+#include "ps2_vu1_hle_bulk.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -60,6 +61,8 @@ namespace hle
             const __m128 vf00 = kVf00;
             const __m128 zero = _mm_setzero_ps();
             const int32_t blocks = (vi16(vi11 - top) & 0xFFFF) / 16;
+            // Blocks for the bulk loops: not the last one when it runs past the batch (anything may be there).
+            const int32_t bulkBlocks = ctx.bulk ? (vi10 - top) / 16 : 0;
 
             // 0x350 - 0x3d8
             s.vi[6] = ctx.ilw(1012, 0);
@@ -122,7 +125,12 @@ namespace hle
                 {
                     // 0x608: ambient. vf04.xyz *= vf03.x; colour.xyz += vf04
                     vf04 = fmac<AR_MUL>(vf04, bc(vf03, 0), zero, 0x7u);
-                    for (int32_t v = 0; v < 4 * blocks; ++v)
+                    if (bulkBlocks != 0 && !bulk::light(ctx, top, 4 * bulkBlocks, bulk::Light::Ambient, vf04))
+                    {
+                        ctx.bulkFailed = true;
+                        return Result::Rollback;
+                    }
+                    for (int32_t v = 4 * bulkBlocks; v < 4 * blocks; ++v)
                     {
                         const int32_t q = top + 4 * v + 2;
                         ctx.store(q, fmac<AR_ADD>(ctx.load(q), vf04, zero, 0x7u), 0x7u);
@@ -142,7 +150,12 @@ namespace hle
                     // with the microcode's per-slot summation order of the products.
                     vf07 = fmac<AR_SUB>(vf00, vf07, zero, 0x7u);
                     vf04 = fmac<AR_MUL>(vf04, bc(vf03, 2), zero, 0x7u);
-                    for (int32_t b = 0; b < blocks; ++b)
+                    if (bulkBlocks != 0 && !bulk::light(ctx, top, 4 * bulkBlocks, bulk::Light::Directional, vf04, vf07))
+                    {
+                        ctx.bulkFailed = true;
+                        return Result::Rollback;
+                    }
+                    for (int32_t b = bulkBlocks; b < blocks; ++b)
                     {
                         const int32_t B = top + 16 * b;
                         const __m128 p0 = fmac<AR_MUL>(ctx.load(B + 3), vf07, zero, 0x7u);
@@ -170,7 +183,12 @@ namespace hle
                 // 0x448: end of the list. colour = min(colour, 255) * 1019 (xyzw)
                 const __m128 vf20 = ctx.load(1019);
                 const __m128 i255 = _mm_set1_ps(255.0f);
-                for (int32_t v = 0; v < 4 * blocks; ++v)
+                if (bulkBlocks != 0 && !bulk::light(ctx, top, 4 * bulkBlocks, bulk::Light::Clamp, vf20))
+                {
+                    ctx.bulkFailed = true;
+                    return Result::Rollback;
+                }
+                for (int32_t v = 4 * bulkBlocks; v < 4 * blocks; ++v)
                 {
                     const int32_t q = top + 4 * v + 2;
                     ctx.store(q, fmac<AR_MUL>(vmin(ctx.load(q), i255), vf20, zero, 0xFu), 0xFu);
@@ -181,7 +199,6 @@ namespace hle
                 s.i = 255.0f;
                 s.pc = 0xFC0u;
                 ctx.cycles += 16u + 9u * static_cast<uint32_t>(blocks);
-                (void)vi10;
                 return Result::Continue;
             }
         }
@@ -232,18 +249,34 @@ namespace hle
             st(s.vf[4], k.c2);
             st(s.vf[5], vf05);
 
+            // The first triangles with the bulk loop, the last ones (two or more passes of the loop below) here.
+            bool culled = true;
+            const int32_t first = bulk::count(ctx, (vi10 - top) / 4);
+            int32_t start = top;
+            if (first != 0)
+            {
+                const __m128 m[4] = {k.c0, k.c1, k.c2, vf05};
+                if (!bulk::cull<4>(ctx, top, first, m, culled))
+                {
+                    ctx.bulkFailed = true;
+                    return 0;
+                }
+                start = top + 4 * (first - 2);
+                ctx.cycles += 12u * static_cast<uint32_t>(first);
+            }
+
             // Prologue (0x1270 - 0x1350).
-            int32_t vi04 = vi16(top + 8);
-            __m128 vf07 = k.xform(ctx.load(top + 4));
+            int32_t vi04 = vi16(start + 8);
+            __m128 vf07 = k.xform(ctx.load(start + 4));
             __m128 vf08 = k.xform(ctx.load(vi04));
-            __m128 vf10 = k.xform(ctx.load(top));
+            __m128 vf10 = k.xform(ctx.load(start));
             __m128 acc = fmac<AR_OPMULA>(vf08, vf07, zero, 0x7u);
             __m128 vf11 = fmac<AR_OPMSUB>(vf07, vf08, acc, 0x7u);
             __m128 vf09 = k.xform(ctx.load(vi04 + 4));
             vf10 = fmac<AR_MUL>(vf11, vf10, zero, 0x7u);
             int32_t vi05 = ctx.ilw(vi04, 3);
             const int32_t vi01 = -32768;
-            int32_t vi02 = -32768;
+            int32_t vi02 = culled ? -32768 : 0;
             int32_t vi06 = 0, vi07 = 0;
             int32_t macSign = CullXform::dotSign(vf10);
             uint32_t tris = 0;
@@ -350,7 +383,17 @@ namespace hle
             ctx.isw(s.vi[14] & 0xFFFF, vi09, 0x1u);
             const __m128 uvz = _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f);
             float q = s.q;
-            for (int32_t k = 0; k < itop; ++k)
+            const int32_t first = bulk::count(ctx, itop);
+            if (first != 0)
+            {
+                const __m128 r[13] = {zero, zero, zero, vf03, vf04, vf05, vf06, vf07, zero, zero, vf10, vf11, vf12w};
+                if (!bulk::project<4>(ctx, top, static_cast<int32_t>(static_cast<uint16_t>(s.vi[14])) + 1, -1, first, r))
+                {
+                    ctx.bulkFailed = true;
+                    return false;
+                }
+            }
+            for (int32_t k = first; k < itop; ++k)
             {
                 const int32_t v = top + 4 * k;
                 const int32_t o = static_cast<uint16_t>(s.vi[14]) + 1 + 3 * k;
@@ -895,6 +938,8 @@ namespace hle
             int32_t path = vi15;
             if (stripCull(ctx, top, s.vi[10]) != 0)
                 path = 0x5E5; // 0x1428: everything culled -> 0x2f28
+            if (ctx.bulkFailed)
+                return Result::Rollback;
             // 0x1430: jr vi15, xtop vi11 in the slot
             s.vi[15] = path;
             s.vi[11] = top;
@@ -926,14 +971,17 @@ namespace hle
         (void)mscal;
         static const bool skinOff = stageDisabled("skin");
         VU1State &s = ctx.s;
-        if (skinOff || entryPc != 0x2f38u || s.vi[15] != 0x28)
-            return Result::Decline; // init (pc 0) and anything else: engine
+        const bool init = entryPc == 0u;
+        if (skinOff || (!init && (entryPc != 0x2f38u || s.vi[15] != 0x28)))
+            return Result::Decline;
 
         // 0x140
         const int32_t top = static_cast<int32_t>(s.top & 0x3FFu);
         const int32_t itop = static_cast<int32_t>(s.itop & 0x3FFu);
         if (itop == 0 || top + 4 * itop + 4 > 1024)
             return Result::Decline; // loop would not stop / buffer wraps the data memory: engine
+        if (init)
+            runSkinInit(ctx);
         const int32_t vi10 = vi16(top + 4 * itop);
         const int32_t vi11 = vi16(top + ((4 * itop + 12) & 0x7FF0));
 
@@ -952,7 +1000,12 @@ namespace hle
         const __m128 sNrm = bc(fmac<AR_ADD>(vf00, _mm_set1_ps(1.0f / 128.0f), zero, 0x4u), 2);
         const __m128 one = bc(vf00, 3);
 
-        for (int32_t k = 0; k < itop; ++k)
+        if (ctx.bulk && !bulk::skin(ctx, top, itop))
+        {
+            ctx.bulkFailed = true;
+            return Result::Rollback;
+        }
+        for (int32_t k = ctx.bulk ? itop : 0; k < itop; ++k)
         {
             const int32_t q = top + 4 * k;
             const __m128 raw0 = lqRaw(ctx, q), raw1 = lqRaw(ctx, q + 1), raw2 = lqRaw(ctx, q + 2), w = lqRaw(ctx, q + 3);
@@ -1011,6 +1064,8 @@ namespace hle
             return Result::Continue;
         }
         const Result r = runLights(ctx, top, vi10, vi11);
+        if (ctx.bulkFailed)
+            return Result::Rollback;
         if (r != Result::Continue || s.pc != 0xFC0u)
             return r;
         return runTail(ctx, top, itop);

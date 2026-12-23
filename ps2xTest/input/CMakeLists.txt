@@ -17,8 +17,8 @@ target_include_directories(ps2_input_manager_tests PRIVATE "${PS2_INPUT_RUNTIME_
 target_compile_features(ps2_input_manager_tests PRIVATE cxx_std_20)
 
 foreach(test_name IN ITEMS merge_buttons_or merge_axis_larger_magnitude merge_raw_passthrough
-        pad_significance mouse_to_stick mouse_accumulator tracker_switch tracker_hysteresis
-        tracker_no_flap_when_both_active)
+        pad_significance mouse_to_stick mouse_accumulator mouse_look tracker_switch tracker_hysteresis
+        tracker_no_flap_when_both_active pad_selector_slots pad_selector_stuck_device)
     add_test(NAME "input.${test_name}" COMMAND ps2_input_manager_tests "${test_name}")
     set_tests_properties("input.${test_name}" PROPERTIES LABELS "input" TIMEOUT 30)
 endforeach()

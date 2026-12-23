@@ -97,6 +97,27 @@ namespace ps2x::input
         bool m_seenKbm = false;
     };
 
+    // Which host controller slot is the player's pad. Windows gives a controller any of the slots, and virtual ones
+    // (Steam, ViGEm/DS4Windows) often hold the first, so reading only slot 0 could miss the real one. The slot whose
+    // input just started takes over, but only while the current controller is idle, and only a slot that has been seen idle since it was
+    // connected counts at all: a device with a stuck axis or button is ignored until it goes quiet.
+    class PadSelector
+    {
+    public:
+        static constexpr int kSlots = 4;
+        // Feed every slot once per pad read; returns the slot to use (the last one if none is connected).
+        int update(const bool (&connected)[kSlots], const bool (&significant)[kSlots]);
+        int current() const { return m_current; }
+        // False when the chosen slot is not connected or has not been idle yet (read it as a neutral pad).
+        bool usable() const { return m_usable; }
+
+    private:
+        int m_current = 0;
+        bool m_wasSignificant[kSlots] = {};
+        bool m_seenIdle[kSlots] = {};
+        bool m_usable = false;
+    };
+
     // Accumulates host-frame mouse motion (main thread) until the game's next pad read (game thread).
     class MouseAccumulator
     {
@@ -113,11 +134,35 @@ namespace ps2x::input
         uint8_t m_lastRx = kStickCenter, m_lastRy = kStickCenter;
     };
 
+    // Mouse motion for a game that turns its camera by the motion itself, with no stick in between (a stick is a
+    // speed with a maximum, and games curve and smooth it). The main thread adds, the game's camera takes.
+    class MouseLook
+    {
+    public:
+        static constexpr uint64_t kIdleMs = 250;
+        void add(float dx, float dy);
+        // Motion since the last call. False with 0, 0 when there was none, and on the first call after kIdleMs
+        // without one (menu, cutscene, loading): that motion was not meant for the camera and is dropped.
+        bool take(uint64_t nowMs, float &dx, float &dy);
+        // The camera took motion within the last kIdleMs: the mouse must not drive the right stick as well.
+        bool active(uint64_t nowMs) const;
+        void reset();
+
+    private:
+        mutable std::mutex m_mutex;
+        float m_dx = 0.0f, m_dy = 0.0f;
+        uint64_t m_lastTakeMs = 0;
+        bool m_taken = false;
+    };
+
     // ---- Runtime glue (implemented in ps2_pad.cpp / input_manager.cpp) ----------------------------------
 
     const Config &config();               // read once from the environment
     Device activeDevice();                // thread-safe
     bool mouseLocked();                   // F2 toggles: cursor captured, mouse drives the right stick + buttons
+    // Mouse motion since the last call for a camera hook, scaled so that 1.0 = one pixel at the default sensitivity
+    // (3.0), vertical inversion applied, dy > 0 = the mouse moved down. False if there was none. Thread-safe.
+    bool takeMouseLook(float &dx, float &dy);
     void onHostFrame();                   // call on the main (window) thread once per frame, after EndDrawing()
 
     // Typed letters A-Z and number-row digits 0-9 in press order (0 = none), for game glue such as typed cheats.

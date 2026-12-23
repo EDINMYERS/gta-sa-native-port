@@ -1617,6 +1617,25 @@ void register_ps2_memory_tests()
             t.IsTrue(ipu.readOutputFifo(quadword) && quadword[0] != 0u, "the read should return converted pixels");
         });
 
+        tc.Run("IPU_TOP is BUSY and shows the bits left while fewer than 32 have arrived", [](TestCase &t)
+        {
+            // libmpeg reads TOP as 64 bits: with BUSY set it uses only the 32 - (BP & 31) bits left in the last word.
+            // 32 zero bits without BUSY looked like the end of a slice (green bar at the start of GTA SA's movies).
+            uint8_t quadword[16];
+            for (int i = 0; i < 16; ++i)
+                quadword[i] = static_cast<uint8_t>(0xF0 + i);
+            Ps2Ipu ipu;
+            ipu.writeRegister(Ps2Ipu::kRegCmd, 104u); // BCLR, BP = 104: 24 bits of the first quadword are left
+            ipu.writeInputFifo(quadword);
+            t.Equals(ipu.readRegister(Ps2Ipu::kRegTop), 0xFDFEFF00u, "the bits left should come first");
+            t.IsTrue((ipu.readRegister(Ps2Ipu::kRegTop + 4u) & 0x80000000u) != 0u, "TOP should be BUSY with 24 bits left");
+            t.Equals(ipu.readRegister(Ps2Ipu::kRegCtrl) & 0x80000000u, 0u, "the IPU itself is idle");
+            ipu.writeInputFifo(quadword);
+            t.Equals(ipu.readRegister(Ps2Ipu::kRegTop), 0xFDFEFFF0u, "the next quadword should complete the word");
+            t.Equals(ipu.readRegister(Ps2Ipu::kRegTop + 4u) & 0x80000000u, 0u, "BUSY should clear once 32 bits are there");
+            t.Equals(ipu.readRegister(Ps2Ipu::kRegBp) & 0x7Fu, 104u, "reading TOP should not consume bits");
+        });
+
         tc.Run("IPU_CTRL reset is a strobe that reads back clear", [](TestCase &t)
         {
             Ps2Ipu ipu;

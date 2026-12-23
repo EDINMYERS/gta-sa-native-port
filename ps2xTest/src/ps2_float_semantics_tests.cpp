@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <string>
 
@@ -86,6 +87,10 @@ namespace
             return bitsOf(FPU_DIV_S(fs, ft));
         if (op == "sqrt")
             return bitsOf(FPU_SQRT_S(fs));
+        if (op == "max")
+            return bitsOf(FPU_MAX_S(fs, ft));
+        if (op == "min")
+            return bitsOf(FPU_MIN_S(fs, ft));
         return bitsOf(FPU_RSQRT_S(fs, ft));
     }
 
@@ -193,6 +198,35 @@ void register_ps2_float_semantics_tests()
             t.Equals(bitsOf(FPU_SQRT_S(-0.0f)), bitsOf(0.0f), "sqrt(-0) should be +0");
         });
 
+        tc.Run("FPU MAX.S and MIN.S order the raw bits, whatever the order of the operands", [](TestCase &t)
+        {
+            // GTA SA limits the result of a division like this (0x283110), and the divisor can be 0.
+            t.Equals(bitsOf(FPU_MIN_S(FPU_DIV_S(1.0f, 0.0f), 2.0f)), bitsOf(2.0f), "min(1/0, 2) should be 2");
+            t.Equals(bitsOf(FPU_MIN_S(2.0f, FPU_DIV_S(1.0f, 0.0f))), bitsOf(2.0f), "min(2, 1/0) should be 2");
+            t.Equals(bitsOf(FPU_MAX_S(2.0f, FPU_DIV_S(1.0f, 0.0f))), kPlusMax, "max(2, 1/0) should be +max");
+            t.Equals(bitsOf(FPU_MAX_S(2.0f, FPU_DIV_S(-1.0f, 0.0f))), bitsOf(2.0f), "max(2, -1/0) should be 2");
+            t.Equals(bitsOf(FPU_MIN_S(2.0f, FPU_DIV_S(-1.0f, 0.0f))), kMinusMax, "min(2, -1/0) should be -max");
+
+            // From the lowest value to the highest.
+            const uint32_t order[] = {kMinusMax, 0xFFC00000u, 0xFF800000u, 0xFF7FFFFFu, 0xC0000000u, 0xBF800000u, 0x80800000u,
+                                      0x807FFFFFu, 0x80000001u, 0x80000000u, 0x00000000u, 0x00000001u, 0x007FFFFFu, 0x00800000u,
+                                      0x3F800000u, 0x40000000u, 0x7F7FFFFFu, kTwoPow128, 0x7FC00000u, kPlusMax};
+            for (size_t low = 0; low < std::size(order); ++low)
+            {
+                for (size_t high = low; high < std::size(order); ++high)
+                {
+                    const float a = floatOf(order[low]);
+                    const float b = floatOf(order[high]);
+                    char text[64];
+                    std::snprintf(text, sizeof(text), "%08x and %08x", order[low], order[high]);
+                    t.Equals(bitsOf(FPU_MAX_S(a, b)), order[high], std::string("max of ") + text);
+                    t.Equals(bitsOf(FPU_MAX_S(b, a)), order[high], std::string("max, operands swapped, of ") + text);
+                    t.Equals(bitsOf(FPU_MIN_S(a, b)), order[low], std::string("min of ") + text);
+                    t.Equals(bitsOf(FPU_MIN_S(b, a)), order[low], std::string("min, operands swapped, of ") + text);
+                }
+            }
+        });
+
         tc.Run("VU vector ADD/SUB/MUL follow the same rules in every lane", [](TestCase &t)
         {
             // _mm_set_ps lists lanes 3..0
@@ -225,7 +259,7 @@ void register_ps2_float_semantics_tests()
             t.Equals(laneBits(flushed, 3), bitsOf(0.5f), "lane 3: 1 * 0.5 should be 0.5");
         });
 
-        tc.Run("DIV.S and RSQRT.S translate to the PS2 semantics helpers", [](TestCase &t)
+        tc.Run("DIV.S, RSQRT.S, MAX.S and MIN.S translate to the PS2 semantics helpers", [](TestCase &t)
         {
             CodeGenerator gen({}, {});
 
@@ -238,6 +272,12 @@ void register_ps2_float_semantics_tests()
             const std::string rsqrt = gen.translateInstruction(makeCop1S(COP1_S_RSQRT, 2, 3, 4));
             t.IsTrue(rsqrt.find("ctx->f[2] = FPU_RSQRT_S(ctx->f[3], ctx->f[4])") != std::string::npos,
                      "RSQRT.S should compute fs / sqrt(ft) but got: " + rsqrt);
+
+            // update-fpu-minmax.ps1 (next to the patch) writes these same two forms into code that was generated earlier.
+            t.Equals(gen.translateInstruction(makeCop1S(COP1_S_MAX, 2, 3, 4)),
+                     std::string("ctx->f[2] = FPU_MAX_S(ctx->f[3], ctx->f[4]);"), "MAX.S should use the PS2 order");
+            t.Equals(gen.translateInstruction(makeCop1S(COP1_S_MIN, 2, 3, 4)),
+                     std::string("ctx->f[2] = FPU_MIN_S(ctx->f[3], ctx->f[4]);"), "MIN.S should use the PS2 order");
         });
     });
 }

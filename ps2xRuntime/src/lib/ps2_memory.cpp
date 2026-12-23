@@ -6,10 +6,14 @@
 #include "ps2_vif1_async.h"
 #include <chrono>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <utility>
 #include <limits>
 #include <stdexcept>
 #include <algorithm>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -276,8 +280,89 @@ namespace
 // guest dispatch (~1M/s); this flag skips it while nothing has set them (GIF DMA FQC, a GIF_STAT write).
 static std::atomic<bool> s_gifFqcMaybeSet{true};
 
-// Size of the last DMA chain built for GIF / VIF1 / VIF0 (chain kicks run on the EE thread only).
-static size_t g_lastChainBytes[3] = {};
+// PS2X_VU1_ASYNC_POLL_DEPTH > 0: the PATH3 mask as the last VIF1 FIFO write leaves it, for the GIF_STAT.M3P loop that
+// follows it (EE thread only). After a VIF1 DMA kick it is unknown again and M3P shows how far the worker has got, as
+// on the console, where VIF1 also runs beside the EE.
+static struct
+{
+    const PS2Memory *owner = nullptr;
+    bool masked = false;
+} s_eePath3Mask;
+
+// True when the quadword holds only VIF codes without data behind them; then `masked` takes its last MSKPATH3, if any.
+static bool vifCodesOnly(const uint8_t *data, bool &hasMask, bool &masked)
+{
+    for (uint32_t i = 0; i < 4u; ++i)
+    {
+        uint32_t code = 0u;
+        std::memcpy(&code, data + i * 4u, 4u);
+        const uint32_t op = (code >> 24u) & 0x7Fu;
+        if (!(op <= 0x07u || op == 0x10u || op == 0x11u || op == 0x13u))
+            return false;
+        if (op == 0x06u)
+        {
+            hasMask = true;
+            masked = (code & 0x8000u) != 0u;
+        }
+    }
+    return true;
+}
+
+// About the largest recent DMA chain on GIF / VIF1 / VIF0 (chain kicks run on the EE thread only).
+static size_t g_recentChainBytes[3] = {};
+
+namespace
+{
+    // Buffers of finished DMA chains, for the next ones. A busy GTA frame sends 3-4 MB of chains; in fresh memory
+    // Windows has to supply and clear every page of it on the game thread (3.7 % of its time, 12-23 profile).
+    class ChainBufferPool
+    {
+    public:
+        // An empty buffer with room for `bytes`: the smallest one that fits, or a new one.
+        std::vector<uint8_t> take(size_t bytes)
+        {
+            std::vector<uint8_t> out;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                size_t best = m_free.size();
+                for (size_t i = 0; i < m_free.size(); ++i)
+                    if (m_free[i].capacity() >= bytes && (best == m_free.size() || m_free[i].capacity() < m_free[best].capacity()))
+                        best = i;
+                if (best != m_free.size())
+                {
+                    out = std::move(m_free[best]);
+                    m_free[best] = std::move(m_free.back());
+                    m_free.pop_back();
+                    m_bytes -= out.capacity();
+                }
+            }
+            out.reserve(bytes);
+            return out;
+        }
+        void give(std::vector<uint8_t> &&buffer)
+        {
+            std::vector<uint8_t> old = std::move(buffer);
+            old.clear();
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (old.capacity() < kMinBytes || m_free.size() >= kMaxBuffers || m_bytes + old.capacity() > kMaxBytes)
+                return; // freed after the lock
+            m_bytes += old.capacity();
+            m_free.push_back(std::move(old));
+        }
+
+    private:
+        static constexpr size_t kMinBytes = 4u << 10, kMaxBuffers = 32u, kMaxBytes = static_cast<size_t>(48u) << 20u;
+        std::mutex m_mutex;
+        std::vector<std::vector<uint8_t>> m_free;
+        size_t m_bytes = 0u;
+    };
+
+    ChainBufferPool &chainBuffers()
+    {
+        static ChainBufferPool *pool = new ChainBufferPool; // never destroyed: a worker may still give one back at exit
+        return *pool;
+    }
+}
 
 static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y, uint32_t fbw)
 {
@@ -453,6 +538,35 @@ bool PS2Memory::initialize(size_t ramSize)
 void PS2Memory::resetEeTimers() noexcept
 {
     m_eeTimers = {};
+    m_eeTimerPendingCycles = 0u;
+    m_eeTimerFlushAt = 0u;
+    m_eeTimerIrqStash = 0u;
+}
+
+namespace
+{
+    // Largest batch of EE cycles the timers wait for (they are applied sooner when an interrupt is due or a
+    // timer register is accessed). PS2X_EE_TIMER_BATCH=0 applies every advance at once, as before.
+    const uint64_t kEeTimerBatchCycles = []() -> uint64_t
+    {
+        const char *v = std::getenv("PS2X_EE_TIMER_BATCH");
+        return (v && v[0] == '0') ? 1u : 8192u;
+    }();
+}
+
+uint32_t PS2Memory::flushEeTimers() noexcept
+{
+    const uint64_t cycles = m_eeTimerPendingCycles;
+    m_eeTimerPendingCycles = 0u;
+    const uint32_t mask = cycles != 0u ? runEeTimers(cycles) : 0u;
+    m_eeTimerFlushAt = std::min<uint64_t>(cyclesUntilNextEeTimerInterrupt(), kEeTimerBatchCycles);
+    return mask;
+}
+
+void PS2Memory::flushEeTimersForAccess() noexcept
+{
+    if (m_eeTimerPendingCycles != 0u)
+        m_eeTimerIrqStash |= flushEeTimers();
 }
 
 uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
@@ -481,6 +595,17 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
             gifStatIt->second &= ~kGifFqcMask;
     }
 
+    m_eeTimerPendingCycles += eeCycles;
+    if (m_eeTimerPendingCycles < m_eeTimerFlushAt && m_eeTimerIrqStash == 0u)
+        return 0u;
+    uint32_t interruptMask = std::exchange(m_eeTimerIrqStash, 0u);
+    if (m_eeTimerPendingCycles >= m_eeTimerFlushAt)
+        interruptMask |= flushEeTimers();
+    return interruptMask;
+}
+
+uint32_t PS2Memory::runEeTimers(uint64_t eeCycles) noexcept
+{
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
     {
@@ -583,6 +708,9 @@ uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
         const uint64_t cycles = (numerator + clockHz - 1u) / clockHz;
         nearest = std::min(nearest, std::max<uint64_t>(1u, cycles));
     }
+    // Batched cycles not yet applied bring the next interrupt closer.
+    if (nearest != std::numeric_limits<uint64_t>::max())
+        nearest = nearest > m_eeTimerPendingCycles ? nearest - m_eeTimerPendingCycles : 1u;
     return nearest;
 }
 
@@ -1168,10 +1296,34 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     }
     if (!scratch && physAddr == 0x10005000u) // VIF1_FIFO
     {
-        ps2vif1async::sync(this, ps2vif1async::Reason::VifFifo);
         alignas(16) uint8_t fifoData[16];
         _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
+        ps2vif1async::noteSite(physAddr, true, loadScalar<uint32_t>(fifoData, 12u, 16u, "vif1 fifo", address));
+        bool hasMask = false, masked = false;
+        if (ps2vif1async::relaxedPolls() && ps2vif1async::busy(this) && vifCodesOnly(fifoData, hasMask, masked))
+        {
+            const uint32_t fbrst = ps2vif1async::readFbrst(this);
+            if ((fbrst & 0x0C00u) == 0u) // as for a VIF1 DMA kick
+            {
+                std::array<uint8_t, 16> codes;
+                std::memcpy(codes.data(), fifoData, codes.size());
+                ps2vif1async::enqueue(this, [this, codes]()
+                                      {
+                                          processVIF1Data(codes.data(), static_cast<uint32_t>(codes.size()));
+                                          if (m_gifArbiter)
+                                              m_gifArbiter->drain(); },
+                                      codes.size(), fbrst);
+                if (hasMask)
+                {
+                    s_eePath3Mask.owner = this;
+                    s_eePath3Mask.masked = masked;
+                }
+                return;
+            }
+        }
+        ps2vif1async::sync(this, ps2vif1async::Reason::VifFifo);
         processVIF1Data(fifoData, sizeof(fifoData));
+        s_eePath3Mask.owner = nullptr;
         return;
     }
     if (!scratch && physAddr == 0x10007010u) // IPU_in_FIFO
@@ -1225,6 +1377,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        flushEeTimersForAccess();
+        m_eeTimerFlushAt = 0u; // the next advance recomputes when the next interrupt is due
         EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
@@ -1286,8 +1440,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     if ((address >= 0x10003000u && address < 0x10003800u) || (address >= 0x10003C00u && address < 0x10004000u))
     {
         // GIF registers (GIF_CTRL reset, ...) and VIF1 registers (FBRST, MARK, ...) are worker state.
-        ps2vif1async::sync(this, address >= 0x10003C00u ? ps2vif1async::Reason::VifRegister
-                                                         : ps2vif1async::Reason::GifRegister);
+        ps2vif1async::noteSite(address, true, value);
+        // GIF_MODE only feeds the GIF_STAT read below, so the worker never sees it.
+        if (address != 0x10003010u || !ps2vif1async::relaxedPolls())
+        {
+            ps2vif1async::sync(this, address >= 0x10003C00u ? ps2vif1async::Reason::VifRegister
+                                                             : ps2vif1async::Reason::GifRegister);
+            s_eePath3Mask.owner = nullptr;
+        }
     }
 
     if (address == 0x1000E010u)
@@ -1459,12 +1619,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     static std::atomic<uint32_t> s_chainCapLogs{0u};
                     static std::atomic<uint32_t> s_chainFaultLogs{0u};
                     bool chainFault = false;
-                    std::vector<uint8_t> chainBuf;
-                    // Start at the previous chain's size on this channel: growing from empty reallocated and copied
-                    // the payload ~log1.5(n) times per kick (~3.6% of the EE thread in the 12-16 sampler). The data
-                    // is moved on to the workers, so a buffer much larger than its chain is trimmed below.
+                    // Start at the size of recent chains on this channel: growing from empty reallocated and copied
+                    // the payload ~log1.5(n) times per kick (~3.6% of the EE thread in the 12-16 sampler).
                     const size_t chainSlot = channelBase == 0x1000A000u ? 0u : (channelBase == 0x10009000u ? 1u : 2u);
-                    chainBuf.reserve(std::min(g_lastChainBytes[chainSlot], kMaxChainBytes));
+                    std::vector<uint8_t> chainBuf = chainBuffers().take(std::min(g_recentChainBytes[chainSlot], kMaxChainBytes));
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1729,10 +1887,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     }
                     else if (!chainBuf.empty())
                     {
-                        g_lastChainBytes[chainSlot] = chainBuf.size();
+                        size_t &recent = g_recentChainBytes[chainSlot];
+                        recent = std::max(chainBuf.size(), recent - recent / 64u);
                         // A small chain after a big one: don't keep the big buffer queued (bounds the waste to 2x).
                         if (chainBuf.capacity() > 2u * chainBuf.size() && chainBuf.capacity() > (64u << 10))
-                            chainBuf.shrink_to_fit();
+                        {
+                            std::vector<uint8_t> fitting = chainBuffers().take(chainBuf.size());
+                            fitting.assign(chainBuf.begin(), chainBuf.end());
+                            chainBuffers().give(std::move(chainBuf));
+                            chainBuf = std::move(fitting);
+                        }
                         PendingTransfer pt;
                         pt.fromScratchpad = false;
                         pt.srcAddr = 0;
@@ -2057,6 +2221,8 @@ bool PS2Memory::appendDmaSource(uint32_t address, uint32_t bytes, std::vector<ui
     return true;
 }
 
+void ps2IpuTraceNote(int kind, uint32_t a, uint32_t b, uint32_t c); // ps2_ipu.cpp, PS2X_IPU_TRACE=1
+
 bool PS2Memory::tryStartIpuDma(uint32_t channelBase, uint32_t chcr)
 {
     static constexpr uint32_t kFromIpu = 0x1000B000u;
@@ -2071,6 +2237,7 @@ bool PS2Memory::tryStartIpuDma(uint32_t channelBase, uint32_t chcr)
     if (channelBase != kToIpu)
         return false;
 
+    ps2IpuTraceNote(2, m_ioRegisters[kToIpu + 0x10u], m_ioRegisters[kToIpu + 0x20u] | (chcr & 0xFFFF0000u), m_ioRegisters[kToIpu + 0x30u]);
     // The channel stays live: the IPU pulls quadwords as its FIFO drains (see pullToIpu).
     // A chain restarted part-way through a REFE/END tag (QWC != 0, CHCR.TAG.ID = 0 or 7) finishes that
     // tag's data and stops, as on the DMAC; it must not fetch the stale tag at TADR. libmpeg's ring refill
@@ -2194,6 +2361,8 @@ size_t PS2Memory::pullToIpu(uint8_t *destination, size_t maxQuadwords)
         madr += 16u;
         qwc = (qwc & 0xFFFF0000u) | ((qwc & 0xFFFFu) - 1u);
     }
+    if (moved != 0u)
+        ps2IpuTraceNote(1, m_ioRegisters[kToIpu + 0x10u], static_cast<uint32_t>(moved), m_ioRegisters[kToIpu + 0x20u]); // MADR after
     // The DMAC is done once its last quadword is in the FIFO; don't wait for the IPU to ask for more,
     // or a full FIFO keeps STR set and a game syncing on toIPU before its next command stalls.
     {
@@ -2331,12 +2500,14 @@ void PS2Memory::processPendingTransfers()
         m_pendingGifTransfers.clear();
         m_seenGifCopy = true;
         m_gifCopyCount.fetch_add(static_cast<uint32_t>(pieces.size()), std::memory_order_relaxed);
-        ps2vif1async::enqueue(this, [this, pieces = std::move(pieces)]()
+        ps2vif1async::enqueue(this, [this, pieces = std::move(pieces)]() mutable
                               {
                                   for (const auto &piece : pieces)
                                       submitGifPacket(GifPathId::Path3, piece.data(), static_cast<uint32_t>(piece.size()), false);
                                   if (m_gifArbiter)
-                                      m_gifArbiter->drain(); },
+                                      m_gifArbiter->drain();
+                                  for (auto &piece : pieces)
+                                      chainBuffers().give(std::move(piece)); },
                               queuedBytes, ps2vif1async::readFbrst(this));
         gifQueued = true;
     }
@@ -2517,20 +2688,25 @@ void PS2Memory::processPendingTransfers()
             m_pendingVif1Transfers.clear();
             // GIF packets this call submitted (not drained yet) go out first, from the worker, as they would
             // after the synchronous VIF1 processing.
-            ps2vif1async::enqueue(this, [this, pieces = std::move(pieces)]()
+            ps2vif1async::enqueue(this, [this, pieces = std::move(pieces)]() mutable
                                   {
                                       for (const auto &piece : pieces)
                                           processVIF1Data(piece.data(), static_cast<uint32_t>(piece.size()));
                                       if (m_gifArbiter)
-                                          m_gifArbiter->drain(); },
+                                          m_gifArbiter->drain();
+                                      for (auto &piece : pieces)
+                                          chainBuffers().give(std::move(piece)); },
                                   queuedBytes, fbrst);
             vif1Queued = true;
+            s_eePath3Mask.owner = nullptr;
         }
         else
         {
             ps2vif1async::sync(this, ps2vif1async::Reason::DebugBits);
         }
     }
+    if (!m_pendingVif1Transfers.empty())
+        s_eePath3Mask.owner = nullptr;
     for (auto &p : m_pendingVif1Transfers)
     {
         if (!p.chainData.empty())
@@ -3025,6 +3201,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        flushEeTimersForAccess();
         const EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
@@ -3073,8 +3250,12 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
 
     if ((address >= 0x10003000u && address < 0x10003800u) || (address >= 0x10003C00u && address < 0x10004000u))
     {
-        ps2vif1async::sync(this, address >= 0x10003C00u ? ps2vif1async::Reason::VifRegister
-                                                         : ps2vif1async::Reason::GifRegister);
+        ps2vif1async::noteSite(address, false, 0u);
+        if (address == 0x10003C00u) // VIF1_STAT: reads as idle, no worker data in it
+            ps2vif1async::syncPoll(this, ps2vif1async::Reason::VifRegister);
+        else if (address != 0x10003020u || !ps2vif1async::relaxedPolls())
+            ps2vif1async::sync(this, address >= 0x10003C00u ? ps2vif1async::Reason::VifRegister
+                                                             : ps2vif1async::Reason::GifRegister);
     }
 
     if (address == 0x10003020u) // GIF_STAT
@@ -3083,11 +3264,13 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         const uint32_t mode = m_ioRegisters.count(0x10003010u) ? m_ioRegisters[0x10003010u] : 0u;
         const uint32_t ctrl = m_ioRegisters.count(0x10003000u) ? m_ioRegisters[0x10003000u] : 0u;
 
+        const bool path3Masked = s_eePath3Mask.owner == this ? s_eePath3Mask.masked
+                                                             : *const_cast<const volatile bool *>(&m_path3Masked);
         // M3R and IMT mirror GIF_MODE, PSE mirrors GIF_CTRL, and M3P is the
         // effective PATH3 mask controlled by the VIF1 MSKPATH3 command.
         stat = (stat & ~0xFu) |
                (mode & 0x1u) |
-               (m_path3Masked ? 0x2u : 0u) |
+               (path3Masked ? 0x2u : 0u) |
                (mode & 0x4u) |
                (ctrl & 0x8u);
         return stat;

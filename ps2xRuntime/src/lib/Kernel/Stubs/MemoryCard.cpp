@@ -1,5 +1,13 @@
 #include "Common.h"
 #include "MemoryCard.h"
+#include "runtime/ps2_mc_root.h"
+
+#include <optional>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace ps2_stubs
 {
@@ -76,6 +84,14 @@ namespace ps2_stubs
             FILE *file = nullptr;
             int32_t port = 0;
             std::filesystem::path hostPath;
+            bool writeFailed = false; // reported by sceMcClose, see there
+        };
+
+        struct McReplacement // see "Previous versions of saves"
+        {
+            std::filesystem::path oldFile; // both as paths on the card
+            std::filesystem::path newFile;
+            int32_t fd = 0; // of the new file while it is open
         };
 
         struct McPortState
@@ -92,6 +108,8 @@ namespace ps2_stubs
         std::unordered_map<int32_t, McOpenFile> g_mcFiles;
         std::array<McPortState, 2> g_mcPorts{};
         int32_t g_cvMcFileCursor = 0;
+        std::optional<McReplacement> g_mcReplacement;
+        std::filesystem::path g_mcDeletedSave; // only between sceMcDelete and the next command
 
         constexpr int32_t kCvMcSaveFileBytes = 0x838;
         constexpr int32_t kCvMcConfigFileBytes = 0x34;
@@ -274,12 +292,12 @@ namespace ps2_stubs
             return resolved.lexically_normal();
         }
 
-        bool localtimeSafeMc(const std::time_t *value, std::tm *out)
+        bool gmtimeSafeMc(const std::time_t *value, std::tm *out)
         {
 #ifdef _WIN32
-            return localtime_s(out, value) == 0;
+            return gmtime_s(out, value) == 0;
 #else
-            return localtime_r(value, out) != nullptr;
+            return gmtime_r(value, out) != nullptr;
 #endif
         }
 
@@ -309,7 +327,11 @@ namespace ps2_stubs
         void writeMcDateTime(SceMcStDateTime &out, std::time_t value)
         {
             std::tm tm{};
-            if (!localtimeSafeMc(&value, &tm))
+            // A PS2 stamps card files with its clock, which always runs on Japan time (UTC+9). Games convert to
+            // the console's time zone themselves (sceScfGetLocalTimefromRTC with GetOsdConfigParam), so PC local
+            // time here would be shifted twice.
+            const std::time_t japanTime = value + 9 * 60 * 60;
+            if (!gmtimeSafeMc(&japanTime, &tm))
             {
                 std::memset(&out, 0, sizeof(out));
                 return;
@@ -387,6 +409,10 @@ namespace ps2_stubs
             g_mcLastCmd = cmd;
             g_mcLastResult = result;
             g_mcCommandPending = true;
+            if (cmd != kMcCmdDelete)
+            {
+                g_mcDeletedSave.clear();
+            }
         }
 
         void closeMcFilesLocked()
@@ -400,6 +426,10 @@ namespace ps2_stubs
                 }
             }
             g_mcFiles.clear();
+            if (g_mcReplacement)
+            {
+                g_mcReplacement->fd = 0;
+            }
         }
 
         int32_t allocateMcFdLocked(FILE *file, int32_t port, const std::filesystem::path &hostPath)
@@ -413,24 +443,16 @@ namespace ps2_stubs
                 return kMcResultUpLimitHandle;
             }
 
-            for (int attempt = 0; attempt < 0x10000; ++attempt)
+            // Lowest free number, as libmc does. Games may keep the handle in one byte (GTA SA sign-extends it from
+            // 8 bits), so a number that grows with every open breaks saving after 127 opens in one session.
+            int32_t fd = 1;
+            while (g_mcFiles.find(fd) != g_mcFiles.end())
             {
-                if (g_mcNextFd <= 0)
-                {
-                    g_mcNextFd = 1;
-                }
-
-                const int32_t fd = g_mcNextFd++;
-                if (g_mcFiles.find(fd) != g_mcFiles.end())
-                {
-                    continue;
-                }
-
-                g_mcFiles.emplace(fd, McOpenFile{file, port, hostPath});
-                return fd;
+                ++fd;
             }
-
-            return kMcResultUpLimitHandle;
+            g_mcFiles.emplace(fd, McOpenFile{file, port, hostPath});
+            g_mcNextFd = fd + 1; // debug panel only
+            return fd;
         }
 
         FILE *openMcHostFile(const std::filesystem::path &hostPath, uint32_t flags)
@@ -485,6 +507,266 @@ namespace ps2_stubs
 #else
             return std::fopen(hostPath.string().c_str(), mode);
 #endif
+        }
+
+        // ---- Previous versions of saves ----
+        //
+        // GTA SA replaces a save the PS2 way: sceMcDelete on the old file, then sceMcOpen(CREAT | RDWR) for the new one,
+        // which has another name when the last mission changed ("1  Big Smoke.b"). A crash or a power cut in between lost
+        // the slot. So a file that the game deletes or overwrites goes to "<card folder> previous saves", next to the card
+        // folder, where the game cannot see it: one version per file, and only one per save slot.
+        //
+        // Putting it back without being asked needs proof that the game was replacing it, because deleting a save in the
+        // menu starts with the same sceMcDelete. The proof is the next command: a replacement goes straight on to sceMcOpen
+        // for the same slot (0x893EC0), the menu looks at the card again first (0x8943D0). From that sceMcOpen until the new
+        // file is complete and on the disk, a note in the same folder names both files (kMcReplacementNote).
+
+        constexpr const char *kMcReplacementNote = "save in progress.txt";
+        constexpr const char *kMcCutOffSave = "cut off save.b"; // the half-written file that a restored save replaced
+
+        // Empty when the card is a whole drive: there is no place next to it.
+        std::filesystem::path getMcPreviousRoot()
+        {
+            std::filesystem::path card = getMcRootPath(kMcCardPort);
+            if (!card.has_filename())
+            {
+                card = card.parent_path(); // "folder/"
+            }
+            if (!card.has_filename())
+            {
+                return {};
+            }
+            std::filesystem::path name = card.filename();
+            name += " previous saves";
+            return card.parent_path() / name;
+        }
+
+        std::filesystem::path mcPathOnCard(const std::filesystem::path &hostPath)
+        {
+            return hostPath.lexically_relative(getMcRootPath(kMcCardPort));
+        }
+
+        // GTA SA names its saves "<slot 1-8><last mission>.b" and finds them by the first character.
+        bool isMcSaveSlot(const std::filesystem::path &file)
+        {
+            const std::filesystem::path name = file.filename();
+            const auto &text = name.native();
+            return text.size() > 2u && text[0] >= '1' && text[0] <= '8' && name.extension() == ".b";
+        }
+
+        bool isSameMcSave(const std::filesystem::path &a, const std::filesystem::path &b)
+        {
+            return a == b || (isMcSaveSlot(a) && isMcSaveSlot(b) && a.parent_path() == b.parent_path() &&
+                              a.filename().native()[0] == b.filename().native()[0]);
+        }
+
+        // Every version of this save below root, as paths on the card.
+        std::vector<std::filesystem::path> findMcSave(const std::filesystem::path &root, const std::filesystem::path &file)
+        {
+            std::vector<std::filesystem::path> found;
+            const std::filesystem::path folder = file.parent_path();
+            std::error_code ec;
+            std::filesystem::directory_iterator it(root / folder, ec);
+            for (const std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec))
+            {
+                const std::filesystem::path other = folder / it->path().filename();
+                if (isSameMcSave(other, file))
+                {
+                    found.push_back(other);
+                }
+            }
+            return found;
+        }
+
+        bool flushMcFileToDisk(FILE *file)
+        {
+            if (std::fflush(file) != 0)
+            {
+                return false;
+            }
+#if defined(_WIN32)
+            return ::_commit(::_fileno(file)) == 0;
+#else
+            return ::fsync(::fileno(file)) == 0;
+#endif
+        }
+
+        // Keeps a file that the game is about to delete (move) or overwrite (copy). Returns the version that is kept now, as
+        // a path on the card, or an empty path. A failure is only logged: it must never stop the game from saving.
+        std::filesystem::path keepPreviousMcFileLocked(const std::filesystem::path &hostPath, bool move)
+        {
+            const std::filesystem::path root = getMcPreviousRoot();
+            const std::filesystem::path file = mcPathOnCard(hostPath);
+            std::error_code ec;
+            if (root.empty() || !std::filesystem::is_regular_file(hostPath, ec))
+            {
+                return {};
+            }
+            const std::uintmax_t size = std::filesystem::file_size(hostPath, ec);
+            if (ec || size == 0u)
+            {
+                return {};
+            }
+
+            const std::vector<std::filesystem::path> older = findMcSave(root, file);
+            if (isMcSaveSlot(file))
+            {
+                // The saves of the game all have the same size, so a shorter one was cut off. Keep the complete one.
+                for (const std::filesystem::path &other : older)
+                {
+                    if (std::filesystem::file_size(root / other, ec) > size && !ec)
+                    {
+                        return other;
+                    }
+                }
+            }
+
+            const std::filesystem::path kept = root / file;
+            std::filesystem::create_directories(kept.parent_path(), ec);
+            if (move)
+            {
+                std::filesystem::rename(hostPath, kept, ec);
+            }
+            if (!move || ec)
+            {
+                // Through a second file, so that a crash during the copy does not cost the older version.
+                std::filesystem::path part = kept;
+                part += ".tmp";
+                std::filesystem::copy_file(hostPath, part, std::filesystem::copy_options::overwrite_existing, ec);
+                if (!ec)
+                {
+                    std::filesystem::rename(part, kept, ec);
+                }
+            }
+            if (ec)
+            {
+                std::cerr << "[MC] cannot keep the previous version of " << ps2_mc_root::displayString(file) << ": "
+                          << ec.message() << std::endl;
+                return {};
+            }
+            for (const std::filesystem::path &other : older)
+            {
+                if (other != file)
+                {
+                    std::filesystem::remove(root / other, ec);
+                }
+            }
+            return file;
+        }
+
+        // sceMcOpen is about to create or overwrite this file. True when it replaces a save that is kept.
+        bool beginMcReplacementLocked(const std::filesystem::path &hostPath)
+        {
+            const std::filesystem::path file = mcPathOnCard(hostPath);
+            std::filesystem::path previous = keepPreviousMcFileLocked(hostPath, false);
+            if (previous.empty() && isSameMcSave(g_mcDeletedSave, file))
+            {
+                previous = g_mcDeletedSave;
+            }
+            if (previous.empty() || !isMcSaveSlot(file))
+            {
+                return false;
+            }
+            g_mcReplacement = McReplacement{previous, file};
+
+            std::string note = "The game is replacing a save. If it is stopped now, the next start reads this file.\n";
+            for (const std::filesystem::path &name : {previous, file})
+            {
+                const std::u8string text = name.generic_u8string();
+                note.append(text.begin(), text.end());
+                note.push_back('\n');
+            }
+            FILE *out = openMcHostFile(getMcPreviousRoot() / kMcReplacementNote,
+                                       PS2_FIO_O_WRONLY | PS2_FIO_O_CREAT | PS2_FIO_O_TRUNC);
+            const bool written = out && std::fwrite(note.data(), 1u, note.size(), out) == note.size() && flushMcFileToDisk(out);
+            if ((out && std::fclose(out) != 0) || !written)
+            {
+                std::cerr << "[MC] cannot note that a save is being replaced" << std::endl;
+            }
+            return true;
+        }
+
+        void finishMcReplacementLocked()
+        {
+            std::error_code ec;
+            std::filesystem::remove(getMcPreviousRoot() / kMcReplacementNote, ec);
+            g_mcReplacement.reset();
+        }
+
+        // A replacement did not finish. Puts the old save back when that is clearly safe: the slot is empty, or holds nothing
+        // but the new file and that one is shorter than the old. In any other case the old save just stays where it is kept.
+        void restoreMcReplacementLocked()
+        {
+            if (!g_mcReplacement)
+            {
+                return;
+            }
+            const std::filesystem::path root = getMcRootPath(kMcCardPort);
+            const std::filesystem::path previousRoot = getMcPreviousRoot();
+            const std::filesystem::path kept = previousRoot / g_mcReplacement->oldFile;
+            const std::filesystem::path cutOff = root / g_mcReplacement->newFile;
+
+            std::error_code ec;
+            const std::uintmax_t keptSize = std::filesystem::file_size(kept, ec);
+            // Without its folder the card was emptied by the player.
+            bool restore = !ec && keptSize != 0u && std::filesystem::is_directory(cutOff.parent_path(), ec);
+            bool hasCutOff = false;
+            for (const std::filesystem::path &file : findMcSave(root, g_mcReplacement->oldFile))
+            {
+                hasCutOff = file == g_mcReplacement->newFile && std::filesystem::file_size(root / file, ec) < keptSize && !ec;
+                restore = restore && hasCutOff;
+            }
+
+            if (restore)
+            {
+                ec.clear();
+                if (hasCutOff)
+                {
+                    std::filesystem::rename(cutOff, previousRoot / kMcCutOffSave, ec);
+                }
+                if (!ec)
+                {
+                    std::filesystem::rename(kept, root / g_mcReplacement->oldFile, ec);
+                }
+                if (ec)
+                {
+                    std::cerr << "[MC] cannot put back " << ps2_mc_root::displayString(kept) << ": " << ec.message() << std::endl;
+                    return; // the note stays: the next start tries again
+                }
+            }
+            std::cerr << "[MC] saving was cut off; the previous save "
+                      << ps2_mc_root::displayString(g_mcReplacement->oldFile)
+                      << (restore ? " is back in its slot" : " is kept in the folder for previous saves") << std::endl;
+            finishMcReplacementLocked();
+        }
+
+        // Card start-up: the note is still there when the game stopped in the middle of replacing a save.
+        void recoverMcReplacementLocked()
+        {
+            g_mcReplacement.reset();
+            const std::filesystem::path previousRoot = getMcPreviousRoot();
+            std::ifstream in(previousRoot / kMcReplacementNote, std::ios::binary);
+            if (previousRoot.empty() || !in)
+            {
+                return;
+            }
+            std::string line;
+            std::array<std::filesystem::path, 2> files;
+            std::getline(in, line);
+            for (std::filesystem::path &file : files)
+            {
+                std::getline(in, line);
+                file = std::filesystem::path(std::u8string(line.begin(), line.end()));
+                line.clear();
+            }
+            in.close();
+            if (!isMcSaveSlot(files[0]) || !isSameMcSave(files[0], files[1]))
+            {
+                finishMcReplacementLocked(); // the note itself was cut off, before the new file was created
+                return;
+            }
+            g_mcReplacement = McReplacement{files[0], files[1]};
+            restoreMcReplacementLocked();
         }
     }
 
@@ -580,11 +862,28 @@ namespace ps2_stubs
             auto it = g_mcFiles.find(fd);
             if (it != g_mcFiles.end())
             {
-                if (!it->second.file || std::fclose(it->second.file) == 0)
+                // A write that failed earlier fails the close too: GTA SA clears its error state when the close
+                // succeeds and would then report "Save Successful" for a file that is not complete.
+                const bool replacing = g_mcReplacement && g_mcReplacement->fd == fd;
+                const bool onDisk = replacing && it->second.file && flushMcFileToDisk(it->second.file);
+                const bool closed = !it->second.file || std::fclose(it->second.file) == 0;
+                if (closed && !it->second.writeFailed)
                 {
                     result = kMcResultSucceed;
                 }
                 g_mcFiles.erase(it);
+                if (replacing)
+                {
+                    g_mcReplacement->fd = 0;
+                    if (result != kMcResultSucceed)
+                    {
+                        restoreMcReplacementLocked(); // the game is told that saving failed: keep the old save in the slot
+                    }
+                    else if (onDisk)
+                    {
+                        finishMcReplacementLocked();
+                    }
+                }
             }
             setMcCommandResultLocked(kMcCmdClose, result);
         }
@@ -600,6 +899,7 @@ namespace ps2_stubs
         int32_t result = kMcResultNoEntry;
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
+            g_mcDeletedSave.clear();
             if (isValidMcPortSlot(port, slot))
             {
                 McPortState &state = g_mcPorts[static_cast<size_t>(port)];
@@ -621,13 +921,23 @@ namespace ps2_stubs
                             {
                                 result = kMcResultNotEmpty;
                             }
-                            else if (std::filesystem::remove(hostPath, ec) && !ec)
-                            {
-                                result = kMcResultSucceed;
-                            }
                             else
                             {
-                                result = kMcResultDeniedPermit;
+                                const std::filesystem::path file = mcPathOnCard(hostPath);
+                                if (g_mcReplacement && isSameMcSave(g_mcReplacement->newFile, file))
+                                {
+                                    finishMcReplacementLocked(); // an old note must not bring back a slot deleted now
+                                }
+                                const std::filesystem::path kept = keepPreviousMcFileLocked(hostPath, true);
+                                if (std::filesystem::remove(hostPath, ec) || !ec) // normally it was moved away already
+                                {
+                                    g_mcDeletedSave = kept;
+                                    result = kMcResultSucceed;
+                                }
+                                else
+                                {
+                                    result = kMcResultDeniedPermit;
+                                }
                             }
                         }
                     }
@@ -938,6 +1248,7 @@ namespace ps2_stubs
                 state.currentDir = "/";
                 state.formatted = true;
             }
+            recoverMcReplacementLocked();
         }
         ensureMcRootExists(kMcCardPort);
         setReturnS32(ctx, 0);
@@ -1029,6 +1340,9 @@ namespace ps2_stubs
                     }
                     else
                     {
+                        const bool replacing = (flags & PS2_FIO_O_WRONLY) != 0u &&
+                                               (flags & (PS2_FIO_O_CREAT | PS2_FIO_O_TRUNC)) != 0u &&
+                                               beginMcReplacementLocked(hostPath);
                         FILE *file = openMcHostFile(hostPath, flags);
                         if (!file)
                         {
@@ -1040,6 +1354,14 @@ namespace ps2_stubs
                             if (result < 0)
                             {
                                 std::fclose(file);
+                            }
+                        }
+                        if (replacing)
+                        {
+                            g_mcReplacement->fd = std::max(result, 0);
+                            if (result < 0)
+                            {
+                                restoreMcReplacementLocked();
                             }
                         }
                     }
@@ -1288,14 +1610,17 @@ namespace ps2_stubs
             else
             {
                 const size_t bytesWritten = std::fwrite(src, 1u, static_cast<size_t>(size), it->second.file);
-                result = std::ferror(it->second.file) ? kMcResultDeniedPermit : static_cast<int32_t>(bytesWritten);
-                if (!std::ferror(it->second.file))
+                // The flush is where a full disk or a locked file shows up: the data is only buffered before it.
+                if (bytesWritten == static_cast<size_t>(size) && std::fflush(it->second.file) == 0)
                 {
-                    std::fflush(it->second.file);
+                    result = size;
                 }
                 else
                 {
+                    result = kMcResultDeniedPermit;
+                    it->second.writeFailed = true;
                     std::clearerr(it->second.file);
+                    std::cerr << "[MC] write of " << size << " bytes failed: " << it->second.hostPath.filename().string() << std::endl;
                 }
             }
 

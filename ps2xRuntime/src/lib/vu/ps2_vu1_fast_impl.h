@@ -704,6 +704,22 @@ namespace fastimpl
         return (z ? 1u : 0u) | (s ? 2u : 0u) | (u ? 4u : 0u) | (o ? 8u : 0u);
     }
 
+    // Lanes in zc become +-0, lanes in oc +-FLT_MAX (component bit masks; the sign comes from `sign`). Written with
+    // masks on purpose: as a loop with conditional stores, MSVC 19.44 with /arch:AVX2 turns it into vpmaskmovd and
+    // drops the store that filled the array before, so the untouched lanes came out as 0 or garbage. That was the
+    // "AVX2 breaks the colours" bug (2784 of 4096 mask combinations wrong; correct without AVX2).
+    inline __m128 patchFmacLanes(__m128 r, uint32_t zc, uint32_t oc, uint32_t sign)
+    {
+        const __m128i laneBits = _mm_setr_epi32(1, 2, 4, 8);
+        const auto lanes = [laneBits](uint32_t bits)
+        { return _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(static_cast<int>(bits)), laneBits), laneBits); };
+        const __m128i z = lanes(zc);
+        const __m128i o = _mm_andnot_si128(z, lanes(oc));
+        const __m128i value = _mm_or_si128(_mm_slli_epi32(lanes(sign), 31), _mm_and_si128(o, _mm_set1_epi32(0x7F7FFFFF)));
+        const __m128i patched = _mm_or_si128(z, o);
+        return _mm_castsi128_ps(_mm_or_si128(_mm_andnot_si128(patched, _mm_castps_si128(r)), _mm_and_si128(patched, value)));
+    }
+
     // Every DPair field, in declaration order (the AOT emitter writes them, aotFingerprint hashes them).
     // A new DPair field must be added here: the size check below fails until it is.
     template <class F>
@@ -1708,6 +1724,19 @@ struct ps2vu::FastVu::Impl
             return;
         case UK_MAXMIN:
         {
+            if (g_vuMaxMinRaw) // raw-bit compare (see ps2_vu1_detail.h)
+            {
+                const __m128 rs = _mm_load_ps(vf[d.uFs]);
+                __m128 rt;
+                if (op2 == OP2_BC)
+                    rt = _mm_set1_ps(vf[d.uFt][d.uBc]);
+                else if (op2 == OP2_I)
+                    rt = _mm_set1_ps(iReg);
+                else
+                    rt = _mm_load_ps(vf[d.uFt]);
+                writeUpper(d, arith == AR_MAX ? vuMaxRawPs(rs, rt) : vuMinRawPs(rs, rt));
+                return;
+            }
             const __m128 vs = normPs(_mm_load_ps(vf[d.uFs]));
             __m128 t;
             if (op2 == OP2_BC)
@@ -1901,8 +1930,6 @@ struct ps2vu::FastVu::Impl
         const uint8_t arith = AR >= 0 ? static_cast<uint8_t>(AR) : d.uArith;
         const bool cross = arith == AR_OPMSUB || arith == AR_OPMULA;
         const uint32_t destC = d.uDestC;
-        alignas(16) float res[4];
-        _mm_store_ps(res, r);
         ExactFlags ef{};
         uint32_t extraSticky = 0u;
 
@@ -1987,20 +2014,7 @@ struct ps2vu::FastVu::Impl
         const uint32_t uc = ef.under & destC;
         const uint32_t oc = ef.over & destC;
         if ((zc | oc) != 0u)
-        {
-            for (uint32_t c = 0; c < 4u; ++c)
-            {
-                const uint32_t bit = 1u << c;
-                uint32_t bits = (ef.sign & bit) ? 0x80000000u : 0u;
-                if (zc & bit)
-                    std::memcpy(&res[c], &bits, 4);
-                else if (oc & bit)
-                {
-                    bits |= 0x7F7FFFFFu;
-                    std::memcpy(&res[c], &bits, 4);
-                }
-            }
-        }
+            r = patchFmacLanes(r, zc, oc, ef.sign);
 
         if (d.uDest != 0u)
         {
@@ -2019,9 +2033,9 @@ struct ps2vu::FastVu::Impl
         }
 
         if (d.uToAcc)
-            std::memcpy(upOut, res, 16);
+            _mm_store_ps(upOut, r);
         else
-            writeUpper(d, _mm_load_ps(res));
+            writeUpper(d, r);
     }
 
     // ---- lower ----

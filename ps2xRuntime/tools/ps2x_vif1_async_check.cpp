@@ -14,6 +14,9 @@
 // then a DISPFB1 flip) and records, in the stream, where the GS backend would capture the frame and with which
 // display registers. Modes: sync, async 1/2, each with the full VBlank drain and with PS2X_VU1_ASYNC_VBLANK=lag.
 // and reports wall time. Modes: 0 sync, 1 one worker, 2 VIF1/VU1 + GS stages. --ee-us simulates EE work between kicks (busy-wait), which is what async overlaps.
+// Mode a2poll is a2lag with PS2X_VU1_ASYNC_POLL_DEPTH=1. Every 16th kick (offset 4) runs GTA SA's upload pattern: idle
+// check (VIF1_STAT, GIF_STAT), MSKPATH3 through the VIF1 FIFO, wait for GIF_STAT.M3P, GIF_MODE.IMT, PATH3 DMA, wait for
+// GIF_STAT.FQC, unmask through the FIFO.
 // Packets also go into a real GS frontend + CPU rasteriser unless --no-gs.
 
 #include "ps2_runtime.h"
@@ -148,9 +151,22 @@ namespace
         }
     }
 
-    Outcome runOnce(int asyncMode, bool lag, const std::vector<std::vector<uint8_t>> &kicks, double eeUs, bool useGs,
+    bool waitForBits(PS2Memory &mem, uint32_t address, uint32_t bits)
+    {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((mem.read32(address) & bits) == 0u)
+            if (std::chrono::steady_clock::now() > end)
+            {
+                std::printf("   register %08X never showed bits %08X\n", address, bits);
+                return false;
+            }
+        return true;
+    }
+
+    Outcome runOnce(int asyncMode, bool lag, int pollDepth, const std::vector<std::vector<uint8_t>> &kicks, double eeUs, bool useGs,
                     uint32_t vblankEvery)
     {
+        ps2vif1async::setPollDepth(pollDepth);
         ps2vif1async::setEnabledOverride(asyncMode);
         ps2vif1async::setVBlankLagOverride(lag ? 1 : 0);
         Outcome out;
@@ -239,6 +255,25 @@ namespace
                 mem->writeIORegister(0x1000A020u, static_cast<uint32_t>(sizeof(path3) / 16u));
                 mem->writeIORegister(0x1000A000u, 0x101u);
             }
+            if (!g_noSyncPoints && (i % 16u) == 4u)
+            {
+                const auto vifCode = [&](uint32_t code)
+                { mem->write128(0x10005000u, _mm_setr_epi32(0, 0, 0, static_cast<int>(code))); };
+                if (((mem->read32(0x10003C00u) & 0x1F000003u) | (mem->read32(0x10003020u) & 0xC00u)) != 0u)
+                    std::printf("   idle check: busy\n");
+                vifCode(0x06008000u); // MSKPATH3 on
+                if (!waitForBits(*mem, 0x10003020u, 0x2u))
+                    std::exit(1);
+                mem->write32(0x10003010u, 0x4u); // GIF_MODE.IMT
+                mem->writeIORegister(0x1000A010u, kGifAddr);
+                mem->writeIORegister(0x1000A020u, static_cast<uint32_t>(sizeof(path3) / 16u));
+                mem->writeIORegister(0x1000A000u, 0x101u);
+                if (!waitForBits(*mem, 0x10003020u, 0x1F000000u))
+                    std::exit(1);
+                vifCode(0x06000000u); // MSKPATH3 off: PATH3 goes now
+                if ((mem->read32(0x10003020u) & 0x6u) != 0x4u)
+                    std::printf("   GIF_STAT: M3P or IMT wrong after the unmask\n");
+            }
             if (!g_noSyncPoints && (i % 8u) == 7u)
                 (void)mem->read32(0x10003C00u); // VIF1_STAT
             if (!g_eeFirst)
@@ -252,7 +287,7 @@ namespace
                 mem->write64(0x12000070u, (tick & 1u) ? 0x0000000000002800ull : 0x0000000000000000ull);
             }
         }
-        (void)mem->read32(0x10003C00u); // final sync point
+        ps2vif1async::sync(mem.get(), ps2vif1async::Reason::External); // final sync point
         out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         ps2vif1async::takeBusyNs(vifNs, gsNs);
         out.vifBusyPct = vifNs * 1e-6 / out.ms * 100.0;
@@ -270,6 +305,7 @@ namespace
         ps2vif1async::shutdown(mem.get());
         ps2vif1async::setEnabledOverride(-1);
         ps2vif1async::setVBlankLagOverride(-1);
+        ps2vif1async::setPollDepth(-1);
         return out;
     }
 }
@@ -363,8 +399,9 @@ int main(int argc, char **argv)
         const char *name;
         int async;
         bool lag;
+        int poll;
     };
-    const Mode modes[] = {{"sync", 0, false}, {"a1", 1, false}, {"a1lag", 1, true}, {"a2", 2, false}, {"a2lag", 2, true}};
+    const Mode modes[] = {{"sync", 0, false, 0}, {"a1", 1, false, 0}, {"a1lag", 1, true, 0}, {"a2", 2, false, 0}, {"a2lag", 2, true, 0}, {"a1poll", 1, true, 1}, {"a2poll", 2, true, 1}};
     constexpr int kModes = static_cast<int>(sizeof(modes) / sizeof(modes[0]));
     std::vector<double> ms[kModes];
     Outcome ref;
@@ -372,7 +409,7 @@ int main(int argc, char **argv)
     {
         Outcome o[kModes];
         for (int m = 0; m < kModes; ++m)
-            o[m] = runOnce(modes[m].async, modes[m].lag, kicks, eeUs, useGs, vblankEvery);
+            o[m] = runOnce(modes[m].async, modes[m].lag, modes[m].poll, kicks, eeUs, useGs, vblankEvery);
         if (it == 0)
             ref = o[0];
         std::printf("iter %d: packets %llu captures %llu streamMB %.2f vramMB %.1f\n", it, static_cast<unsigned long long>(o[0].packets),

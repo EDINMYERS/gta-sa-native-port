@@ -104,6 +104,59 @@ namespace ps2vif1async
             return s;
         }
 
+        // Which register a sync was for, how often, and what it cost (EE thread only, so no locking).
+        struct Site
+        {
+            uint32_t address = 0u;
+            bool write = false;
+            uint32_t value = 0u;
+            uint32_t count = 0u;
+            uint64_t ns = 0u;
+        };
+        thread_local Site t_site;
+        thread_local std::vector<Site> t_sites;
+
+        void countSite(uint64_t ns)
+        {
+            if (t_site.address == 0u)
+                return;
+            for (Site &s : t_sites)
+                if (s.address == t_site.address && s.write == t_site.write && s.value == t_site.value)
+                {
+                    ++s.count;
+                    s.ns += ns;
+                    t_site.address = 0u;
+                    return;
+                }
+            if (t_sites.size() < 64u)
+            {
+                t_sites.push_back(t_site);
+                t_sites.back().count = 1u;
+                t_sites.back().ns = ns;
+            }
+            t_site.address = 0u;
+        }
+
+        void printSites(double seconds)
+        {
+            if (t_sites.empty())
+                return;
+            std::string line = "[perf:vu1sites] n/s ms/s:";
+            char part[96];
+            for (Site &s : t_sites)
+            {
+                if (s.count)
+                {
+                    std::snprintf(part, sizeof(part), " %c%08X(%X)=%.0f/%.1f", s.write ? 'W' : 'R', s.address, s.value,
+                                  s.count / seconds, static_cast<double>(s.ns) * 1e-6 / seconds);
+                    line += part;
+                }
+                s.count = 0u;
+                s.ns = 0u;
+            }
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+
         void maybePrintStats()
         {
             Stats &s = stats();
@@ -216,6 +269,12 @@ namespace ps2vif1async
             bool busy() const
             {
                 return m_pending.load(std::memory_order_acquire);
+            }
+
+            uint64_t submitted()
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                return m_submitted;
             }
 
             // VIF1/VU1 stage thread only.
@@ -331,6 +390,10 @@ namespace ps2vif1async
             // PS2X_VU1_ASYNC_VBLANK=lag: display registers and vsync tick as the GS stream has reached them.
             std::unique_ptr<GSRegisters> shadow;
             uint64_t vblanksIssued = 0u;
+            // syncPoll(): markers in the GS stream, one per poll that had new work before it.
+            uint64_t pollsIssued = 0u;
+            uint64_t pollJobs = 0u;
+            std::atomic<uint64_t> pollsDone{0u};
             std::atomic<uint64_t> vblanksDone{0u};
             std::function<uint32_t()> readFbrst;
         };
@@ -471,16 +534,43 @@ namespace ps2vif1async
         if (stat)
             stats().syncs[r].fetch_add(1u, std::memory_order_relaxed);
         if (!w.vif->busy() && !(w.gs && w.gs->busy()))
+        {
+            if (stat)
+                countSite(0u);
             return;
+        }
         const uint64_t start = stat ? nowNs() : 0u;
         // VIF1/VU1 stage first: its last jobs feed the GS stage before they count as complete.
         bool waited = w.vif->sync();
         if (w.gs)
             waited = w.gs->sync() || waited;
+        if (stat)
+        {
+            countSite(nowNs() - start);
+            thread_local uint64_t t_lastPrintNs = 0u;
+            const uint64_t now = nowNs();
+            if (t_lastPrintNs == 0u)
+                t_lastPrintNs = now;
+            else if (now - t_lastPrintNs >= 5000000000ull)
+            {
+                printSites(static_cast<double>(now - t_lastPrintNs) * 1e-9);
+                t_lastPrintNs = now;
+            }
+        }
         if (stat && waited)
         {
             stats().waits[r].fetch_add(1u, std::memory_order_relaxed);
             stats().waitNs[r].fetch_add(nowNs() - start, std::memory_order_relaxed);
+        }
+    }
+
+    void noteSite(uint32_t address, bool write, uint32_t value)
+    {
+        if (statsEnabled() && !t_onWorker)
+        {
+            t_site.address = address;
+            t_site.write = write;
+            t_site.value = value;
         }
     }
 
@@ -499,6 +589,7 @@ namespace ps2vif1async
     {
         if (t_onWorker)
             return;
+        std::unique_ptr<Entry> entry; // queued markers point into it, so it goes last
         std::unique_ptr<Worker> worker;
         std::unique_ptr<Worker> gsWorker;
         {
@@ -509,6 +600,7 @@ namespace ps2vif1async
                     continue;
                 worker = std::move((*it)->worker);
                 gsWorker = std::move((*it)->gsWorker);
+                entry = std::move(*it);
                 g_registry.erase(it);
                 break;
             }
@@ -533,6 +625,13 @@ namespace ps2vif1async
         std::atomic<int> g_lagOverride{-1};
         std::mutex g_vblankMutex;
         std::condition_variable g_vblankDone;
+
+        // How far the picture trails the game: from the VBlank on the EE to the GS stream reaching it.
+        std::atomic<uint64_t> g_trailNs{0};
+        std::atomic<uint64_t> g_trailMaxNs{0};
+        std::atomic<uint64_t> g_trailCount{0};
+        std::atomic<uint64_t> g_trailTotalNs{0}, g_trailTotalCount{0}; // never reset
+        std::atomic<int> g_lagDepth{0}; // setLagDepth(); 0: PS2X_VU1_ASYNC_LAG_DEPTH
 
         void copyDisplayFields(GSRegisters &dst, const GSRegisters &src)
         {
@@ -589,6 +688,25 @@ namespace ps2vif1async
         gsStageNs = stats().gsBusyNs.exchange(0u);
     }
 
+    void takePictureTrail(double &averageMs, double &maxMs)
+    {
+        const uint64_t count = g_trailCount.exchange(0u, std::memory_order_relaxed);
+        const uint64_t ns = g_trailNs.exchange(0u, std::memory_order_relaxed);
+        maxMs = static_cast<double>(g_trailMaxNs.exchange(0u, std::memory_order_relaxed)) * 1e-6;
+        averageMs = count != 0u ? static_cast<double>(ns) * 1e-6 / static_cast<double>(count) : 0.0;
+    }
+
+    void pictureTrailTotals(uint64_t &ns, uint64_t &count)
+    {
+        ns = g_trailTotalNs.load(std::memory_order_relaxed);
+        count = g_trailTotalCount.load(std::memory_order_relaxed);
+    }
+
+    void setLagDepth(int vblanks)
+    {
+        g_lagDepth.store(vblanks < 1 ? 0 : (vblanks > 8 ? 8 : vblanks), std::memory_order_relaxed);
+    }
+
     bool displayLag()
     {
         if (!enabled())
@@ -610,6 +728,86 @@ namespace ps2vif1async
     void setVBlankLagOverride(int value)
     {
         g_lagOverride.store(value < 0 ? -1 : (value != 0 ? 1 : 0), std::memory_order_relaxed);
+    }
+
+    namespace
+    {
+        std::atomic<int> g_pollDepth{-1}; // setPollDepth(); -1: PS2X_VU1_ASYNC_POLL_DEPTH
+
+        int pollDepth()
+        {
+            const int chosen = g_pollDepth.load(std::memory_order_relaxed);
+            if (chosen >= 0)
+                return chosen;
+            static const int env = []()
+            {
+                const char *v = std::getenv("PS2X_VU1_ASYNC_POLL_DEPTH");
+                const long n = v ? std::strtol(v, nullptr, 10) : 0;
+                return static_cast<int>(n < 0 ? 0 : (n > 4 ? 4 : n));
+            }();
+            return env;
+        }
+    }
+
+    void setPollDepth(int polls)
+    {
+        g_pollDepth.store(polls < 0 ? -1 : (polls > 4 ? 4 : polls), std::memory_order_relaxed);
+    }
+
+    bool relaxedPolls()
+    {
+        return pollDepth() > 0 && displayLag();
+    }
+
+    void syncPoll(const void *owner, Reason reason)
+    {
+        if (t_onWorker)
+            return;
+        Entry *e = relaxedPolls() ? findEntry(owner) : nullptr;
+        if (!e || !e->worker)
+        {
+            sync(owner, reason);
+            return;
+        }
+        const bool stat = statsEnabled();
+        const uint32_t r = static_cast<uint32_t>(reason);
+        if (stat)
+            stats().syncs[r].fetch_add(1u, std::memory_order_relaxed);
+        if ((!e->worker->busy() && !(e->gsWorker && e->gsWorker->busy())) || e->worker->submitted() == e->pollJobs)
+        {
+            if (stat)
+                countSite(0u);
+            return; // idle, or nothing new since the last poll
+        }
+        ++e->pollsIssued;
+        enqueueOrdered(owner, [e]()
+                       {
+                           {
+                               std::lock_guard<std::mutex> lock(g_vblankMutex);
+                               e->pollsDone.fetch_add(1u, std::memory_order_acq_rel);
+                           }
+                           g_vblankDone.notify_all(); });
+        e->pollJobs = e->worker->submitted();
+        const uint64_t depth = static_cast<uint64_t>(pollDepth());
+        const uint64_t start = stat ? nowNs() : 0u;
+        const uint64_t target = e->pollsIssued > depth ? e->pollsIssued - depth : 0u;
+        bool waited = false;
+        if (e->pollsDone.load(std::memory_order_acquire) < target)
+        {
+            std::unique_lock<std::mutex> lock(g_vblankMutex);
+            g_vblankDone.wait(lock, [e, target]() { return e->pollsDone.load(std::memory_order_acquire) >= target; });
+            waited = true;
+        }
+        if (stat)
+        {
+            const uint64_t ns = nowNs() - start;
+            countSite(ns);
+            if (waited)
+            {
+                stats().waits[r].fetch_add(1u, std::memory_order_relaxed);
+                stats().waitNs[r].fetch_add(ns, std::memory_order_relaxed);
+            }
+        }
     }
 
     const GSRegisters *displayRegisters(const void *owner, GSRegisters *real)
@@ -652,6 +850,7 @@ namespace ps2vif1async
                 e->shadow->vsyncTick.store(tick, std::memory_order_release);
             return;
         }
+        const uint64_t issuedNs = nowNs();
         const bool stat = statsEnabled();
         const uint32_t r = static_cast<uint32_t>(Reason::VBlank);
         if (stat)
@@ -665,11 +864,13 @@ namespace ps2vif1async
             const long n = v ? std::strtol(v, nullptr, 10) : 1;
             return static_cast<uint64_t>(n < 1 ? 1 : (n > 8 ? 8 : n));
         }();
-        if (e->vblanksDone.load(std::memory_order_acquire) + s_depth <= e->vblanksIssued)
+        const int chosen = g_lagDepth.load(std::memory_order_relaxed);
+        const uint64_t depth = chosen > 0 ? static_cast<uint64_t>(chosen) : s_depth;
+        if (e->vblanksDone.load(std::memory_order_acquire) + depth <= e->vblanksIssued)
         {
             const uint64_t start = stat ? nowNs() : 0u;
             std::unique_lock<std::mutex> lock(g_vblankMutex);
-            const uint64_t target = e->vblanksIssued + 1u - s_depth;
+            const uint64_t target = e->vblanksIssued + 1u - depth;
             g_vblankDone.wait(lock, [e, target]() { return e->vblanksDone.load(std::memory_order_acquire) >= target; });
             if (stat)
             {
@@ -679,11 +880,18 @@ namespace ps2vif1async
         }
         ++e->vblanksIssued;
         GSRegisters *shadow = e->shadow.get();
-        enqueueOrdered(owner, [e, shadow, tick]()
+        enqueueOrdered(owner, [e, shadow, tick, issuedNs]()
                        {
                            // The GS backend captures the frame at its first command after this tick change,
                            // i.e. at the same point of the GS stream as with a full drain at VBlank.
                            shadow->vsyncTick.store(tick, std::memory_order_release);
+                           const uint64_t trail = nowNs() - issuedNs;
+                           g_trailNs.fetch_add(trail, std::memory_order_relaxed);
+                           g_trailCount.fetch_add(1u, std::memory_order_relaxed);
+                           g_trailTotalNs.fetch_add(trail, std::memory_order_relaxed);
+                           g_trailTotalCount.fetch_add(1u, std::memory_order_relaxed);
+                           if (trail > g_trailMaxNs.load(std::memory_order_relaxed)) // one writer: the last stage
+                               g_trailMaxNs.store(trail, std::memory_order_relaxed);
                            {
                                std::lock_guard<std::mutex> lock(g_vblankMutex);
                                e->vblanksDone.fetch_add(1u, std::memory_order_acq_rel);

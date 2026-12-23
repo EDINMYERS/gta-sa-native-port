@@ -27,6 +27,18 @@ void reset_ps2_test_function_table();
 
 int main()
 {
+    // The GS tests read local memory right after a draw. With several raster threads the CPU backend queues draws
+    // until something needs them, so those reads came too early (25 false failures). Tests of the threading itself
+    // choose their thread count through SetRasterThreads.
+    if (!std::getenv("PS2X_GS_THREADS"))
+    {
+#if defined(_WIN32)
+        _putenv_s("PS2X_GS_THREADS", "1");
+#else
+        setenv("PS2X_GS_THREADS", "1", 1);
+#endif
+    }
+
     // Keep the emulated memory card out of the user's Documents folder: tests that start MCSERV or
     // call sceMcInit before setting IoPaths would otherwise create <Documents>\GTA San Andreas User Files\PS2.
     if (!std::getenv("PS2X_MC0_DIR"))

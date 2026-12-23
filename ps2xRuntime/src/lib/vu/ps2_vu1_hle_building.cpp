@@ -20,8 +20,9 @@
 // The loops are transcribed pair by pair, software pipeline included: the registers they leave (lookahead
 // vertices past the batch, Q of the last DIV) are live after the run (another path reads them before writing).
 
-#include "ps2_vu1_hle_impl.h"
+#include "ps2_vu1_hle_bulk.h"
 
+#include <bit>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -171,6 +172,17 @@ namespace hle
             x.vi(15) = ctx.ilw(1023, 1);
             x.set(4, x.SUB(vf00, vf00, 0x8u), 0x8u);
             int32_t vi02 = vi01, vi03 = x.vi(3);
+            const int32_t first = bulk::count(ctx, vi09);
+            if (first != 0)
+            {
+                if (!bulk::decompressDayNight(ctx, vi01, first))
+                {
+                    ctx.bulkFailed = true;
+                    return;
+                }
+                vi02 = vi16(vi01 + 3 * first);
+                ctx.cycles += 17u * static_cast<uint32_t>(first);
+            }
             I = 1.0f / 256.0f;
             x.set(3, x.ldq(974), 0x3u);
             x.set(5, x.ldq(vi02 + 2), 0xFu);
@@ -368,6 +380,20 @@ namespace hle
             x.set(4, R(30), 0x3u);
             x.set(4, x.ADD(vf00, bc(R(30), 3), 0x4u), 0x4u);
             const V c0 = R(1), c1 = R(3), c2 = R(4), c3 = R(5);
+            bool culled = true; // every triangle so far
+            const int32_t first = bulk::count(ctx, x.vi(9));
+            if (first != 0)
+            {
+                const V m[4] = {c0, c1, c2, c3};
+                if (!bulk::cull<3>(ctx, vi01, first, m, culled))
+                {
+                    ctx.bulkFailed = true;
+                    return 0;
+                }
+                vi01 = vi16(vi01 + 3 * (first - 2)); // the next triangle's first vertex
+                x.set(7, x.ldq(vi01 + 3), 0x7u);
+                ctx.cycles += 15u * static_cast<uint32_t>(first);
+            }
             // mulaw.xyz ACC, vf05, vf00w; maddax/madday.xyz ACC, vf01/vf03; maddz.xyz d, vf04
             auto xf = [&](V v)
             {
@@ -406,7 +432,7 @@ namespace hle
             }
             int32_t vi05 = ctx.ilw(vi04, 3);
             const int32_t vi01c = -32768;
-            int32_t vi02 = vi01c;
+            int32_t vi02 = culled ? vi01c : 0;
             const int32_t vi03 = 0x20;
             int32_t mac = dot(R(10));
             int32_t vi06 = 0, vi07 = 0;
@@ -495,6 +521,19 @@ namespace hle
             x.set(10, x.SUB(vf00, R(2), 0x7u), 0x7u);
             x.set(5, R(29), 0x3u);
             x.set(12, x.MADD(R(7), z7, acc, 0x8u), 0x8u);
+            const int32_t first = bulk::count(ctx, x.vi(9) & 0x3FF);
+            if (first != 0)
+            {
+                R(11) = x.MSUB(vf00, _mm_set1_ps(2048.5f), R(10), 0xFu);
+                if (!bulk::project<3>(ctx, vi01, vi14 + 1, -1, first, x.g.r))
+                {
+                    ctx.bulkFailed = true;
+                    return false;
+                }
+                vi01 = vi16(vi01 + 3 * first);
+                x.set(13, x.ldq(vi01), 0x7u);
+                ctx.cycles += 16u * static_cast<uint32_t>(first);
+            }
             // mulaw.xyzw ACC, vf03, vf00w; maddax.xyw vf04; madday.xyw vf05; maddz.xyzw d, vf06
             auto xfA = [&](V v)
             {
@@ -534,7 +573,7 @@ namespace hle
             x.set(13, x.MUL(R(13), _mm_set1_ps(Q), 0x7u), 0x7u);
             x.set(9, bc(vf00, 3), 0x4u); // mr32.z vf09, vf00
             x.set(14, x.MUL(R(8), _mm_set1_ps(Q), 0x7u), 0x7u);
-            int32_t vi04 = vi16(vi14 + 1);
+            int32_t vi04 = vi16(vi14 + 1 + 3 * first);
             int32_t vi05 = x.vi(5);
             uint32_t verts = 0;
             for (;;)
@@ -670,9 +709,21 @@ namespace hle
             {0x041041u, 0xfbefbeu, 0x041041u, 26u, 0u, true},
         };
 
+        // The lit pipeline without extra passes has the same clipper at 0x13d0 (output routine at 0x29e0), for vertices
+        // of 4 qwords and with another list.
+        struct ClipLayout
+        {
+            int32_t stride;        // qwords a vertex, in the batch and in the list
+            int32_t list, listEnd; // the output list; flushed when it passes listEnd
+            int32_t returnPc;      // return address of the output routine (left in vi08)
+            int32_t context;       // packet kicked before the vertices (0: none)
+        };
+        constexpr ClipLayout kBuildingClip = {3, 0x32C, 0x3B0, 0x1940, 0};
+        constexpr ClipLayout kLitPlainClip = {4, 0x31A, 0x392, 0x1D28, 0x3CD};
+
         // Returns Done (ended at the E-bit, s.pc = 0x25e8) or Rollback (a kick the engines would stop on, or a loop that
         // does not end within the budget).
-        Result runClipPath(Run &x)
+        Result runClipPath(Run &x, const ClipLayout &L = kBuildingClip)
         {
             Ctx &ctx = x.ctx;
             const V vf00 = x.r(0);
@@ -730,6 +781,7 @@ namespace hle
             int32_t &v1 = vi[1], &v2 = vi[2], &v3 = vi[3], &v4 = vi[4], &v5 = vi[5], &v7 = vi[7], &v8 = vi[8];
             int32_t &v9 = vi[9], &v11 = vi[11], &v12 = vi[12], &v13 = vi[13], &v14 = vi[14], &v15 = vi[15];
             const int32_t v10 = vi[10];
+            const int32_t S = L.stride;
             uint64_t cyc = 0;
             uint64_t guard = 0; // loop iterations: a run the engine would cut off is left to it
             const uint64_t kGuard = 200000u;
@@ -749,8 +801,8 @@ namespace hle
             set(19, ADD(vf00, bc(vf00, 3), 0x4u), 0x4u);
             R(27) = ld(1022);
             set(19, SUB(vf00, vf00, 0xBu), 0xBu);
-            R(4) = ld(w16(v11 + 3));
-            R(5) = ld(w16(v11 + 6));                // 0x1018
+            R(4) = ld(w16(v11 + S));
+            R(5) = ld(w16(v11 + 2 * S));                // 0x1018
             set(26, bc(R(26), 1), 0x1u);            // 0x1020 mr32.x vf26, vf26
             set(24, bc(R(26), 1), 0x1u);            // 0x1028 mr32.x vf24, vf26
             set(24, ld(1022), 0x6u);                // 0x1030 lq.yz vf24
@@ -767,9 +819,9 @@ namespace hle
             setAcc(ADD(vf00, R(26), 0x4u), 0x4u);   // 0x1078
             v9 = 0;
             set(1, MUL(R(3), R(24), 0x3u), 0x3u);   // 0x1080
-            v7 = 0x32C;
+            v7 = L.list;
             set(1, MADD(R(24), bc(R(3), 3), 0x4u), 0x4u);
-            v11 = w16(v11 + 6);
+            v11 = w16(v11 + 2 * S);
             set(23, MUL(R(4), R(24), 0x3u), 0x3u);  // 0x1090
             v5 = 1;
             set(23, MADD(R(24), bc(R(4), 3), 0x4u), 0x4u);
@@ -779,7 +831,7 @@ namespace hle
             set(25, MADD(R(24), bc(R(5), 3), 0x4u), 0x4u);
             sq(v14 + 1, R(19), 0xFu);
             push(vf00, vf00);                       // 0x10b0
-            R(15) = ld(w16(v11 + 3));
+            R(15) = ld(w16(v11 + S));
 
         L_10B8:
             if (++guard > kGuard)
@@ -1054,18 +1106,18 @@ namespace hle
             v4 = w16(v4 + 1);
             set(14, ld(v4), 0xEu);                  // 0x1708 lqi.yzw vf14
             v4 = w16(v4 + 1);
-            set(8, ld(w16(v11 - 5)), 0x3u);
-            set(9, ld(w16(v11 - 2)), 0x3u);
-            R(11) = ld(w16(v11 - 4));
+            set(8, ld(w16(v11 - 2 * S + 1)), 0x3u);
+            set(9, ld(w16(v11 - S + 1)), 0x3u);
+            R(11) = ld(w16(v11 - 2 * S + 2));
             set(3, vmax(R(31), R(31)), 0x4u);       // 0x1728
-            R(12) = ld(w16(v11 - 1));
+            R(12) = ld(w16(v11 - S + 2));
             set(10, ld(w16(v11 + 1)), 0x3u);        // 0x1730
             set(6, vmax(R(31), R(31)), 0x4u);       // 0x1738
-            v7 = w16(v7 + 3);
+            v7 = w16(v7 + S);
             setAcc(MUL(R(8), bc(R(14), 1), 0x3u), 0x3u); // 0x1740
             R(13) = ld(w16(v11 + 2));
             setAcc(MADD(R(9), bc(R(14), 2), 0x3u), 0x3u); // 0x1748
-            sq(w16(v7 - 3), R(3), 0xFu);
+            sq(w16(v7 - S), R(3), 0xFu);
             set(7, MADD(R(10), bc(R(14), 3), 0x3u), 0x3u); // 0x1750
             v8 = w16(v8 - 1);
             set(16, ld(v8), 0xEu);
@@ -1073,7 +1125,7 @@ namespace hle
             v8 = w16(v8 - 1);
             set(6, ld(v8), 0xBu);
             acc = MADD(R(12), bc(R(14), 2), 0xFu);  // 0x1760
-            sq(w16(v7 - 2), R(1), 0x8u);
+            sq(w16(v7 - S + 1), R(1), 0x8u);
             R(14) = MADD(R(13), bc(R(14), 3), 0xFu); // 0x1768
             set(7, ld(v11), 0x8u);
             for (;;)
@@ -1093,7 +1145,7 @@ namespace hle
                 set(17, ld(v4), 0xEu);
                 v4 = w16(v4 + 1);
                 acc = MUL(R(11), bc(R(16), 1), 0xFu); // 0x17a0
-                v7 = w16(v7 + 3);
+                v7 = w16(v7 + S);
                 acc = MADD(R(12), bc(R(16), 2), 0xFu); // 0x17a8 ibltz vi01 -> 0x1800
                 cond = v1 < 0;
                 R(18) = MADD(R(13), bc(R(16), 3), 0xFu); // 0x17b0
@@ -1109,7 +1161,7 @@ namespace hle
                 setAcc(MADD(R(9), bc(R(17), 2), 0x3u), 0x3u); // 0x17d8
                 sq(w16(v7 + 2), R(18), 0xFu);
                 set(7, MADD(R(10), bc(R(17), 3), 0x3u), 0x3u); // 0x17e0
-                v7 = w16(v7 + 3);
+                v7 = w16(v7 + S);
                 acc = MUL(R(11), bc(R(17), 1), 0xFu); // 0x17e8
                 v8 = w16(v8 - 1);
                 set(6, ld(v8), 0xBu);
@@ -1131,20 +1183,20 @@ namespace hle
             v9 = w16(v9 + 1);
             if (cond)
                 goto L_1890;
-            R(9) = ld(w16(v11 - 4));                // 0x1828
-            set(7, ld(w16(v11 - 5)), 0x3u);
+            R(9) = ld(w16(v11 - 2 * S + 2));                // 0x1828
+            set(7, ld(w16(v11 - 2 * S + 1)), 0x3u);
             set(7, vmax(R(1), R(1)), 0x8u);         // 0x1838
-            set(6, ld(w16(v11 - 2)), 0x3u);
-            R(8) = ld(w16(v11 - 1));                // 0x1840
+            set(6, ld(w16(v11 - S + 1)), 0x3u);
+            R(8) = ld(w16(v11 - S + 2));                // 0x1840
             set(6, vmax(R(1), R(1)), 0x8u);         // 0x1848
             sq(w16(v7 + 2), R(9), 0xFu);
             v9 = w16(v9 + 2);
             sq(w16(v7 + 1), R(7), 0xBu);
-            sq(w16(v7 + 5), R(8), 0xFu);
-            sq(w16(v7 + 4), R(6), 0xBu);
-            sq(w16(v7 + 3), R(4), 0xFu);
+            sq(w16(v7 + S + 2), R(8), 0xFu);
+            sq(w16(v7 + S + 1), R(6), 0xBu);
+            sq(w16(v7 + S), R(4), 0xFu);
             sq(v7, R(3), 0xFu);
-            v7 = w16(v7 + 6);
+            v7 = w16(v7 + 2 * S);
             v5 = 0;
         L_1890:
             set(1, ld(v11), 0x8u);
@@ -1152,10 +1204,10 @@ namespace hle
             set(3, ld(w16(v11 + 1)), 0x3u);
             set(3, itof(R(1), 4), 0x8u);            // 0x18a8
             sq(v7, R(5), 0xFu);
-            v7 = w16(v7 + 3);
-            sq(w16(v7 - 1), R(6), 0xFu);
+            v7 = w16(v7 + S);
+            sq(w16(v7 - S + 2), R(6), 0xFu);
             set(25, MUL(R(24), bc(R(15), 3), 0x4u), 0x4u); // 0x18c8 (delay slot of b 0x18d8)
-            sq(w16(v7 - 2), R(3), 0xBu);
+            sq(w16(v7 - S + 1), R(3), 0xBu);
             goto L_18D8;
 
         L_18D0:
@@ -1164,13 +1216,13 @@ namespace hle
         L_18D8:
             cyc += 12u;
             R(3) = ADD(R(4), Z, 0xFu);
-            v1 = w16(v7 - 0x3B0);
+            v1 = w16(v7 - L.listEnd);
             R(4) = ADD(R(5), Z, 0xFu);              // 0x18e0
-            v11 = w16(v11 + 3);
+            v11 = w16(v11 + S);
             set(25, MUL(R(15), R(24), 0x3u), 0x3u); // 0x18e8 ibgez vi01 -> 0x1908
             cond = v1 >= 0;
             R(5) = ADD(R(15), Z, 0xFu);             // 0x18f0
-            R(15) = ld(w16(v11 + 3));
+            R(15) = ld(w16(v11 + S));
             if (!cond)
             {
                 set(25, ADD(R(25), R(26), 0x4u), 0x4u); // 0x18f8 ibne vi11, vi10 -> 0x10b8
@@ -1184,10 +1236,10 @@ namespace hle
             v5 = w16(v9 - 3);
             set(1, ld(1018), 0xEu);
             cond = v5 < 0;                          // 0x1920 ibltz vi05 -> 0x25d8
-            v1 = 0x32C;
+            v1 = L.list;
             if (cond)
                 goto L_END;
-            v8 = 0x1940 / 8;                        // 0x1930 bal vi08, 0x25f8
+            v8 = L.returnPc / 8;                    // 0x1930 bal vi08, 0x25f8
             v15 = v12;                              // 0x1938
             {
                 // 0x25f8 - 0x27c0: projection of the list [vi01, vi07) into a GIF packet at vi14, xgkick
@@ -1204,14 +1256,14 @@ namespace hle
                     set(7, MADD(R(7), bc(R(3), 2), 0x8u), 0x8u);
                     Q = vdiv(1.0f, den);
                 }
-                R(9) = ld(w16(v1 + 3));
-                set(10, ld(w16(v1 + 4)), 0xBu);
+                R(9) = ld(w16(v1 + S));
+                set(10, ld(w16(v1 + S + 1)), 0xBu);
                 set(4, ADD(vf00, bc(vf00, 3), 0x4u), 0x4u); // 0x2640
                 I = 255.0f;
                 set(7, vmin(R(7), iv()), 0x8u);     // 0x2648
                 R(5) = ld(w16(v1 + 2));
                 set(13, MADD(R(9), bc(R(3), 2), 0x8u), 0x8u); // 0x2650
-                R(12) = ld(w16(v1 + 5));
+                R(12) = ld(w16(v1 + S + 2));
                 set(11, vmax(R(10), R(10)), 0x8u);  // 0x2658
                 v2 = v1;
                 set(7, MADD(R(7), qv(), 0x7u), 0x7u); // 0x2660
@@ -1228,18 +1280,18 @@ namespace hle
                     R(16) = ftoi(R(5), 0);          // 0x2678
                     Q = vdiv(1.0f, lane(R(9), 3));
                     set(7, ADD(R(6), R(4), 0x8u), 0x8u); // 0x2680
-                    R(14) = ld(w16(v2 + 6));
+                    R(14) = ld(w16(v2 + 2 * S));
                     set(9, vmin(R(13), iv()), 0x8u); // 0x2688
-                    set(15, ld(w16(v2 + 7)), 0xBu);
+                    set(15, ld(w16(v2 + 2 * S + 1)), 0xBu);
                     set(10, ADD(vf00, bc(vf00, 3), 0x4u), 0x4u); // 0x2690
                     sq(v3, R(8), 0x7u);
                     sq(w16(v3 + 1), R(16), 0xFu);   // 0x2698
                     R(7) = ftoi(R(7), 4);           // 0x26a0
-                    v4 = w16(v2 + 3);
+                    v4 = w16(v2 + S);
                     set(1, vmax(R(9), R(2)), 0x8u); // 0x26a8
                     set(3, R(15), 0x8u);
                     set(6, MUL(R(10), qv(), 0x7u), 0x7u); // 0x26b0
-                    R(16) = ld(w16(v2 + 8));
+                    R(16) = ld(w16(v2 + 2 * S + 2));
                     set(8, MADD(R(14), bc(R(3), 2), 0x8u), 0x8u); // 0x26b8 ibeq vi04, vi07 -> 0x27b8
                     cond = v4 == v7;
                     set(4, MADD(R(9), qv(), 0x7u), 0x7u); // 0x26c0
@@ -1251,14 +1303,14 @@ namespace hle
                     set(4, ADD(R(1), R(11), 0x8u), 0x8u); // 0x26d0
                     sq(w16(v3 + 3), R(6), 0x7u);
                     set(14, vmin(R(8), iv()), 0x8u); // 0x26d8
-                    R(9) = ld(w16(v4 + 6));
-                    set(10, ld(w16(v4 + 7)), 0xBu); // 0x26e0
+                    R(9) = ld(w16(v4 + 2 * S));
+                    set(10, ld(w16(v4 + 2 * S + 1)), 0xBu); // 0x26e0
                     set(15, ADD(vf00, bc(vf00, 3), 0x4u), 0x4u); // 0x26e8
                     sq(w16(v3 + 4), R(18), 0xFu);
                     R(4) = ftoi(R(4), 4);           // 0x26f0
-                    v2 = w16(v4 + 3);
+                    v2 = w16(v4 + S);
                     set(6, vmax(R(14), R(2)), 0x8u); // 0x26f8
-                    R(18) = ld(w16(v4 + 8));
+                    R(18) = ld(w16(v4 + 2 * S + 2));
                     set(1, MADD(R(14), qv(), 0x7u), 0x7u); // 0x2700
                     set(17, R(10), 0x8u);
                     set(7, MUL(R(15), qv(), 0x7u), 0x7u); // 0x2708 ibeq vi02, vi07 -> 0x27b8
@@ -1268,18 +1320,18 @@ namespace hle
                     if (cond)
                         break;
                     set(1, ADD(R(6), R(3), 0x8u), 0x8u); // 0x2718
-                    set(15, ld(w16(v2 + 7)), 0xBu);
+                    set(15, ld(w16(v2 + 2 * S + 1)), 0xBu);
                     R(5) = ftoi(R(16), 0);          // 0x2720
                     Q = vdiv(1.0f, lane(R(9), 3));
-                    R(14) = ld(w16(v2 + 6));        // 0x2728
+                    R(14) = ld(w16(v2 + 2 * S));        // 0x2728
                     set(9, vmin(R(13), iv()), 0x8u); // 0x2730
-                    v4 = w16(v2 + 3);
+                    v4 = w16(v2 + S);
                     set(10, ADD(vf00, bc(vf00, 3), 0x4u), 0x4u); // 0x2738
                     set(4, R(15), 0x8u);
                     R(1) = ftoi(R(1), 4);           // 0x2740
                     sq(w16(v3 + 7), R(5), 0xFu);
                     set(7, MADD(R(14), bc(R(3), 2), 0x8u), 0x8u); // 0x2748
-                    R(5) = ld(w16(v2 + 8));
+                    R(5) = ld(w16(v2 + 2 * S + 2));
                     set(8, vmax(R(9), R(2)), 0x8u); // 0x2750
                     sq(w16(v3 + 6), R(7), 0x7u);
                     set(19, MADD(R(9), qv(), 0x7u), 0x7u); // 0x2758 ibeq vi04, vi07 -> 0x27b8
@@ -1291,13 +1343,13 @@ namespace hle
                     set(12, vmin(R(7), iv()), 0x8u); // 0x2768
                     Q = vdiv(1.0f, lane(R(14), 3));
                     set(19, ADD(R(8), R(17), 0x8u), 0x8u); // 0x2770
-                    set(10, ld(w16(v4 + 7)), 0xBu);
+                    set(10, ld(w16(v4 + 2 * S + 1)), 0xBu);
                     R(7) = ftoi(R(18), 0);          // 0x2778
-                    R(9) = ld(w16(v4 + 6));
+                    R(9) = ld(w16(v4 + 2 * S));
                     set(6, vmax(R(12), R(2)), 0x8u); // 0x2780
-                    v2 = w16(v4 + 3);
+                    v2 = w16(v4 + S);
                     set(15, ADD(vf00, bc(vf00, 3), 0x4u), 0x4u); // 0x2788
-                    R(12) = ld(w16(v4 + 8));
+                    R(12) = ld(w16(v4 + 2 * S + 2));
                     R(19) = ftoi(R(19), 4);         // 0x2790
                     sq(w16(v3 + 9), R(6), 0x7u);
                     set(11, vmax(R(10), R(10)), 0x8u); // 0x2798
@@ -1311,7 +1363,13 @@ namespace hle
                     if (!cond)
                         break;
                 }
-                // 0x27b8 jr vi08 | 0x27c0 xgkick vi14
+                // 0x27b8 jr vi08 | 0x27c0 xgkick vi14 (after the packet at vi02 = L.context, when there is one)
+                if (L.context != 0)
+                {
+                    v2 = L.context;
+                    if (!ctx.kick(v2))
+                        return Result::Rollback;
+                }
                 if (!ctx.kick(v14))
                     return Result::Rollback;
                 // the next XGKICK waits for this transfer (about 2 cycles a qword, 1 + vertices * 3 qwords)
@@ -1323,7 +1381,7 @@ namespace hle
             v14 = v12;                              // 0x1958
             if (cond)
                 goto L_END;
-            v11 = w16(v11 - 6);                     // 0x1960 b 0x0fe8 | 0x1968
+            v11 = w16(v11 - 2 * S);                     // 0x1960 b 0x0fe8 | 0x1968
             goto L_FE8;
 
         L_END:
@@ -1379,6 +1437,8 @@ namespace hle
         if (init)
             runInit(x);
         runDecompress(x);
+        if (ctx.bulkFailed)
+            return Result::Rollback;
         // 0x4b0: vi03 = 1023.w, vi02 = 1023.x, vi04 = 4 & vi02; xtop vi11
         g.vi[3] = cull;
         g.vi[2] = flags;
@@ -1390,6 +1450,8 @@ namespace hle
             // the old vi15 (the branch-after-integer-write rule the engine models) and the batch is drawn anyway.
             if (runStripCull(x) != 0)
                 g.vi[15] = 0x4BB;
+            if (ctx.bulkFailed)
+                return Result::Rollback;
             g.vi[11] = static_cast<int32_t>(s.top & 0x3FFu);
         }
         auto writeBack = [&]()
@@ -1437,6 +1499,8 @@ namespace hle
     namespace
     {
         constexpr InitConsts kLitInit = {0x1C0, 0x2A6, 0x312, 0x233, 0x269, {0x552, 0x423, 0x3E2, 0x2A4, 0x206, 0x258}};
+        constexpr InitConsts kSkinInit = {0x180, 0x180, 0x180, 0x1E1, 0x228, {0x5B1, 0x493, 0x442, 0x311, 0x288, 0x2CC}};
+        constexpr InitConsts kLitPlainInit = {0x228, 0x228, 0x228, 0x2A1, 0x2FA, {0x504, 0x3E6, 0x3AB, 0x27A, 0x1F1, 0x236}};
 
         // 0x0140 - 0x01e0: extra-pass routine from 969.w (MSCAL only).
         void runLitDispatch(Run &x)
@@ -1490,6 +1554,17 @@ namespace hle
             x.vi(11) = vi11;
             x.vi(15) = ctx.ilw(1023, 1);
             int32_t vi02 = vi01, vi03 = x.vi(3);
+            const int32_t first = bulk::count(ctx, vi09);
+            if (first != 0)
+            {
+                if (!bulk::decompressLit(ctx, vi01, first))
+                {
+                    ctx.bulkFailed = true;
+                    return;
+                }
+                vi02 = vi16(vi01 + 4 * first);
+                ctx.cycles += 10u * static_cast<uint32_t>(first);
+            }
             x.set(10, ld(vi02), 0x7u);
             R(7) = ld(vi02 + 1);
             I = 1.0f / 1024.0f;
@@ -1622,6 +1697,9 @@ namespace hle
             int32_t *vi = x.g.vi;
             const int32_t vi01 = vi[1], vi11 = vi[11];
             const uint32_t blocks = static_cast<uint32_t>(static_cast<uint16_t>(vi16(vi11 - vi01))) / 16u;
+            // The first blocks of each pass are done by the bulk loops, the last two or more here (from v0 on).
+            const int32_t first = bulk::count(ctx, static_cast<int32_t>(4u * blocks));
+            const int32_t v0 = vi16(vi01 + 4 * first);
 
             x.set(15, x.SUB(vf00, vf00, 0x8u), 0x8u);  // 0x3d0
             x.set(27, vf00, 0x6u);                      // move.yz vf27, vf00
@@ -1671,11 +1749,16 @@ namespace hle
                 {
                     // 0x668: ambient
                     x.set(4, x.MUL(R(4), bc(R(3), 0), 0x7u), 0x7u);
-                    x.set(12, ld(vi01 + 2), 0x7u);
-                    x.set(13, ld(vi01 + 6), 0x7u);
-                    x.set(14, ld(vi01 + 10), 0x7u);
-                    x.set(15, ld(vi01 + 14), 0x7u);
-                    int32_t vi03 = vi16(vi01 + 16);
+                    if (first != 0 && !bulk::light(ctx, vi01, first, bulk::Light::Ambient, R(4)))
+                    {
+                        ctx.bulkFailed = true;
+                        return 0u;
+                    }
+                    x.set(12, ld(v0 + 2), 0x7u);
+                    x.set(13, ld(v0 + 6), 0x7u);
+                    x.set(14, ld(v0 + 10), 0x7u);
+                    x.set(15, ld(v0 + 14), 0x7u);
+                    int32_t vi03 = vi16(v0 + 16);
                     for (;;)
                     {
                         x.set(16, x.ADD(R(12), R(4), 0x7u), 0x7u);
@@ -1707,11 +1790,16 @@ namespace hle
                 {
                     // 0x548: directional
                     x.set(7, x.SUB(vf00, R(7), 0x7u), 0x7u);
-                    x.set(12, ld(vi01 + 3), 0x7u);
                     x.set(4, x.MUL(R(4), bc(R(3), 2), 0x7u), 0x7u); // 0x550
-                    x.set(13, ld(vi01 + 7), 0x7u);
-                    x.set(14, ld(vi01 + 11), 0x7u);
-                    x.set(15, ld(vi01 + 15), 0x7u);
+                    if (first != 0 && !bulk::light(ctx, vi01, first, bulk::Light::Directional, R(4), R(7)))
+                    {
+                        ctx.bulkFailed = true;
+                        return 0u;
+                    }
+                    x.set(12, ld(v0 + 3), 0x7u);
+                    x.set(13, ld(v0 + 7), 0x7u);
+                    x.set(14, ld(v0 + 11), 0x7u);
+                    x.set(15, ld(v0 + 15), 0x7u);
                     x.set(12, x.MUL(R(12), R(7), 0x7u), 0x7u); // 0x568
                     x.set(13, x.MUL(R(13), R(7), 0x7u), 0x7u);
                     x.set(14, x.MUL(R(14), R(7), 0x7u), 0x7u);
@@ -1719,7 +1807,7 @@ namespace hle
                     x.set(12, x.ADD(R(12), bc(R(12), 2), 0x1u), 0x1u); // 0x588
                     x.set(13, x.ADD(R(13), bc(R(13), 0), 0x2u), 0x2u);
                     x.set(14, x.ADD(R(14), bc(R(14), 1), 0x4u), 0x4u); // 0x598
-                    int32_t vi03 = vi01;
+                    int32_t vi03 = v0;
                     {
                         const V old = R(15);                   // 0x5a0 addz.y vf15 | mr32 vf26, vf15
                         x.set(15, x.ADD(R(15), bc(R(15), 2), 0x2u), 0x2u);
@@ -1776,14 +1864,19 @@ namespace hle
                 vi[6] = 0x82;
                 I = 255.0f;                                                   // 0x498
                 // 0x4a8: end of the list
-                R(12) = ld(vi01 + 2);
-                R(13) = ld(vi01 + 6);
-                R(14) = ld(vi01 + 10);
-                R(15) = ld(vi01 + 14);
+                if (first != 0 && !bulk::light(ctx, vi01, first, bulk::Light::Clamp, ld(1019)))
+                {
+                    ctx.bulkFailed = true;
+                    return 0u;
+                }
+                R(12) = ld(v0 + 2);
+                R(13) = ld(v0 + 6);
+                R(14) = ld(v0 + 10);
+                R(15) = ld(v0 + 14);
                 R(16) = vmin(R(12), iv());                                    // 0x4c8
                 R(20) = ld(1019);
                 R(17) = vmin(R(13), iv());
-                int32_t vi03 = vi16(vi01 + 16);
+                int32_t vi03 = vi16(v0 + 16);
                 R(18) = vmin(R(14), iv());
                 R(19) = vmin(R(15), iv());
                 for (;;)
@@ -1857,6 +1950,19 @@ namespace hle
             x.set(10, x.SUB(vf00, R(2), 0x7u), 0x7u);          // 0x1328
             x.set(5, R(29), 0x3u);                             // move.xy vf05, vf29
             x.set(12, x.MADD(R(7), z7, acc, 0x8u), 0x8u);      // 0x1330
+            const int32_t first = bulk::count(ctx, vi[9] & 0x3FF);
+            if (first != 0)
+            {
+                R(11) = x.MSUB(vf00, _mm_set1_ps(2048.5f), R(10), 0xFu);
+                if (!bulk::project<4>(ctx, vi02, vi[14] + 1, vi[12] + 1, first, x.g.r))
+                {
+                    ctx.bulkFailed = true;
+                    return ~0u;
+                }
+                vi02 = vi16(vi02 + 4 * first);
+                x.set(13, ld(vi02), 0x7u);
+                ctx.cycles += 16u * static_cast<uint32_t>(first);
+            }
             x.set(9, ld(vi02 + 5), 0x3u);
             // mulaw.xyzw ACC, vf03, vf00w; maddax.xyw ACC, vf04, vx; madday.xyw ACC, vf05, vy; maddz.xyzw d, vf06, vz
             auto xfA = [&](V v)
@@ -1879,7 +1985,7 @@ namespace hle
             Q = vdiv(lane(R(7), 2), lane(R(13), 3));
             x.set(13, vmax(R(13), R(10)), 0x8u);               // 0x1370
             int32_t vi03 = ctx.ilw(vi02, 3);
-            int32_t vi05 = vi16(vi[14] + 1);                   // 0x1378
+            int32_t vi05 = vi16(vi[14] + 1 + 3 * first);       // 0x1378
             x.set(8, bc(vf00, 3), 0x4u);                       // 0x1380 mr32.z vf08, vf00
             x.set(8, ld(vi02 + 1), 0x3u);                      // 0x1388
             R(17) = xfA(R(12));                                // 0x1378 - 0x1390
@@ -1889,7 +1995,7 @@ namespace hle
             x.set(13, x.MUL(R(13), qv(), 0x7u), 0x7u);         // 0x13a0
             x.set(9, bc(vf00, 3), 0x4u);                       // mr32.z vf09, vf00
             x.set(14, x.MUL(R(8), qv(), 0x7u), 0x7u);          // 0x13a8
-            int32_t vi06 = vi16(vi[12] + 1);
+            int32_t vi06 = vi16(vi[12] + 1 + 3 * first);
             int32_t vi07 = vi[7];
             uint32_t verts = 0;
             for (;;)
@@ -1987,6 +2093,552 @@ namespace hle
             return 0u;
         }
 
+        // Shared set-up of the pair-by-pair passes below: short names for the registers and memory.
+        struct Pass
+        {
+            Run &x;
+            Ctx &ctx;
+            int32_t *vi;
+            V &acc;
+            float &I;
+            float &Q;
+            explicit Pass(Run &run) : x(run), ctx(run.ctx), vi(run.g.vi), acc(run.g.acc), I(run.g.i), Q(run.g.q) {}
+            VU_INLINE V &R(uint32_t n) { return x.g.r[n]; }
+            VU_INLINE V ld(int32_t q) { return ctx.load(q); }
+            VU_INLINE void st(int32_t q, V v, uint32_t m) { ctx.store(q, v, m); }
+            VU_INLINE V iv() { return _mm_set1_ps(I); }
+            VU_INLINE void set(uint32_t n, V v, uint32_t m) { x.set(n, v, m); }
+            // mulax ACC, a, b.x / madday ACC, c, b.y (dest m); maddz of the third row is the caller's.
+            VU_INLINE void acc2(V a, V c, V b, uint32_t m)
+            {
+                const V t = x.MUL(a, bc(b, 0), m);
+                acc = blend(acc, x.MADD(c, bc(b, 1), t, m), m);
+            }
+        };
+
+        // 0x3350 - 0x35a0 (bal target; pair by pair): environment-map pass. Texture coordinates from the normal (row
+        // vectors 972-974) and the uv, colour from 973.w / 974.w, q and depth from the packet already built (vi06),
+        // written to vi14.
+        void runFxEnv(Run &x)
+        {
+            Pass p(x);
+            Ctx &ctx = x.ctx;
+            const V vf00 = x.r(0);
+            const V one = x.one;
+            V &acc = p.acc;
+            float &I = p.I;
+            int32_t *vi = p.vi;
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            const int32_t vi07 = vi[7];
+            int32_t vi02, vi03, vi04, vi05 = vi[5];
+            x.set(5, p.ld(972), 0x3u);                          // 0x3350
+            x.set(6, p.ld(973), 0x8u);
+            R(3) = p.ld(975);
+            vi03 = vi[1];
+            I = 192.0f;                                         // 0x3370
+            x.set(9, vmax(vf00, p.iv()), 0x7u);
+            I = std::bit_cast<float>(0x3EA8F5C3u);              // 0x3378 (0.33)
+            x.set(9, vmin(vf00, p.iv()), 0x8u);                 // 0x3380
+            x.set(16, p.ld(vi03 + 3), 0x7u);
+            x.set(4, x.SUB(vf00, bc(R(3), 3), 0x2u), 0x2u);     // 0x3388
+            x.set(4, x.SUB(vf00, bc(R(3), 2), 0x1u), 0x1u);     // 0x3390
+            x.set(9, x.MUL(R(9), bc(R(6), 3), 0x7u), 0x7u);     // 0x3398
+            x.set(6, p.ld(973), 0x3u);
+            x.set(7, p.ld(974), 0x3u);
+            p.acc2(R(5), R(6), R(16), 0x3u);                    // 0x33a0
+            x.set(5, p.ld(vi03 + 1), 0xCu);
+            vi02 = vi[6];
+            acc = blend(acc, x.MADD(R(7), bc(R(16), 2), acc, 0x3u), 0x3u); // 0x33b0
+            x.set(11, p.ld(vi02), 0xCu);
+            R(10) = vmax(R(9), R(9));                           // 0x33b8
+            x.set(8, p.ld(974), 0x8u);
+            p.st(vi[14], R(1), 0xEu);                           // 0x33c0
+            x.set(1, x.MSUB(R(3), one, acc, 0x3u), 0x3u);
+            acc = blend(acc, x.ADD(vf00, bc(R(5), 3), 0x2u), 0x2u); // 0x33c8
+            x.set(13, x.MUL(R(4), bc(R(11), 2), 0x3u), 0x3u);   // 0x33d0
+            R(16) = R(9);
+            x.set(10, x.MUL(R(10), bc(R(8), 3), 0x7u), 0x7u);   // 0x33d8
+            ctx.isw(vi[14], vi[9], 0x1u);
+            x.set(12, x.ADD(R(1), bc(R(5), 2), 0x1u), 0x1u);    // 0x33e0
+            vi04 = vi16(vi[14] + 1);
+            x.set(12, x.MADD(R(1), bc(R(3), 1), acc, 0x2u), 0x2u); // 0x33e8
+            x.set(14, p.ld(vi03 + 7), 0x7u);
+            x.set(17, x.MUL(R(16), bc(R(8), 3), 0x7u), 0x7u);   // 0x33f0
+            I = 255.0f;
+            x.set(10, vmin(R(10), p.iv()), 0x7u);               // 0x33f8
+            x.set(15, p.ld(vi03 + 5), 0xCu);
+            uint32_t verts = 0;
+            for (;;)
+            {
+                R(18) = vmax(R(9), R(9));                       // 0x3400
+                x.set(11, x.MUL(R(12), R(13), 0x3u), 0x3u);
+                p.acc2(R(5), R(6), R(14), 0x3u);                // 0x3410
+                R(10) = ftoi(R(10), 0);                         // 0x3418
+                x.set(1, p.ld(vi02 + 3), 0xCu);                 // 0x3420
+                acc = blend(acc, x.MADD(R(7), bc(R(14), 2), acc, 0x3u), 0x3u); // 0x3428
+                x.set(15, x.MSUB(R(3), one, acc, 0x3u), 0x3u);  // 0x3430
+                x.set(8, p.ld(vi03 + 11), 0x7u);
+                acc = blend(acc, x.ADD(vf00, bc(R(15), 3), 0x2u), 0x2u); // 0x3438
+                x.set(3, p.ld(vi03 + 9), 0xCu);
+                x.set(19, x.MUL(R(4), bc(R(1), 2), 0x3u), 0x3u); // 0x3440
+                x.set(16, vmin(R(17), p.iv()), 0x7u);           // 0x3448
+                vi05 = vi16(vi03 + 4);
+                x.set(15, x.ADD(R(15), bc(R(15), 2), 0x1u), 0x1u); // 0x3450
+                p.st(vi04, R(11), 0xFu);
+                x.set(15, x.MADD(R(15), bc(R(3), 1), acc, 0x2u), 0x2u); // 0x3458 ibeq vi05, vi07 -> 0x3598
+                x.set(20, x.MUL(R(18), bc(R(8), 3), 0x7u), 0x7u); // 0x3460
+                p.st(vi04 + 1, R(10), 0xFu);
+                ++verts;
+                if (vi05 == vi07)
+                    break;
+                {
+                    const V i14 = ftoi(R(16), 0);               // 0x3468
+                    R(21) = vmax(R(9), R(9));                   // 0x3470
+                    x.set(1, x.MUL(R(15), R(19), 0x3u), 0x3u);  // 0x3478
+                    p.acc2(R(5), R(6), R(8), 0x3u);             // 0x3480
+                    x.set(11, p.ld(vi02 + 6), 0xCu);            // 0x3488
+                    acc = blend(acc, x.MADD(R(7), bc(R(8), 2), acc, 0x3u), 0x3u); // 0x3490
+                    x.set(8, x.MSUB(R(3), one, acc, 0x3u), 0x3u); // 0x3498
+                    x.set(12, p.ld(vi05 + 11), 0x7u);
+                    acc = blend(acc, x.ADD(vf00, bc(R(3), 3), 0x2u), 0x2u); // 0x34a0
+                    R(14) = blend(i14, x.MUL(R(4), bc(R(11), 2), 0x3u), 0x3u); // 0x34a8
+                    p.st(vi04 + 4, i14, 0xFu);
+                }
+                x.set(18, vmin(R(20), p.iv()), 0x7u);           // 0x34b0
+                vi03 = vi16(vi05 + 4);
+                x.set(13, x.ADD(R(8), bc(R(3), 2), 0x1u), 0x1u); // 0x34b8
+                x.set(4, p.ld(vi05 + 9), 0xCu);
+                x.set(13, x.MADD(R(8), bc(R(3), 1), acc, 0x2u), 0x2u); // 0x34c0 ibeq vi03, vi07 -> 0x3598
+                x.set(17, x.MUL(R(21), bc(R(8), 3), 0x7u), 0x7u); // 0x34c8
+                p.st(vi04 + 3, R(1), 0xFu);
+                ++verts;
+                if (vi03 == vi07)
+                    break;
+                {
+                    const V i19 = ftoi(R(18), 0);               // 0x34d0
+                    R(10) = vmax(R(9), R(9));                   // 0x34d8
+                    x.set(11, x.MUL(R(13), R(14), 0x3u), 0x3u); // 0x34e0
+                    p.acc2(R(5), R(6), R(12), 0x3u);            // 0x34e8
+                    x.set(1, p.ld(vi02 + 9), 0xCu);             // 0x34f0
+                    acc = blend(acc, x.MADD(R(7), bc(R(12), 2), acc, 0x3u), 0x3u); // 0x34f8
+                    x.set(1, x.MSUB(R(3), one, acc, 0x3u), 0x3u); // 0x3500
+                    x.set(8, p.ld(vi03 + 11), 0x7u);
+                    acc = blend(acc, x.ADD(vf00, bc(R(4), 3), 0x2u), 0x2u); // 0x3508
+                    R(19) = blend(i19, x.MUL(R(4), bc(R(1), 2), 0x3u), 0x3u); // 0x3510
+                    p.st(vi04 + 7, i19, 0xFu);
+                }
+                x.set(21, vmin(R(17), p.iv()), 0x7u);           // 0x3518
+                vi05 = vi16(vi03 + 4);
+                x.set(15, x.ADD(R(1), bc(R(4), 2), 0x1u), 0x1u); // 0x3520
+                x.set(3, p.ld(vi03 + 9), 0xCu);
+                x.set(15, x.MADD(R(1), bc(R(3), 1), acc, 0x2u), 0x2u); // 0x3528 ibeq vi05, vi07 -> 0x3598
+                x.set(20, x.MUL(R(10), bc(R(8), 3), 0x7u), 0x7u); // 0x3530
+                p.st(vi04 + 6, R(11), 0xFu);
+                ++verts;
+                if (vi05 == vi07)
+                    break;
+                R(14) = ftoi(R(21), 0);                         // 0x3538
+                p.acc2(R(5), R(6), R(8), 0x3u);                 // 0x3540
+                x.set(11, p.ld(vi02 + 12), 0xCu);
+                R(16) = R(9);                                   // 0x3548
+                acc = blend(acc, x.MADD(R(7), bc(R(8), 2), acc, 0x3u), 0x3u); // 0x3550
+                vi03 = vi16(vi05 + 4);
+                x.set(11, x.MSUB(R(3), one, acc, 0x3u), 0x3u);  // 0x3558
+                vi02 = vi16(vi02 + 12);
+                x.set(13, x.MUL(R(4), bc(R(11), 2), 0x3u), 0x3u); // 0x3560
+                p.st(vi04 + 10, R(14), 0xFu);
+                x.set(1, x.MUL(R(15), R(19), 0x3u), 0x3u);      // 0x3568
+                x.set(15, p.ld(vi05 + 9), 0xCu);
+                acc = blend(acc, x.ADD(vf00, bc(R(3), 3), 0x2u), 0x2u); // 0x3570
+                x.set(14, p.ld(vi05 + 11), 0x7u);
+                x.set(12, x.ADD(R(11), bc(R(3), 2), 0x1u), 0x1u); // 0x3578
+                vi04 = vi16(vi04 + 12);
+                x.set(12, x.MADD(R(11), bc(R(3), 1), acc, 0x2u), 0x2u); // 0x3580
+                x.set(17, x.MUL(R(16), bc(R(8), 3), 0x7u), 0x7u); // 0x3588 ibne vi03, vi07 -> 0x3400
+                x.set(10, vmin(R(20), p.iv()), 0x7u);           // 0x3590
+                p.st(vi04 - 3, R(1), 0xFu);
+                ++verts;
+                if (vi03 == vi07)
+                    break;
+            }
+            vi[2] = vi02;
+            vi[3] = vi03;
+            vi[4] = vi04;
+            vi[5] = vi05;
+            ctx.cycles += 24u + 14u * verts;
+        }
+
+        // 0x35a8 - 0x38c8 (bal target; pair by pair): specular pass. The light direction (971) reflected in the normal
+        // gives the texture coordinate; vertices whose reflection points away (sign z of the MSUB four pairs before each
+        // FMAND) get colour 0 instead of 973.w * 968.w. vi10-13 are saved to 1012, as the microcode does.
+        void runFxSpecular(Run &x)
+        {
+            Pass p(x);
+            Ctx &ctx = x.ctx;
+            const V vf00 = x.r(0);
+            V &acc = p.acc;
+            float &I = p.I;
+            int32_t *vi = p.vi;
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            auto signZ = [](V v) { return (_mm_movemask_ps(v) & 4) != 0; };
+            // addaz.x ACC, v, v.z / maddy.x d, vf01, v.y
+            auto sum = [&](uint32_t d, uint32_t v)
+            {
+                acc = blend(acc, x.ADD(R(v), bc(R(v), 2), 0x1u), 0x1u);
+                x.set(d, x.MADD(R(1), bc(R(v), 1), acc, 0x1u), 0x1u);
+            };
+            const int32_t vi07 = vi[7];
+            int32_t vi02, vi03, vi04, vi05 = vi[5], vi06 = vi[6];
+            x.set(1, x.ADD(vf00, bc(vf00, 3), 0x1u), 0x1u);     // 0x35a8
+            x.set(3, p.ld(971), 0x7u);
+            x.set(4, vmax(R(3), R(3)), 0x4u);                   // 0x35b0
+            x.set(6, p.ld(969), 0x7u);
+            x.set(4, x.ADD(R(3), bc(vf00, 3), 0x3u), 0x3u);     // 0x35b8
+            x.set(5, p.ld(968), 0x7u);
+            vi02 = vi[1];
+            I = 0.5f;                                           // 0x35c8
+            x.set(9, p.ld(vi02 + 3), 0x7u);
+            x.set(4, x.MUL(R(4), p.iv(), 0x7u), 0x7u);          // 0x35d8
+            I = 96.0f;
+            x.set(8, vmax(vf00, p.iv()), 0x7u);                 // 0x35e0
+            x.set(6, p.ld(973), 0x8u);
+            x.set(7, p.ld(970), 0x7u);
+            p.acc2(R(5), R(6), R(9), 0x7u);                     // 0x35f0
+            x.set(14, p.ld(vi02 + 7), 0x7u);
+            x.set(8, x.MUL(R(8), bc(R(6), 3), 0x7u), 0x7u);     // 0x3600
+            x.set(6, p.ld(968), 0x8u);
+            x.set(9, x.MADD(R(7), bc(R(9), 2), acc, 0x7u), 0x7u); // 0x3608
+            p.acc2(R(5), R(6), R(14), 0x7u);                    // 0x3610 / 0x3628
+            x.set(8, x.MUL(R(8), bc(R(6), 3), 0x7u), 0x7u);     // 0x3618
+            x.set(11, x.MUL(R(9), R(3), 0x7u), 0x7u);           // 0x3620
+            x.set(3, p.ld(vi02 + 2), 0x8u);
+            I = 255.0f;
+            x.set(14, x.MADD(R(7), bc(R(14), 2), acc, 0x7u), 0x7u); // 0x3630
+            x.set(16, p.ld(vi06), 0x4u);
+            x.set(8, vmin(R(8), p.iv()), 0x7u);                 // 0x3638
+            vi03 = vi16(vi[14] + 1);
+            p.st(vi[14], R(1), 0xEu);                           // 0x3640
+            sum(16, 11);
+            x.set(12, p.ld(vi06 + 3), 0x4u);
+            x.set(9, ftoi(R(3), 0), 0x8u);                      // 0x3650
+            x.set(16, p.ld(vi02 + 10), 0x8u);
+            x.set(8, ftoi(R(8), 0), 0x7u);                      // 0x3658
+            x.set(11, p.ld(vi02 + 6), 0x8u);
+            x.set(11, x.MUL(R(14), R(3), 0x7u), 0x7u);          // 0x3660
+            ctx.isw(1012, vi[11], 0x2u);
+            x.set(10, x.MUL(R(9), bc(R(16), 0), 0x7u), 0x7u);   // 0x3668
+            ctx.isw(1012, vi[10], 0x1u);
+            acc = blend(acc, x.MUL(R(4), bc(R(16), 2), 0x7u), 0x7u); // 0x3670
+            x.set(17, p.ld(vi06 + 6), 0x4u);
+            x.set(18, vmax(R(8), R(8)), 0x7u);                  // 0x3678
+            ctx.isw(1012, vi[12], 0x4u);
+            x.set(9, vmax(R(8), R(8)), 0x7u);                   // 0x3680
+            x.set(19, p.ld(vi02 + 11), 0x7u);
+            x.set(10, x.MSUB(R(10), bc(R(16), 2), acc, 0x7u), 0x7u); // 0x3688
+            bool lit = signZ(R(10));
+            ctx.isw(vi[14], vi[9], 0x1u);
+            sum(15, 11);                                        // 0x3690
+            ctx.isw(1012, vi[13], 0x8u);
+            p.acc2(R(5), R(6), R(19), 0x7u);                    // 0x36a0
+            x.set(13, R(8), 0x7u);
+            vi04 = lit ? 0x20 : 0;                              // 0x36a8 fmand
+            x.set(19, x.MADD(R(7), bc(R(19), 2), acc, 0x7u), 0x7u); // 0x36b0
+            x.set(10, R(16), 0x4u);
+            uint32_t verts = 0;
+            for (;;)
+            {
+                x.set(11, x.MUL(R(14), bc(R(15), 0), 0x7u), 0x7u); // 0x36b8 ibeq vi04, vi00
+                x.set(16, x.MUL(R(19), R(3), 0x7u), 0x7u);      // 0x36c0
+                x.set(1, p.ld(vi02 + 14), 0x8u);
+                p.st(vi03 + 1, vi04 ? R(9) : vf00, 0xFu);
+                acc = blend(acc, x.MUL(R(4), bc(R(12), 2), 0x7u), 0x7u); // 0x36e8
+                x.set(14, p.ld(vi02 + 15), 0x7u);
+                x.set(20, x.MSUB(R(11), bc(R(12), 2), acc, 0x7u), 0x7u); // 0x36f0
+                lit = signZ(R(20));
+                vi05 = vi16(vi02 + 4);
+                sum(9, 16);                                     // 0x36f8
+                x.set(1, p.ld(vi06 + 9), 0x4u);
+                p.acc2(R(5), R(6), R(14), 0x7u);                // 0x3708
+                vi06 = vi16(vi06 + 3);
+                vi04 = lit ? 0x20 : 0;
+                x.set(14, x.MADD(R(7), bc(R(14), 2), acc, 0x7u), 0x7u); // 0x3718
+                x.set(20, R(12), 0x4u);
+                x.set(15, vmax(R(8), R(8)), 0x7u);              // 0x3720 ibeq vi05, vi07 -> 0x38a0
+                x.set(13, ftoi(R(11), 0), 0x8u);                // 0x3728
+                p.st(vi03, R(10), 0x7u);
+                ++verts;
+                if (vi05 == vi07)
+                    break;
+                x.set(10, x.MUL(R(14), R(3), 0x7u), 0x7u);      // 0x3730 ibeq vi04, vi00
+                x.set(11, x.MUL(R(19), bc(R(9), 0), 0x7u), 0x7u); // 0x3738
+                x.set(3, p.ld(vi05 + 14), 0x8u);
+                p.st(vi03 + 4, vi04 ? R(13) : vf00, 0xFu);
+                x.set(19, p.ld(vi05 + 15), 0x7u);               // 0x3760
+                x.set(9, vmax(R(8), R(8)), 0x7u);
+                vi04 = vi16(vi05 + 4);
+                sum(12, 10);                                    // 0x3760 / 0x3770
+                acc = blend(acc, x.MUL(R(4), bc(R(17), 2), 0x7u), 0x7u); // 0x3778
+                x.set(16, p.ld(vi06 + 9), 0x4u);
+                x.set(21, x.MSUB(R(11), bc(R(17), 2), acc, 0x7u), 0x7u); // 0x3780
+                lit = signZ(R(21));
+                vi06 = vi16(vi06 + 3);
+                p.acc2(R(5), R(6), R(19), 0x7u);                // 0x3788
+                x.set(21, R(17), 0x4u);
+                p.st(vi03 + 3, R(20), 0x7u);                    // 0x3790
+                x.set(19, x.MADD(R(7), bc(R(19), 2), acc, 0x7u), 0x7u); // 0x3798 ibeq vi04, vi07 -> 0x38a0
+                x.set(18, ftoi(R(16), 0), 0x8u);                // 0x37a0
+                vi02 = lit ? 0x20 : 0;
+                ++verts;
+                if (vi04 == vi07)
+                    break;
+                x.set(17, x.MUL(R(19), R(3), 0x7u), 0x7u);      // 0x37a8 ibeq vi02, vi00
+                x.set(10, x.MUL(R(14), bc(R(12), 0), 0x7u), 0x7u); // 0x37b0
+                x.set(11, p.ld(vi04 + 14), 0x8u);
+                p.st(vi03 + 7, vi02 ? R(18) : vf00, 0xFu);
+                x.set(14, p.ld(vi04 + 15), 0x7u);               // 0x37d8
+                x.set(13, vmax(R(8), R(8)), 0x7u);
+                vi05 = vi16(vi04 + 4);
+                sum(11, 17);                                    // 0x37d8 / 0x37e8
+                acc = blend(acc, x.MUL(R(4), bc(R(1), 2), 0x7u), 0x7u); // 0x37f0
+                x.set(12, p.ld(vi06 + 9), 0x4u);
+                x.set(20, x.MSUB(R(10), bc(R(1), 2), acc, 0x7u), 0x7u); // 0x37f8
+                lit = signZ(R(20));
+                vi06 = vi16(vi06 + 3);
+                p.acc2(R(5), R(6), R(14), 0x7u);                // 0x3800
+                x.set(20, R(1), 0x4u);
+                p.st(vi03 + 6, R(21), 0x7u);                    // 0x3808
+                x.set(14, x.MADD(R(7), bc(R(14), 2), acc, 0x7u), 0x7u); // 0x3810 ibeq vi05, vi07 -> 0x38a0
+                x.set(15, ftoi(R(1), 0), 0x8u);                 // 0x3818
+                vi02 = lit ? 0x20 : 0;
+                ++verts;
+                if (vi05 == vi07)
+                    break;
+                x.set(21, x.MUL(R(19), bc(R(11), 0), 0x7u), 0x7u); // 0x3820 ibeq vi02, vi00
+                x.set(22, x.MUL(R(14), R(3), 0x7u), 0x7u);      // 0x3828
+                x.set(16, p.ld(vi05 + 14), 0x8u);
+                p.st(vi03 + 10, vi02 ? R(15) : vf00, 0xFu);
+                x.set(19, p.ld(vi05 + 15), 0x7u);               // 0x3850
+                sum(15, 22);
+                vi02 = vi16(vi05 + 4);
+                acc = blend(acc, x.MUL(R(4), bc(R(16), 2), 0x7u), 0x7u); // 0x3860
+                x.set(10, x.MSUB(R(21), bc(R(16), 2), acc, 0x7u), 0x7u); // 0x3868
+                lit = signZ(R(10));
+                x.set(17, p.ld(vi06 + 9), 0x4u);
+                vi06 = vi16(vi06 + 3);
+                x.set(18, vmax(R(8), R(8)), 0x7u);              // 0x3878
+                x.set(10, R(16), 0x4u);
+                p.acc2(R(5), R(6), R(19), 0x7u);                // 0x3880
+                p.st(vi03 + 9, R(20), 0x7u);
+                vi04 = lit ? 0x20 : 0;                          // 0x3888
+                x.set(19, x.MADD(R(7), bc(R(19), 2), acc, 0x7u), 0x7u); // 0x3890 ibne vi02, vi07 -> 0x36b8
+                x.set(9, ftoi(R(3), 0), 0x8u);                  // 0x3898
+                vi03 = vi16(vi03 + 12);
+                ++verts;
+                if (vi02 == vi07)
+                    break;
+            }
+            vi[2] = vi02;
+            vi[3] = vi03;
+            vi[4] = vi04;
+            vi[5] = vi05;
+            vi[6] = vi06;
+            vi[10] = ctx.ilw(1012, 0);                          // 0x38a0
+            vi[11] = ctx.ilw(1012, 1);
+            vi[12] = ctx.ilw(1012, 2);
+            vi[13] = ctx.ilw(1012, 3);
+            ctx.cycles += 50u + 17u * verts;
+        }
+
+        // Extra passes entered at 0x2ef8 with vi08 = 0x1510 / 8: 0x30a8 (environment map, then specular) and 0x2fb8
+        // (specular only). Each pass builds a packet at vi14, kicks its context packet (0x3c0 / 0x3bd) and vi14 and
+        // rotates the buffers; then 0x1510 ends the run. False on a kick the engines would stop on.
+        bool runFxPasses(Run &x, uint32_t pc)
+        {
+            Ctx &ctx = x.ctx;
+            int32_t *vi = x.g.vi;
+            if (pc == 0x30A8u)
+            {
+                vi[15] = 0x30B8 / 8;
+                vi[6] = vi16(vi[13] + 1);
+                runFxEnv(x);
+                if (!ctx.kick(0x3C0) || !ctx.kick(vi[14]))
+                    return false;
+                const int32_t a = vi[12], b = vi[13], c = vi[14];
+                vi[13] = a;
+                vi[12] = c;
+                vi[14] = b;
+                x.set(1, ctx.load(967), 0xEu);
+                vi[6] = vi16(vi[14] + 1);
+                vi[15] = 0x3108 / 8;
+            }
+            else
+            {
+                vi[6] = vi16(vi[13] + 1);
+                vi[15] = 0x2FC8 / 8;
+            }
+            runFxSpecular(x);
+            vi[2] = 0x3BD;
+            if (!ctx.kick(0x3BD) || !ctx.kick(vi[14]))
+                return false;
+            const int32_t a = vi[12], b = vi[13], c = vi[14];
+            vi[12] = b;
+            vi[13] = c;
+            vi[14] = a;
+            vi[15] = 0x3D; // 0x2c88
+            ctx.cycles += 30u;
+            return true;
+        }
+
+        // The variant of the lit pipeline without extra passes ("lit", gameplay e015caa1): 0x11b0 - 0x13c8, projection
+        // without clipping (path 0x236, pair by pair): GIF tag + STQ / RGBA / XYZF2-3 per vertex in vi14, XGKICK of the
+        // packet at 0x3cd and of vi14, buffer swap. False on a kick the engines would stop on.
+        bool runLitProjectPlain(Run &x)
+        {
+            Pass p(x);
+            Ctx &ctx = x.ctx;
+            const V vf00 = x.r(0);
+            const V one = x.one;
+            V &acc = p.acc;
+            float &I = p.I;
+            float &Q = p.Q;
+            int32_t *vi = p.vi;
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            auto qv = [&]() { return _mm_set1_ps(Q); };
+            vi[11] = static_cast<int32_t>(ctx.s.top & 0x3FFu); // 0xf80 xtop vi11
+            const int32_t vi10 = vi[10];
+            x.set(1, p.ld(1018), 0xEu);                         // 0x11b0
+            vi[8] = vi16(0x8000);
+            vi[9] = vi16(vi[8] | vi[9]);
+            x.set(3, vmax(R(31), R(31)), 0x7u);                 // 0x11d0
+            x.set(7, p.ld(1014), 0xCu);
+            x.set(4, vmax(R(28), R(28)), 0x3u);                 // 0x11d8
+            x.set(6, vmax(R(30), R(30)), 0x7u);                 // 0x11e0
+            I = 255.0f;
+            acc = blend(acc, x.MUL(vf00, p.iv(), 0x8u), 0x8u);  // 0x11e8
+            const V z7 = bc(R(7), 2);
+            x.set(3, x.MUL(R(31), z7, 0x8u), 0x8u);             // 0x11f0
+            x.set(4, x.MUL(R(28), z7, 0x8u), 0x8u);
+            x.set(5, x.MUL(R(29), z7, 0x8u), 0x8u);
+            x.set(6, x.MUL(R(30), z7, 0x8u), 0x8u);             // 0x1208
+            int32_t vi02 = vi[11];
+            x.set(10, x.MUL(R(7), z7, 0x8u), 0x8u);             // 0x1210
+            x.set(13, p.ld(vi02), 0x7u);
+            x.set(10, x.SUB(vf00, R(2), 0x7u), 0x7u);           // 0x1218
+            x.set(5, R(29), 0x3u);
+            x.set(12, x.MADD(R(7), z7, acc, 0x8u), 0x8u);       // 0x1220
+            const int32_t first = bulk::count(ctx, vi[9] & 0x3FF);
+            if (first != 0)
+            {
+                R(11) = x.MSUB(vf00, _mm_set1_ps(2048.5f), R(10), 0xFu);
+                if (!bulk::project<4>(ctx, vi02, vi[14] + 1, -1, first, x.g.r))
+                {
+                    ctx.bulkFailed = true;
+                    return false;
+                }
+                vi02 = vi16(vi02 + 4 * first);
+                x.set(13, p.ld(vi02), 0x7u);
+                ctx.cycles += 13u * static_cast<uint32_t>(first);
+            }
+            x.set(12, p.ld(vi02 + 4), 0x7u);                    // 0x1228
+            // mulaw.xyzw ACC, vf03, vf00w; maddax.xyw ACC, vf04, vx; madday.xyw ACC, vf05, vy; maddz.xyzw d, vf06, vz
+            auto xf = [&](V v)
+            {
+                V a = x.MUL(R(3), one, 0xFu);
+                a = blend(a, x.MADD(R(4), bc(v, 0), a, 0xBu), 0xBu);
+                a = blend(a, x.MADD(R(5), bc(v, 1), a, 0xBu), 0xBu);
+                acc = a;
+                return x.MADD(R(6), bc(v, 2), a, 0xFu);
+            };
+            R(15) = p.ld(vi02 + 2);                             // 0x1238
+            R(13) = xf(R(13));                                  // 0x1228 - 0x1240
+            I = 2048.5f;
+            acc = x.MUL(R(10), one, 0xFu);                      // 0x1248
+            x.set(9, p.ld(vi02 + 5), 0x3u);
+            R(11) = x.MSUB(vf00, p.iv(), acc, 0xFu);            // 0x1250
+            int32_t vi04 = ctx.ilw(vi02 + 4, 3);
+            R(15) = ftoi(R(15), 0);                             // 0x1258
+            Q = vdiv(lane(R(7), 2), lane(R(13), 3));
+            x.set(13, vmax(R(13), R(10)), 0x8u);                // 0x1260
+            R(16) = p.ld(vi02 + 6);
+            int32_t vi03 = ctx.ilw(vi02, 3);                    // 0x1268
+            R(17) = xf(R(12));                                  // 0x1268 - 0x1280
+            x.set(8, bc(vf00, 3), 0x4u);                        // 0x1270 mr32.z vf08, vf00
+            x.set(8, p.ld(vi02 + 1), 0x3u);                     // 0x1278
+            p.st(vi[14], R(1), 0xEu);                           // 0x1280
+            x.set(13, vmin(R(13), R(12)), 0x8u);                // 0x1288
+            ctx.isw(vi[14], vi[9], 0x1u);
+            x.set(13, x.MUL(R(13), qv(), 0x7u), 0x7u);          // 0x1290
+            x.set(9, bc(vf00, 3), 0x4u);                        // mr32.z vf09, vf00
+            x.set(14, x.MUL(R(8), qv(), 0x7u), 0x7u);           // 0x1298
+            int32_t vi05 = vi16(vi[14] + 1 + 3 * first);
+            int32_t vi06 = vi[6];
+            uint32_t verts = 0;
+            for (;;)
+            {
+                x.set(7, vmax(R(17), R(10)), 0x8u);             // 0x12a0 ibne vi03, vi00 -> 0x12c0
+                Q = vdiv(lane(R(7), 2), lane(R(17), 3));        // 0x12a8
+                R(13) = x.SUB(R(13), vi03 != 0 ? R(11) : R(10), 0xFu); // 0x12b0 / 0x12c0
+                acc = x.MUL(R(3), one, 0xFu);                   // 0x12b8 / 0x12c8
+                p.st(vi05, R(14), 0x7u);
+                x.set(12, p.ld(vi02 + 8), 0x7u);                // 0x12d0
+                R(20) = ftoi(R(13), 4);                         // 0x12d8
+                x.set(14, vmin(R(7), R(12)), 0x8u);             // 0x12e0
+                vi03 = ctx.ilw(vi02 + 8, 3);
+                acc = blend(acc, x.MADD(R(4), bc(R(12), 0), acc, 0xBu), 0xBu); // 0x12e8
+                x.set(8, p.ld(vi02 + 9), 0x3u);
+                acc = blend(acc, x.MADD(R(5), bc(R(12), 1), acc, 0xBu), 0xBu); // 0x12f0
+                vi06 = vi16(vi02 + 4);
+                p.st(vi05 + 2, R(20), 0xFu);                    // 0x12f8
+                R(20) = x.MADD(R(6), bc(R(12), 2), acc, 0xFu);
+                R(18) = ftoi(R(16), 0);                         // 0x1300
+                p.st(vi05 + 1, R(15), 0xFu);
+                x.set(14, x.MUL(R(17), qv(), 0x7u), 0x7u);      // 0x1308 ibeq vi06, vi10 -> 0x1390
+                x.set(12, x.MUL(R(9), qv(), 0x7u), 0x7u);       // 0x1310
+                R(19) = p.ld(vi02 + 10);
+                ++verts;
+                if (vi06 == vi10)
+                    break;
+                x.set(7, vmax(R(20), R(10)), 0x8u);             // 0x1318 ibne vi04, vi00 -> 0x1338
+                Q = vdiv(lane(R(7), 2), lane(R(20), 3));        // 0x1320
+                R(21) = x.SUB(R(14), vi04 != 0 ? R(11) : R(10), 0xFu); // 0x1328 / 0x1338
+                acc = x.MUL(R(3), one, 0xFu);                   // 0x1330 / 0x1340
+                p.st(vi05 + 3, R(12), 0x7u);
+                x.set(17, p.ld(vi06 + 8), 0x7u);                // 0x1348
+                x.set(13, vmin(R(7), R(12)), 0x8u);             // 0x1350
+                vi04 = ctx.ilw(vi06 + 8, 3);
+                R(14) = ftoi(R(21), 4);                         // 0x1358
+                x.set(9, p.ld(vi06 + 9), 0x3u);
+                acc = blend(acc, x.MADD(R(4), bc(R(17), 0), acc, 0xBu), 0xBu); // 0x1360
+                vi02 = vi16(vi06 + 4);
+                acc = blend(acc, x.MADD(R(5), bc(R(17), 1), acc, 0xBu), 0xBu); // 0x1368
+                p.st(vi05 + 4, R(18), 0xFu);
+                R(17) = x.MADD(R(6), bc(R(17), 2), acc, 0xFu);  // 0x1370
+                R(16) = p.ld(vi06 + 10);
+                R(15) = ftoi(R(19), 0);                         // 0x1378
+                p.st(vi05 + 5, R(14), 0xFu);
+                x.set(13, x.MUL(R(20), qv(), 0x7u), 0x7u);      // 0x1380 ibne vi02, vi10 -> 0x12a0
+                x.set(14, x.MUL(R(8), qv(), 0x7u), 0x7u);       // 0x1388
+                vi05 = vi16(vi05 + 6);
+                ++verts;
+                if (vi02 == vi10)
+                    break;
+            }
+            vi[2] = 0x3CD;                                      // 0x1390
+            vi[3] = vi03;
+            vi[4] = vi04;
+            vi[5] = vi05;
+            vi[6] = vi06;
+            if (!ctx.kick(0x3CD) || !ctx.kick(vi[14]))
+                return false;
+            const int32_t old12 = vi[12];
+            vi[12] = vi[13];
+            vi[13] = old12;
+            vi[14] = vi[12];
+            vi[15] = 0x28; // 0x29c0
+            ctx.cycles += 50u + 13u * verts;
+            return true;
+        }
+
         bool litStageDisabled(const char *name)
         {
             const char *v = std::getenv("PS2X_HLE_LIT_OFF"); // debugging aid: comma list (all)
@@ -1994,21 +2646,113 @@ namespace hle
         }
     }
 
-    Result runLitFX(Ctx &ctx, uint32_t entryPc, bool mscal)
+    namespace
     {
-        (void)mscal;
-        static const bool allOff = litStageDisabled("all");
-        static const bool lightsOff = litStageDisabled("lights");
-        static const bool projOff = litStageDisabled("proj");
-        VU1State &s = ctx.s;
-        if (allOff)
-            return Result::Decline;
-        const bool init = entryPc == 0u;
-        if (!init && (entryPc != 0x2C98u || s.vi[15] != 0x3D))
-            return Result::Decline;
-        if ((s.itop & 0x3FFu) == 0u)
-            return Result::Decline; // the loops would not stop
+        // Two microcodes share the lit pipeline's decompression and lights and differ in where they put them, in the
+        // buffers and in what follows.
+        struct LitVariant
+        {
+            const InitConsts &init;
+            uint32_t resumePc; // MSCNT entry: jr vi15 with vi15 = resumeVi15, to the decompression
+            int32_t resumeVi15;
+            uint32_t codeShift; // litFX pc - this pc, decompression and lights
+        };
+        constexpr LitVariant kLitFX = {kLitInit, 0x2C98u, 0x3D, 0u};
+        constexpr LitVariant kLitPlain = {kLitPlainInit, 0x29D0u, 0x28, 0xA8u};
 
+        // fxPasses: the microcode's extra passes are known too (region up to 0x38d0).
+        Result runLit(Ctx &ctx, uint32_t entryPc, const LitVariant &v, bool plain, bool fxPasses)
+        {
+            static const bool allOff = litStageDisabled("all");
+            static const bool lightsOff = litStageDisabled("lights");
+            static const bool projOff = litStageDisabled("proj");
+            static const bool clipOff = litStageDisabled("clip");
+            static const bool passesOff = litStageDisabled("passes");
+            VU1State &s = ctx.s;
+            if (allOff)
+                return Result::Decline;
+            const bool init = entryPc == 0u;
+            if (!init && (entryPc != v.resumePc || s.vi[15] != v.resumeVi15))
+                return Result::Decline;
+            if ((s.itop & 0x3FFu) == 0u)
+                return Result::Decline; // the loops would not stop
+
+            thread_local Regs g;
+            for (uint32_t i = 0; i < 32u; ++i)
+                g.r[i] = ld(s.vf[i]);
+            g.r[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+            g.acc = ld(s.acc);
+            g.q = s.q;
+            g.i = s.i;
+            for (uint32_t i = 0; i < 16u; ++i)
+                g.vi[i] = s.vi[i];
+            Run x{ctx, g};
+            if (init)
+            {
+                runInit(x, v.init);
+                if (!plain)
+                    runLitDispatch(x);
+            }
+            runLitDecompress(x);
+            uint32_t pc = 0x3D0u - v.codeShift;
+            if (!lightsOff && !ctx.bulkFailed)
+                pc = runLitLights(x) - v.codeShift;
+            if (ctx.bulkFailed)
+                return Result::Rollback;
+            bool done = false;
+            if (pc == 0x1020u - v.codeShift && !projOff)
+            {
+                if (plain && g.vi[15] == 0x236)
+                {
+                    if (!runLitProjectPlain(x))
+                        return Result::Rollback;
+                    done = true;
+                }
+                else if (plain && g.vi[15] == 0x27A && !clipOff && (s.itop & 0x3FFu) >= 3u)
+                {
+                    g.vi[11] = static_cast<int32_t>(s.top & 0x3FFu); // 0xf80 xtop vi11
+                    const Result r = runClipPath(x, kLitPlainClip);
+                    if (r != Result::Done)
+                        return r;
+                    done = true;
+                }
+                else if (!plain && g.vi[15] == 0x258)
+                {
+                    const uint32_t r = runLitProject(x);
+                    if (r == ~0u)
+                        return Result::Rollback;
+                    done = r == 0u;
+                    pc = r;
+                    if (fxPasses && !passesOff && (r == 0x30A8u || r == 0x2FB8u))
+                    {
+                        if (!runFxPasses(x, r))
+                            return Result::Rollback;
+                        done = true;
+                    }
+                }
+                if (done)
+                    pc = v.resumePc;
+            }
+            for (uint32_t i = 1; i < 32u; ++i)
+                st(s.vf[i], g.r[i]);
+            st(s.acc, g.acc);
+            s.q = g.q;
+            s.i = g.i;
+            for (uint32_t i = 1; i < 16u; ++i)
+                s.vi[i] = vi16(g.vi[i]);
+            s.pc = pc;
+            return done ? Result::Done : Result::Continue;
+        }
+    }
+
+    Result runLitFX(Ctx &ctx, uint32_t entryPc, bool) { return runLit(ctx, entryPc, kLitFX, false, false); }
+    Result runLitFXPasses(Ctx &ctx, uint32_t entryPc, bool) { return runLit(ctx, entryPc, kLitFX, false, true); }
+    Result runLitPlain(Ctx &ctx, uint32_t entryPc, bool) { return runLit(ctx, entryPc, kLitPlain, true, false); }
+
+    // The skin pipeline's MSCAL init (0x0000 - 0x0138, the same code with its own buffers and paths).
+    void runSkinInit(Ctx &ctx)
+    {
+        VU1State &s = ctx.s;
         thread_local Regs g;
         for (uint32_t i = 0; i < 32u; ++i)
             g.r[i] = ld(s.vf[i]);
@@ -2019,33 +2763,245 @@ namespace hle
         for (uint32_t i = 0; i < 16u; ++i)
             g.vi[i] = s.vi[i];
         Run x{ctx, g};
-        if (init)
-        {
-            runInit(x, kLitInit);
-            runLitDispatch(x);
-        }
-        runLitDecompress(x);
-        uint32_t pc = 0x3D0u;
-        if (!lightsOff)
-            pc = runLitLights(x);
-        bool done = false;
-        if (pc == 0x1020u && !projOff && g.vi[15] == 0x258)
-        {
-            const uint32_t r = runLitProject(x);
-            if (r == ~0u)
-                return Result::Rollback;
-            done = r == 0u;
-            pc = done ? 0x2C98u : r;
-        }
+        runInit(x, kSkinInit);
         for (uint32_t i = 1; i < 32u; ++i)
             st(s.vf[i], g.r[i]);
-        st(s.acc, g.acc);
-        s.q = g.q;
         s.i = g.i;
         for (uint32_t i = 1; i < 16u; ++i)
             s.vi[i] = vi16(g.vi[i]);
-        s.pc = pc;
-        return done ? Result::Done : Result::Continue;
+        ctx.cycles += 40u;
+    }
+
+    // ---- sprites: point list to rotated quads (gameplay 81e9f8e7) -------------------------------------------------
+    //
+    // Layout (pcs in bytes):
+    //   0x0000  MSCAL init: 1015-1017 (screen scale / offset -> vf30.xy), 1019 (colour scale), buffers vi01-04.
+    //   0x03c8  MSCNT entry: b 0x68.
+    //   0x0068  per point (4 qwords in: xyz, colour, size / half width / sin / cos, uv rectangle): 12 qwords out (two
+    //           triangles as a strip of 6 vertices after the tag), software pipelined 2 deep, then XGKICK and swap.
+    Result runSprites(Ctx &ctx, uint32_t entryPc, bool mscal)
+    {
+        (void)mscal;
+        static const bool off = std::getenv("PS2X_HLE_SPRITES_OFF") != nullptr;
+        if (off || (entryPc != 0u && entryPc != 0x3C8u))
+            return Result::Decline;
+        VU1State &s = ctx.s;
+        thread_local Regs g;
+        for (uint32_t i = 0; i < 32u; ++i)
+            g.r[i] = ld(s.vf[i]);
+        g.r[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        g.acc = ld(s.acc);
+        g.q = s.q;
+        g.i = s.i;
+        for (uint32_t i = 0; i < 16u; ++i)
+            g.vi[i] = s.vi[i];
+        Run x{ctx, g};
+        const V vf00 = g.r[0];
+        int32_t *vi = g.vi;
+        float &I = g.i;
+        auto R = [&](uint32_t n) -> V & { return g.r[n]; };
+        auto q = [&](int32_t a) { return ctx.load(a); };
+        auto sq = [&](int32_t a, uint32_t n, uint32_t m) { ctx.store(a, g.r[n], m); };
+        auto iv = [&]() { return _mm_set1_ps(I); };
+        // d.m = a + b.c, a - b.c, a * b.c
+        auto add = [&](uint32_t d, uint32_t a, uint32_t b, uint32_t c, uint32_t m) { x.set(d, x.ADD(g.r[a], bc(g.r[b], c), m), m); };
+        auto sub = [&](uint32_t d, uint32_t a, uint32_t b, uint32_t c, uint32_t m) { x.set(d, x.SUB(g.r[a], bc(g.r[b], c), m), m); };
+        auto mul = [&](uint32_t d, uint32_t a, uint32_t b, uint32_t c, uint32_t m) { x.set(d, x.MUL(g.r[a], bc(g.r[b], c), m), m); };
+        auto addv = [&](uint32_t d, uint32_t a, uint32_t b, uint32_t m) { x.set(d, x.ADD(g.r[a], g.r[b], m), m); };
+        auto ftoi4 = [&](uint32_t d, uint32_t a) { x.set(d, ftoi(g.r[a], 4), 0x7u); };
+        constexpr uint32_t X = 0, Y = 1, Z = 2, W = 3;
+
+        if (entryPc == 0u)
+        {
+            I = 0.5f;                                   // 0x0000
+            x.set(29, q(1015), 0x7u);
+            x.set(30, q(1016), 0x7u);
+            x.set(31, q(1017), 0x3u);
+            x.set(1, x.MUL(R(29), iv(), 0x3u), 0x3u);   // 0x0020
+            addv(30, 30, 31, 0x3u);
+            x.set(30, x.SUB(R(30), R(1), 0x3u), 0x3u);
+            R(28) = q(1019);
+            vi[1] = static_cast<int32_t>(s.top & 0x3FFu);
+            vi[2] = 0x78;
+            vi[3] = 0xF0;
+            vi[4] = 0x259;
+            ctx.cycles += 16u;
+        }
+        int32_t vi05 = vi[1];                           // 0x0068
+        R(1) = itof(q(vi05 + 3), 0);
+        x.set(2, q(975), 0xEu);                         // 0x0078
+        I = 1.0f / 4096.0f;
+        R(1) = x.MUL(R(1), iv(), 0xFu);                 // 0x0088
+        int32_t vi08 = vi[3];
+        add(10, 0, 0, W, 0x4u);                         // 0x0090
+        int32_t vi06 = static_cast<int32_t>(s.itop & 0x3FFu);
+        const int32_t points = vi06;
+        add(3, 0, 0, W, 0x4u);
+        sq(vi08, 2, 0xEu);                              // 0x00a0
+        add(2, 0, 0, W, 0x4u);
+        add(2, 0, 1, Z, 0x1u);                          // 0x00a8
+        add(2, 0, 1, W, 0x2u);                          // 0x00b0
+        R(9) = q(vi05 + 1);
+        add(1, 0, 0, W, 0x4u);                          // 0x00b8
+        addv(10, 0, 1, 0x2u);                           // 0x00c0
+        R(8) = q(vi05 + 2);
+        addv(10, 0, 2, 0x1u);                           // 0x00c8
+        R(11) = itof(R(9), 0);                          // 0x00d0
+        ctx.isw(vi08, vi16(0x8000) | vi06, 0x1u);
+        addv(3, 0, 1, 0x1u);                            // 0x00d8
+        R(5) = q(vi05 + 7);
+        add(6, 0, 8, Z, 0x1u);                          // 0x00e0
+        x.set(7, q(vi05), 0x7u);
+        add(6, 0, 8, W, 0x2u);                          // 0x00e8
+        x.set(30, x.Z, 0xCu);
+        addv(3, 0, 2, 0x2u);                            // 0x00f0
+        const int32_t vi07 = vi08;
+        R(5) = itof(R(5), 0);                           // 0x00f8
+        vi08 = vi16(vi08 + 1);
+        R(11) = x.MUL(R(11), R(28), 0xFu);              // 0x0100
+        x.set(4, R(7), 0x7u);
+        add(30, 30, 6, X, 0x4u);                        // 0x0108
+        sq(vi08 + 5, 2, 0x7u);                          // 0x0110
+        mul(2, 6, 8, X, 0x3u);
+        add(30, 30, 6, Y, 0x8u);                        // 0x0118
+        x.set(9, R(7), 0x7u);
+        R(11) = ftoi(R(11), 0);                         // 0x0120
+        sq(vi08, 1, 0x7u);
+        sq(vi08 + 10, 1, 0x7u);                         // 0x0128
+        R(1) = x.MUL(R(5), iv(), 0xFu);
+        sub(4, 4, 2, Y, 0x1u);                          // 0x0130
+        mul(30, 30, 8, Y, 0xCu);                        // 0x0138
+        x.set(8, R(7), 0x7u);
+        sub(4, 4, 2, X, 0x2u);                          // 0x0140
+        add(5, 9, 2, Y, 0x1u);
+        add(5, 9, 2, X, 0x2u);                          // 0x0150
+        add(8, 8, 2, Y, 0x1u);
+        add(8, 8, 2, X, 0x2u);                          // 0x0160
+        sub(9, 7, 2, Y, 0x1u);
+        sub(9, 7, 2, X, 0x2u);                          // 0x0170
+        add(4, 4, 30, Z, 0x1u);
+        add(7, 5, 30, Z, 0x1u);                         // 0x0180
+        sub(4, 4, 30, W, 0x2u);
+        sub(7, 5, 30, W, 0x2u);                         // 0x0190
+        sub(8, 8, 30, Z, 0x1u);
+        sub(5, 9, 30, Z, 0x1u);                         // 0x01a0
+        add(8, 8, 30, W, 0x2u);
+        add(5, 9, 30, W, 0x2u);                         // 0x01b0
+        sq(vi08 + 3, 10, 0x7u);
+        addv(4, 4, 30, 0x3u);                           // 0x01b8
+        ctx.isw(vi08 + 6, 0, 0x8u);
+        addv(9, 7, 30, 0x3u);                           // 0x01c0
+        ctx.isw(vi08 + 11, 0, 0x8u);
+        addv(8, 8, 30, 0x3u);                           // 0x01c8
+        vi05 = vi16(vi05 + 4);
+        addv(7, 5, 30, 0x3u);                           // 0x01d0
+        sq(vi08 + 8, 3, 0x7u);
+        ftoi4(4, 4);                                    // 0x01d8
+        vi06 = vi16(vi06 - 1);
+        ftoi4(9, 9);                                    // 0x01e0
+        sq(vi08 + 1, 11, 0xFu);
+        ftoi4(8, 8);                                    // 0x01e8 iblez vi06 -> 0x0360
+        ftoi4(7, 7);                                    // 0x01f0
+        vi08 = vi16(vi08 + 12);
+        while (vi06 > 0)
+        {
+            add(10, 0, 1, Z, 0x1u);                     // 0x01f8
+            x.set(5, q(vi05), 0x7u);
+            add(10, 0, 1, W, 0x2u);                     // 0x0200
+            R(3) = q(vi05 + 1);
+            add(1, 0, 0, W, 0x4u);                      // 0x0208
+            R(6) = q(vi05 + 2);
+            add(10, 0, 0, W, 0x4u);                     // 0x0210
+            R(12) = q(vi05 + 7);
+            addv(14, 0, 10, 0x1u);                      // 0x0218
+            addv(14, 0, 1, 0x2u);                       // 0x0220
+            x.set(2, R(5), 0x7u);
+            R(15) = itof(R(3), 0);                      // 0x0228
+            x.set(30, x.Z, 0xCu);
+            addv(11, 0, 1, 0x1u);                       // 0x0230
+            x.set(3, R(5), 0x7u);
+            add(14, 0, 0, W, 0x4u);                     // 0x0238
+            sq(vi08, 1, 0x7u);
+            add(13, 0, 6, Z, 0x1u);                     // 0x0240
+            sq(vi08 - 10, 4, 0x7u);
+            add(13, 0, 6, W, 0x2u);                     // 0x0248
+            addv(11, 0, 10, 0x2u);                      // 0x0250
+            sq(vi08 - 8, 9, 0x7u);
+            R(9) = itof(R(12), 0);                      // 0x0258
+            sq(vi08 + 3, 14, 0x7u);
+            R(12) = x.MUL(R(15), R(28), 0xFu);          // 0x0260
+            sq(vi08 + 5, 10, 0x7u);
+            add(11, 0, 0, W, 0x4u);                     // 0x0268
+            sq(vi08 - 6, 8, 0x7u);
+            add(30, 30, 13, X, 0x4u);                   // 0x0270
+            ctx.isw(vi08 + 6, 0, 0x8u);
+            sq(vi08 - 5, 8, 0x7u);                      // 0x0278
+            mul(8, 13, 6, X, 0x3u);
+            add(30, 30, 13, Y, 0x8u);                   // 0x0280
+            sq(vi08 - 3, 7, 0x7u);
+            R(7) = ftoi(R(12), 0);                      // 0x0288
+            sq(vi08 + 8, 11, 0x7u);
+            sq(vi08 + 10, 1, 0x7u);                     // 0x0290
+            R(1) = x.MUL(R(9), iv(), 0xFu);
+            sub(2, 2, 8, Y, 0x1u);                      // 0x0298
+            sq(vi08 - 1, 4, 0x7u);
+            mul(30, 30, 6, Y, 0xCu);                    // 0x02a0
+            x.set(6, R(5), 0x7u);
+            sub(2, 2, 8, X, 0x2u);                      // 0x02a8
+            add(4, 3, 8, Y, 0x1u);                      // 0x02b0
+            sq(vi08 + 1, 7, 0xFu);
+            add(3, 3, 8, X, 0x2u);                      // 0x02b8
+            ctx.isw(vi08 + 11, 0, 0x8u);
+            add(6, 6, 8, Y, 0x1u);                      // 0x02c0
+            vi08 = vi16(vi08 + 12);
+            add(6, 6, 8, X, 0x2u);                      // 0x02c8
+            vi05 = vi16(vi05 + 4);
+            sub(3, 5, 8, Y, 0x1u);                      // 0x02d0
+            sub(8, 5, 8, X, 0x2u);
+            add(2, 2, 30, Z, 0x1u);                     // 0x02e0
+            add(5, 4, 30, Z, 0x1u);
+            sub(2, 2, 30, W, 0x2u);                     // 0x02f0
+            sub(5, 3, 30, W, 0x2u);
+            sub(6, 6, 30, Z, 0x1u);                     // 0x0300
+            sub(8, 3, 30, Z, 0x1u);
+            add(6, 6, 30, W, 0x2u);                     // 0x0310
+            add(8, 8, 30, W, 0x2u);
+            addv(2, 2, 30, 0x3u);                       // 0x0320
+            addv(3, 5, 30, 0x3u);
+            addv(6, 6, 30, 0x3u);                       // 0x0330
+            addv(5, 8, 30, 0x3u);
+            ftoi4(4, 2);                                // 0x0340
+            vi06 = vi16(vi06 - 1);
+            ftoi4(9, 3);
+            ftoi4(8, 6);                                // 0x0350 ibgtz vi06 -> 0x01f8
+            ftoi4(7, 5);
+        }
+        sq(vi08 - 10, 4, 0x7u);                         // 0x0360
+        sq(vi08 - 8, 9, 0x7u);
+        sq(vi08 - 6, 8, 0x7u);
+        sq(vi08 - 5, 8, 0x7u);
+        sq(vi08 - 3, 7, 0x7u);
+        sq(vi08 - 1, 4, 0x7u);
+        if (!ctx.kick(vi07))                            // 0x03a0
+            return Result::Rollback;
+        const int32_t old1 = vi[1], old3 = vi[3];
+        vi[1] = vi[2];
+        vi[2] = old1;
+        vi[3] = vi[4];
+        vi[4] = old3;
+        vi[5] = old3;
+        vi[6] = old1;
+        vi[7] = vi07;
+        vi[8] = vi08;
+        vi[9] = 0;
+        ctx.cycles += 21u + 69u * static_cast<uint32_t>(points);
+        for (uint32_t i = 1; i < 32u; ++i)
+            st(s.vf[i], g.r[i]);
+        s.i = g.i;
+        for (uint32_t i = 1; i < 16u; ++i)
+            s.vi[i] = vi16(vi[i]);
+        s.pc = 0x3C8u;
+        return Result::Done;
     }
 }
 }

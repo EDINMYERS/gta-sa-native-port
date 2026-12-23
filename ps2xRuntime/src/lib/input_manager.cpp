@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -86,6 +87,36 @@ namespace ps2x::input
         return m_active;
     }
 
+    int PadSelector::update(const bool (&connected)[kSlots], const bool (&significant)[kSlots])
+    {
+        int started = -1;
+        int firstUsable = -1;
+        for (int i = 0; i < kSlots; ++i)
+        {
+            if (!connected[i])
+                m_seenIdle[i] = false; // plugged in again later: it must go quiet once more
+            else if (!significant[i])
+                m_seenIdle[i] = true;
+            const bool now = connected[i] && significant[i];
+            const bool start = now && !m_wasSignificant[i] && m_seenIdle[i];
+            m_wasSignificant[i] = now;
+            if (m_seenIdle[i] && firstUsable < 0)
+                firstUsable = i;
+            if (start && i != m_current && started < 0)
+                started = i;
+        }
+        const bool currentUsable = connected[m_current] && m_seenIdle[m_current];
+        // A held input on the controller in use keeps the pad: a bumped second pad or a drifting stick
+        // elsewhere must not drop the accelerator mid-drive.
+        const bool currentBusy = currentUsable && significant[m_current];
+        if (started >= 0 && !currentBusy)
+            m_current = started;
+        else if (!currentUsable && firstUsable >= 0)
+            m_current = firstUsable;
+        m_usable = connected[m_current] && m_seenIdle[m_current];
+        return m_current;
+    }
+
     void MouseAccumulator::add(float dx, float dy, float dtSeconds)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -118,6 +149,37 @@ namespace ps2x::input
         std::lock_guard<std::mutex> lock(m_mutex);
         m_dx = m_dy = m_dt = 0.0f;
         m_lastRx = m_lastRy = kStickCenter;
+    }
+
+    void MouseLook::add(float dx, float dy)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_dx += dx;
+        m_dy += dy;
+    }
+
+    bool MouseLook::take(uint64_t nowMs, float &dx, float &dy)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const bool fresh = m_taken && nowMs - m_lastTakeMs < kIdleMs;
+        dx = fresh ? m_dx : 0.0f;
+        dy = fresh ? m_dy : 0.0f;
+        m_dx = m_dy = 0.0f;
+        m_lastTakeMs = nowMs;
+        m_taken = true;
+        return dx != 0.0f || dy != 0.0f;
+    }
+
+    bool MouseLook::active(uint64_t nowMs) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_taken && nowMs - m_lastTakeMs < kIdleMs;
+    }
+
+    void MouseLook::reset()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_dx = m_dy = 0.0f;
     }
 
     const Config &config()
@@ -206,22 +268,35 @@ namespace ps2x::input
             return api;
         }
 
-        // Sends to every connected XInput pad's slot that raylib would treat as pad 0: the first connected one.
+        // Sends to every connected XInput pad: the player may be on any of them (the pad in use can be in any slot,
+        // and raylib slot numbers are not XInput user numbers), and an idle pad shaking does no harm.
+        // XInput is slow for an empty slot (it looks for a new device) and the game changes the motors up to once per
+        // frame on its own thread, so the slots are looked at only every few seconds. Callers hold g_vibMutex.
         void sendXInput(int smallMotor, int largeMotor)
         {
             const XInputApi &api = xinput();
             if (!api.setState)
                 return;
+            static bool s_connected[4] = {};
+            static std::chrono::steady_clock::time_point s_nextLook{};
+            const auto now = std::chrono::steady_clock::now();
+            const bool look = now >= s_nextLook;
+            if (look)
+                s_nextLook = now + std::chrono::seconds(3);
             for (DWORD user = 0; user < 4; ++user)
             {
-                XInputStateLocal st{};
-                if (api.getState(user, &st) != 0)
+                if (look)
+                {
+                    XInputStateLocal st{};
+                    s_connected[user] = api.getState(user, &st) == 0;
+                }
+                if (!s_connected[user])
                     continue;
                 XInputVibrationLocal vib{};
                 vib.left = static_cast<WORD>(largeMotor * 257);        // low-frequency, variable
                 vib.right = static_cast<WORD>(smallMotor ? 0xFFFF : 0); // high-frequency, on/off
-                api.setState(user, &vib);
-                return;
+                if (api.setState(user, &vib) != 0)
+                    s_connected[user] = false; // unplugged
             }
         }
 #endif

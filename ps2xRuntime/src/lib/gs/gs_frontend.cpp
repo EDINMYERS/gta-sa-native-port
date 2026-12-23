@@ -13,6 +13,13 @@
 #include <string>
 #include <vector>
 
+// The first-packets debug log costs an atomic increment per vertex, twice, and per register write, for the whole
+// session (the counters keep running after the log stops). Build with PS2X_GS_FRONTEND_LOGS=1 to get it back.
+#if !defined(PS2X_GS_FRONTEND_LOGS) || !PS2X_GS_FRONTEND_LOGS
+#undef PS2_IF_AGRESSIVE_LOGS
+#define PS2_IF_AGRESSIVE_LOGS(code) ((void)0)
+#endif
+
 namespace
 {
     static constexpr uint32_t kHostFrameWidth = 640u;
@@ -920,7 +927,9 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
     if (outWidth != 0u && outHeight != 0u)
     {
-        const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
+        // PS2-sized frames have rows of kHostFrameWidth pixels, larger ones (g_ps2xGsScale) rows of their own width.
+        const size_t sourceRowBytes = (m_hostPresentationFrame.size() == outPixels.size()) ? packedRowBytes
+                                                                                         : static_cast<size_t>(kHostFrameWidth) * 4u;
         for (uint32_t y = 0; y < outHeight; ++y)
         {
             const size_t srcOffset = static_cast<size_t>(y) * sourceRowBytes;

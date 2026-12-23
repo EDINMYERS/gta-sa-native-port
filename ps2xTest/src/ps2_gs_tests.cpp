@@ -1936,6 +1936,43 @@ void register_ps2_gs_tests()
                      "single-circuit presentation should upload an opaque host alpha");
         });
 
+        tc.Run("latched host presentation keeps a black display page black after it had a picture", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 1ull;
+            regs.dispfb1 =
+                (10ull << 9) |
+                (static_cast<uint64_t>(GS_PSM_CT32) << 15); // FBP 0
+            regs.display1 =
+                (639ull << 32) |
+                (447ull << 44);
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            gs.writeRegister(GS_REG_FRAME_1,
+                             150ull |
+                                 (10ull << 16) |
+                                 (static_cast<uint64_t>(GS_PSM_CT32) << 24)); // the draw buffer
+
+            writeReferenceFramePSMCT32Pixel(vram, 0u, 10u, 0u, 0u, 0x80112233u);
+            gs.latchHostPresentationFrame(); // the display page has a picture
+
+            writeReferenceFramePSMCT32Pixel(vram, 0u, 10u, 0u, 0u, 0x80000000u); // fade to black
+            writeReferenceFramePSMCT32Pixel(vram, 150u, 10u, 0u, 0u, 0x80445566u); // the next frame, half drawn
+            gs.latchHostPresentationFrame();
+
+            std::vector<uint8_t> latchedFrame;
+            uint32_t latchedWidth = 0u;
+            uint32_t latchedHeight = 0u;
+            uint32_t displayFbp = 1u;
+            uint32_t sourceFbp = 1u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(latchedFrame, latchedWidth, latchedHeight, &displayFbp, &sourceFbp),
+                     "a black display page should still produce a host frame");
+            t.Equals(sourceFbp, 0u, "the draw buffer should not replace a black display page");
+            t.Equals(static_cast<uint32_t>(latchedFrame[0]), 0u, "the presented frame should be black");
+        });
+
         tc.Run("latched host presentation preserves 480-line display height", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);

@@ -237,7 +237,12 @@ inline uint8_t ps2PathWatchExtractByteFromWrite(uint32_t writeAddr, uint32_t wat
     return static_cast<uint8_t>((valueHi >> ((byteIndex - 8u) * 8u)) & 0xFFu);
 }
 
-inline void ps2TraceGuestWrite(uint8_t *rdram,
+#if defined(_MSC_VER)
+__forceinline // empty, but MSVC made real calls of it
+#else
+inline
+#endif
+    void ps2TraceGuestWrite(uint8_t *rdram,
                                uint32_t guestAddr,
                                uint32_t size,
                                uint64_t valueLo,

@@ -167,6 +167,7 @@ namespace ps2x::iop::detail
             totalInstructions = 0;
             eeCycleCarry = 0;
             eeIopTarget = 0;
+            eeWaitSurplus = 0u;
             eeWaitDepth = 0u;
             eeWaitStart = 0u;
             timing = {};
@@ -763,6 +764,8 @@ namespace ps2x::iop::detail
             const uint64_t waited = totalCycles > eeWaitStart ? totalCycles - eeWaitStart : 0u;
             timing.windowEeWait += waited;
             eeIopTarget += waited;
+            if (repayEeWait)
+                eeWaitSurplus = std::min(eeWaitSurplus + waited, kEeWaitSurplusCap);
             noteTiming();
         }
 
@@ -801,6 +804,16 @@ namespace ps2x::iop::detail
                 const uint64_t floor = totalCycles - debtCapCycles;
                 timing.windowForgiven += floor - eeIopTarget;
                 eeIopTarget = floor;
+            }
+            // On the PS2 both clocks run while the EE waits. Here the EE clock stands still during a wait, so the
+            // credited time is IOP time the EE never pays: 3 % in GTA SA (iop_rate_mhz 38.0, sound 49.5 kHz).
+            // PS2X_IOP_WAIT_REPAY=1 takes it back out of later grants, at most 1/16 of each, so the IOP threads
+            // a poll waits for always keep running (OI-31).
+            if (eeWaitSurplus != 0u)
+            {
+                const uint64_t repay = std::min(eeWaitSurplus, iopCycles / 16u);
+                eeWaitSurplus -= repay;
+                iopCycles -= repay;
             }
             eeIopTarget += iopCycles;
             if (eeIopTarget > totalCycles)
@@ -1067,6 +1080,11 @@ namespace ps2x::iop::detail
         const uint64_t debtCapCycles = iopDebtCapCycles();
         const bool timingLog = std::getenv("PS2X_PERF_LOG") != nullptr || envFlag("PS2X_IOP_TIMING_LOG");
         uint64_t eeIopTarget = 0;
+        // EE wait time still to be taken back from the grants, see advanceFromEe. The cap keeps a long module load
+        // or boot poll from slowing the IOP for seconds afterwards.
+        const bool repayEeWait = envFlag("PS2X_IOP_WAIT_REPAY");
+        static constexpr uint64_t kEeWaitSurplusCap = kIopClockHz / 4u;
+        uint64_t eeWaitSurplus = 0u;
         // Nesting depth of EeWaitScope and the cycle its outermost scope started at.
         uint32_t eeWaitDepth = 0u;
         uint64_t eeWaitStart = 0u;

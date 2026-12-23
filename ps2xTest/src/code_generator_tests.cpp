@@ -2489,33 +2489,40 @@ void register_code_generator_tests()
                      "jalr fallback should not dispatch directly to tail-jump delay slot");
         });
 
-        tc.Run("VU random helpers emit line comments on separate lines", [](TestCase &t) {
+        tc.Run("VU random helpers use the 23-bit hardware LFSR", [](TestCase &t) {
             CodeGenerator gen({}, {});
 
             Instruction inst{};
             inst.rd = 7;
+            inst.rt = 3;
             inst.vectorInfo.fsf = 2;
+            inst.vectorInfo.vectorField = 0x8; // x
 
             std::string vrnext = gen.translateVU_VRNEXT(inst);
-            printGeneratedCode("VU random helpers emit line comments on separate lines - VRNEXT", vrnext);
-            t.IsTrue(vrnext.find("// Simple LFSR-based random number generation (PS2-like behavior)\n"
-                                 "    uint32_t feedback") != std::string::npos,
-                     "VRNEXT should place the generated line comment on its own line");
+            printGeneratedCode("VU random helpers use the 23-bit hardware LFSR - VRNEXT", vrnext);
+            t.IsTrue(vrnext.find("(r_old << 1) ^ ((r_old >> 4) & 1u) ^ ((r_old >> 22) & 1u)") != std::string::npos,
+                     "VRNEXT should shift in bit 4 ^ bit 22");
+            t.IsTrue(vrnext.find("0x3F800000u | (r_bits & 0x007FFFFFu)") != std::string::npos,
+                     "VRNEXT should keep R as 0x3F800000 | 23 bits");
+            t.IsTrue(vrnext.find("ctx->vu0_vf[3] = _mm_blendv_ps(ctx->vu0_vf[3], ctx->vu0_r, "
+                                 "_mm_castsi128_ps(_mm_set_epi32(0, 0, 0, -1)));") != std::string::npos,
+                     "VRNEXT should write R to ft's dest fields");
+
+            inst.rt = 0;
+            t.IsTrue(gen.translateVU_VRNEXT(inst).find("vu0_vf") == std::string::npos,
+                     "VRNEXT should not write VF0");
 
             std::string vrinit = gen.translateVU_VRINIT(inst);
-            printGeneratedCode("VU random helpers emit line comments on separate lines - VRINIT", vrinit);
-            t.IsTrue(vrinit.find("// PS2 uses a specific LFSR initialization pattern\n"
-                                 "    if (seed == 0) seed = 1;") != std::string::npos,
-                     "VRINIT should place the generated line comment on its own line");
+            printGeneratedCode("VU random helpers use the 23-bit hardware LFSR - VRINIT", vrinit);
+            t.IsTrue(vrinit.find("_mm_shuffle_ps(ctx->vu0_vf[7], ctx->vu0_vf[7], _MM_SHUFFLE(0,0,0,2))") != std::string::npos,
+                     "VRINIT should read fs.fsf");
+            t.IsTrue(vrinit.find("0x3F800000u | (r_src & 0x007FFFFFu)") != std::string::npos,
+                     "VRINIT should seed R from the low 23 bits");
 
             std::string vrxor = gen.translateVU_VRXOR(inst);
-            printGeneratedCode("VU random helpers emit line comments on separate lines - VRXOR", vrxor);
-            t.IsTrue(vrxor.find("// XOR the current random value with the data from the VU vector register\n"
-                                "    __m128i xored") != std::string::npos,
-                     "VRXOR should keep the XOR comment on its own line");
-            t.IsTrue(vrxor.find("// Apply a simple mixing function similar to PS2's LFSR\n"
-                                "    __m128i mixed") != std::string::npos,
-                     "VRXOR should keep the LFSR comment on its own line");
+            printGeneratedCode("VU random helpers use the 23-bit hardware LFSR - VRXOR", vrxor);
+            t.IsTrue(vrxor.find("0x3F800000u | ((r_old ^ r_src) & 0x007FFFFFu)") != std::string::npos,
+                     "VRXOR should XOR the low 23 bits into R");
         });
 
         tc.Run("resolveStubTarget allows leading underscore alias", [](TestCase &t) {

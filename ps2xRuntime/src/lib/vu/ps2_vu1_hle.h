@@ -69,6 +69,7 @@ namespace hle
         uint64_t partial = 0;  // runs started natively and finished on the engine
         uint64_t declined = 0; // registered program, run declined before starting
         uint64_t rolledBack = 0;
+        uint64_t retried = 0;    // runs started over without the bulk loops (values they are not exact for)
     };
     Stats stats();
     void resetStats();

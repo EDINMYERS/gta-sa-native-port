@@ -41,8 +41,8 @@ namespace
     void onfoot_buttons()
     {
         const GameContext c = GameContext::OnFoot;
-        EXPECT_EQ(once({Space}, c).pressed, btn::Cross);        // sprint
-        EXPECT_EQ(once({LShift}, c).pressed, btn::Square);      // jump
+        EXPECT_EQ(once({LShift}, c).pressed, btn::Cross);        // sprint
+        EXPECT_EQ(once({Space}, c).pressed, btn::Square);      // jump
         EXPECT_EQ(once({RCtrl}, c).pressed, btn::Square);       // jump [extra]
         EXPECT_EQ(once({F}, c).pressed, btn::Triangle);         // enter vehicle
         EXPECT_EQ(once({Enter}, c).pressed, btn::Triangle);
@@ -167,7 +167,7 @@ namespace
 
     void unknown_is_onfoot()
     {
-        EXPECT_EQ(once({LShift}, GameContext::Unknown).pressed, btn::Square);
+        EXPECT_EQ(once({LShift}, GameContext::Unknown).pressed, btn::Cross);
         EXPECT_EQ(once({W, LAlt}, GameContext::Unknown).ly, 0x80 - 40);
     }
 

@@ -9,6 +9,7 @@
 #include "runtime/ps2_memory.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bitset>
 #include <chrono>
@@ -48,6 +49,15 @@
 // the glue; kept out of the headers on purpose (like g_ps2xGameWidescreen).
 std::atomic<int> g_ps2xGpuMipmap{[]() { const char *e = std::getenv("PS2X_GS_GPU_MIPMAP"); return (e && e[0] == '0') ? 0 : 1; }()};
 
+// Drawing resolution of the GPU renderer in multiples of the PS2's, 1 (default) to 6; PS2X_GS_SCALE sets the start value.
+// May change at any time (settings screen): the GL thread takes a new value over at the next vblank. Declared extern by
+// its users, like g_ps2xGpuMipmap.
+std::atomic<int> g_ps2xGsScale{[]() {
+    const char *e = std::getenv("PS2X_GS_SCALE");
+    const int v = e ? std::atoi(e) : 1;
+    return v < 1 ? 1 : (v > 6 ? 6 : v);
+}()};
+
 #if PS2X_GS_GPU_AVAILABLE
 
 namespace
@@ -58,6 +68,8 @@ namespace
     typedef char GLchar;
     typedef ptrdiff_t GLsizeiptr;
     typedef ptrdiff_t GLintptr;
+    typedef uint64_t GLuint64;
+    typedef struct __GLsync *GLsync;
     typedef void(APIENTRY *GLDEBUGPROC)(GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar *, const void *);
 
     constexpr GLenum kGL_FRAGMENT_SHADER = 0x8B30;
@@ -85,6 +97,12 @@ namespace
     constexpr GLenum kGL_LOWER_LEFT = 0x8CA1;
     constexpr GLenum kGL_ZERO_TO_ONE = 0x935F;
     constexpr GLenum kGL_DEPTH_CLAMP = 0x864F;
+    constexpr GLenum kGL_PIXEL_PACK_BUFFER = 0x88EB;
+    constexpr GLbitfield kGL_MAP_READ_PERSISTENT_COHERENT = 0x0001u | 0x0040u | 0x0080u;
+    constexpr GLbitfield kGL_CLIENT_STORAGE_BIT = 0x0200u;
+    constexpr GLenum kGL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+    constexpr GLbitfield kGL_SYNC_FLUSH_COMMANDS_BIT = 0x0001u;
+    constexpr GLenum kGL_TIMEOUT_EXPIRED = 0x911B;
     constexpr GLenum kGL_DEBUG_OUTPUT = 0x92E0;
     constexpr GLenum kGL_DEBUG_OUTPUT_SYNCHRONOUS = 0x8242;
 
@@ -139,7 +157,13 @@ namespace
     X(void, glBlendEquationSeparate, (GLenum, GLenum))                                                        \
     X(void, glClipControl, (GLenum, GLenum))                                                                  \
     X(void, glDebugMessageCallback, (GLDEBUGPROC, const void *))                                              \
-    X(void, glTextureBarrier, (void))
+    X(void, glTextureBarrier, (void))                                                                         \
+    X(void, glCopyImageSubData, (GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei)) \
+    X(void, glBindBuffer, (GLenum, GLuint))                                                                   \
+    X(void *, glMapNamedBufferRange, (GLuint, GLintptr, GLsizeiptr, GLbitfield))                              \
+    X(GLsync, glFenceSync, (GLenum, GLbitfield))                                                              \
+    X(GLenum, glClientWaitSync, (GLsync, GLbitfield, GLuint64))                                               \
+    X(void, glDeleteSync, (GLsync))
 
 #define PS2X_GL_DECLARE(ret, name, args) \
     using PFN_##name = ret(APIENTRY *) args;    \
@@ -229,6 +253,45 @@ namespace
                 set.set(page % kPages);
                 if (spill)
                     set.set((page + 1u) % kPages);
+            }
+    }
+
+    // The same without the margin: only pages that hold a block of the rectangle. With a drawing resolution above 1 a
+    // transfer must not retire a render target it does not touch (that drops the target's detail for the frame): the page
+    // the margin adds behind the end of memory is page 0, GTA SA's displayed buffer.
+    void addRectPagesExact(PageSet &set, uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+    {
+        if ((bp % 32u) == 0u)
+        {
+            addRectPages(set, psm, bp, bw, x0, y0, x1, y1);
+            return;
+        }
+        uint32_t pw, ph;
+        pageExtent(psm, pw, ph);
+        const uint32_t perRow = std::max<uint32_t>(1u, (std::max<uint32_t>(bw, 1u) * 64u) / pw);
+        const uint32_t blockW = is16(psm) || psm == GS_PSM_T8 ? 16u : (psm == GS_PSM_T4 ? 32u : 8u);
+        const uint32_t blockH = psm == GS_PSM_T8 || psm == GS_PSM_T4 ? 16u : 8u;
+        auto blockInPage = [psm](uint32_t x, uint32_t y) -> uint32_t
+        {
+            switch (psm)
+            {
+            case GS_PSM_CT16: return GSPSMCT16::addrPSMCT16(0u, 1u, x, y) / 256u;
+            case GS_PSM_CT16S: return GSPSMCT16::addrPSMCT16S(0u, 1u, x, y) / 256u;
+            case GS_PSM_Z16: return GSPSMCT16::addrPSMZ16(0u, 1u, x, y) / 256u;
+            case GS_PSM_Z16S: return GSPSMCT16::addrPSMZ16S(0u, 1u, x, y) / 256u;
+            case GS_PSM_T8: return GSPSMT8::addrPSMT8(0u, 2u, x, y) / 256u;
+            case GS_PSM_T4: return GSPSMT4::addrPSMT4(0u, 2u, x, y) / 512u; // addresses count half bytes
+            case GS_PSM_Z32: case GS_PSM_Z24: return (GSPSMCT32::addrPSMCT32(0u, 1u, x, y) / 256u) ^ 24u;
+            default: return GSPSMCT32::addrPSMCT32(0u, 1u, x, y) / 256u;
+            }
+        };
+        x1 = std::min<uint32_t>(x1, 2047u);
+        y1 = std::min<uint32_t>(y1, 2047u);
+        for (uint32_t y = y0 - y0 % blockH; y <= y1; y += blockH)
+            for (uint32_t x = x0 - x0 % blockW; x <= x1; x += blockW)
+            {
+                const uint32_t block = bp + ((y / ph) * perRow + x / pw) * 32u + blockInPage(x % pw, y % ph);
+                set.set((block / 32u) % kPages);
             }
     }
 
@@ -448,6 +511,7 @@ namespace
         uint32_t pass = 0;
         GLenum mode = GL_TRIANGLES;
         GLuint readTex = 0; // exact pixel pipeline: the frame is read back through a texture barrier
+        GLuint directTex = 0; // scale > 1: a render target sampled at its own resolution (unit 2)
     };
 
     struct Rect
@@ -475,6 +539,44 @@ namespace
     };
 }
 
+namespace
+{
+    // One CRTC read circuit (rules of PresentFromLocalMemory in gs_cpu_backend.cpp).
+    struct Circuit
+    {
+        bool on = false;
+        uint32_t fbp = 0, fbw = 10, psm = 0, x = 0, y = 0; // DISPFB
+        uint32_t w = 0, h = 0;                             // shown size
+    };
+
+    Circuit decodeCircuit(bool enabled, uint64_t dispfb, uint64_t display, bool lineDouble)
+    {
+        Circuit c;
+        const uint32_t fbw = static_cast<uint32_t>((dispfb >> 9) & 0x3Fu);
+        const uint32_t dw = static_cast<uint32_t>((display >> 32) & 0x0FFFu);
+        const uint32_t dh = static_cast<uint32_t>((display >> 44) & 0x07FFu);
+        const uint32_t magh = static_cast<uint32_t>((display >> 23) & 0x0Fu);
+        c.on = enabled && (fbw != 0u || dw != 0u || dh != 0u || magh != 0u);
+        c.fbp = static_cast<uint32_t>(dispfb & 0x1FFu);
+        c.fbw = fbw != 0u ? fbw : 10u;
+        c.psm = static_cast<uint32_t>((dispfb >> 15) & 0x1Fu);
+        c.x = static_cast<uint32_t>((dispfb >> 32) & 0x7FFu);
+        c.y = static_cast<uint32_t>((dispfb >> 43) & 0x7FFu);
+        c.w = (dw + 1u) / (magh + 1u);
+        c.h = dh + 1u;
+        if (c.w < 64u || c.h < 64u)
+        {
+            c.w = 640u;
+            c.h = 448u;
+        }
+        c.w = std::min(c.w, 640u);
+        c.h = std::min(c.h, 512u);
+        if (lineDouble && c.h <= 288u)
+            c.h = std::min(c.h * 2u, 512u);
+        return c;
+    }
+}
+
 struct GSGpuBackend::Impl
 {
     // ---------------------------------------------------------------- render targets
@@ -489,6 +591,12 @@ struct GSGpuBackend::Impl
         GLuint tex = 0;
         bool dirty = false;
         Rect dirtyRect; // drawn since the last write-back
+        uint32_t dirtyBits = 0; // which bits of its memory words those draws can have changed
+        // scale > 1 only
+        uint32_t texRows = kRtHeight; // rows `tex` has room for
+        GLuint copyTex = 0;           // what a draw that samples its own frame reads (created on first use)
+        bool drawn = false;           // drawn to since it was loaded: holds more than local memory does
+        uint64_t serial = 0;          // changes with every draw (the presentation reads back new frames only)
         PageSet pages;
         uint32_t kind() const { return depth ? 2u : (is16(psm) ? 1u : 0u); }
     };
@@ -502,6 +610,7 @@ struct GSGpuBackend::Impl
             RtFlush,
             RtLoad,
             ClutLoad,
+            RtCopy, // scale > 1: args = rectangle (GS pixels) of `rt` to copy to its copyTex
         };
         Kind kind = Kind::Draw;
         GlState gl;
@@ -527,7 +636,9 @@ struct GSGpuBackend::Impl
             Call,
         };
         Kind kind = Kind::Submit;
-        GSPrimitiveBatch batch{};
+        // Submit: primCount primitives of vertexCount vertices each, all drawn with the same state (see WorkList).
+        uint8_t vertexCount = 0;
+        uint32_t state = 0, firstVertex = 0, primCount = 0;
         GSTex0Reg tex0{};
         GSTexClutReg texclut{};
         GSTransferCommand transfer{};
@@ -536,16 +647,40 @@ struct GSGpuBackend::Impl
         std::function<void()> call;
     };
 
+    // What the GS stage hands to the render thread. Primitives in a row with the same state share one command and one
+    // copy of the state. A command of its own for each triangle, with its own copy, took over 85% of the GS stage's time in
+    // traffic. The lists are swapped between the two threads and keep their memory.
+    struct WorkList
+    {
+        std::vector<Command> commands;
+        std::vector<GSDrawState> states;
+        std::vector<GSVertex> vertices;
+        bool empty() const { return commands.empty(); }
+        void clear()
+        {
+            commands.clear();
+            states.clear();
+            vertices.clear();
+        }
+        void swap(WorkList &other)
+        {
+            commands.swap(other.commands);
+            states.swap(other.states);
+            vertices.swap(other.vertices);
+        }
+    };
+
     // ---------------------------------------------------------------- threading
     std::thread thread;
     mutable std::mutex queueMutex;
     std::condition_variable queueReady;
     mutable std::condition_variable queueProgress;
-    std::vector<Command> queue;
+    WorkList queue;
     uint64_t submitted = 0;
     uint64_t completed = 0;
     bool stop = false;
-    static constexpr size_t kMaxQueued = 32768u;
+    static constexpr size_t kMaxQueued = 32768u, kMaxQueuedVertices = 6u * 32768u;
+    bool queueFull() const { return queue.commands.size() >= kMaxQueued || queue.vertices.size() >= kMaxQueuedVertices; }
 
     const GSRegisters *displayRegs = nullptr;
     uint64_t lastQueuedVSync = UINT64_MAX;
@@ -553,6 +688,45 @@ struct GSGpuBackend::Impl
     std::vector<uint8_t> capturedVram;
     GSPresentationRequest capturedDisplay{};
     bool hasCapture = false;
+
+    // ---------------------------------------------------------------- drawing resolution (scale > 1)
+    // Targets hold scale x scale pixels per GS pixel. Recorded geometry, scissors and rectangles stay in GS pixels; they
+    // are multiplied where the GL calls are made. Local memory stays at the PS2's size: a write-back takes one sample per
+    // GS pixel, a load repeats each pixel.
+    uint32_t scale = 1;        // GL thread
+    uint32_t refusedScale = 0; // its shaders failed to build
+    uint32_t maxScale = 1;
+    struct PooledTexture
+    {
+        GLuint tex = 0;
+        uint32_t kind = 0, width = 0, rows = 0;
+    };
+    std::vector<PooledTexture> pool; // large textures are kept when a target is retired: GTA SA retires some every frame
+    uint64_t contentSerial = 0;
+
+    // Presentation: the displayed targets are merged on the GPU (kPresentFsBody) and read back through persistently mapped
+    // buffers, so the GL thread never waits; Present copies the newest one whose fence has passed.
+    struct ShownFrame
+    {
+        GLuint buffer = 0;
+        size_t bytes = 0;
+        const uint8_t *pixels = nullptr;
+        GLsync fence = nullptr; // set: the GPU is still writing it
+        uint64_t seq = 0;
+        uint32_t w = 0, h = 0, fbp = 0;
+        int readers = 0; // guarded by captureMutex
+    };
+    std::array<ShownFrame, 4> shownFrames;
+    using ShownKey = std::array<uint64_t, 10>;
+    ShownKey shownKey{};       // what the newest one shows
+    uint32_t shownPending = 0; // fences outstanding (GL thread)
+    uint64_t captureSeq = 0;
+    int shownIndex = -1;       // captureMutex: what Present returns, or -1: capturedVram
+    uint64_t shownSeq = 0;     // captureMutex
+    GLuint shownTex = 0, shownFbo = 0;
+    uint32_t shownTexW = 0, shownTexH = 0;
+    std::atomic<bool> pictureSeen{false}; // see captureScaled
+    std::atomic<uint64_t> statShownScaled{0}, statShownNative{0}, statDirect{0}, statDirectCopy{0};
 
     std::atomic<uint64_t> statPrims{0}, statDraws{0}, statKicks{0}, statRtFlush{0}, statRtLoad{0}, statClut{0},
         statUp{0}, statDown{0}, statBlend{0};
@@ -566,7 +740,7 @@ struct GSGpuBackend::Impl
     uint32_t vramSize = 0;
     std::unique_ptr<GSCpuBackend> cpu;
 
-    GLuint progDraw = 0, progLoad = 0, progFlush = 0, progClut = 0;
+    GLuint progDraw = 0, progLoad = 0, progFlush = 0, progClut = 0, progPresent = 0;
     GLint uDrawScale = -1, uDrawPass = -1, uLoadRt = -1, uFlushRt = -1, uFlushSize = -1, uFlushOrigin = -1, uClutA = -1, uClutB = -1;
     GLuint bufVram = 0, bufSwz = 0, bufClut = 0, bufParams = 0, bufVerts = 0, vao = 0;
     size_t paramsCapacity = 0, vertsCapacity = 0;
@@ -593,10 +767,17 @@ struct GSGpuBackend::Impl
     bool batchFeedback = false;
     bool batchFeedbackDepth = false; // the texture overlaps the depth target being drawn
     bool batchFeedbackFrame = false; // the texture overlaps the colour target being drawn
+    uint32_t batchRows = 0; // rows every target of the batch holds: a primitive reaching further sets the batch up again
+    Rect batchFrameTexRows, batchDepthTexRows; // rows of each target whose pages the texture shares (y only)
+    uint32_t batchFrameBits = 0, batchDepthBits = 0; // the bits of a memory word this batch can change
     std::atomic<uint64_t> statFeedbackFlush{0}, statFeedbackSkip{0};
+    RenderTarget *batchDirect = nullptr; // scale > 1: the target the texture is sampled from directly
+    bool batchAllowsDirect = true;       // scale > 1: see spriteKeepsSize
+    Rect batchCopied, batchDrawn;        // batchDirect == batchFrame: what copyTex holds, what was drawn since
     bool batchExact = false;   // exact pixel pipeline: overlapping primitives need a texture barrier between them
     Rect batchExactRect;       // drawn by the exact batch since its last barrier
     BatchKey batchKey{};
+    BatchKey submitKey{}; // of the command being executed
     size_t batchOpFirst = 0;
     uint32_t batchOpCount = 0;
     uint32_t batchParams = 0;
@@ -727,21 +908,101 @@ struct GSGpuBackend::Impl
         return p;
     }
 
-    bool initGl()
+    // A shader body for one drawing resolution. At 1 the parts for larger ones ("#if RES > 1" ... "#else" ... "#endif") are
+    // taken out here, not by the GLSL preprocessor, so the text stays byte for byte what it was before they existed and the
+    // driver finds it in its shader cache: without the cache it needs 20 s and more to build kDrawFsBody (12-23).
+    static std::string forScale(const std::string &body, uint32_t res)
+    {
+        if (res > 1u)
+            return "#define RES " + std::to_string(res) + "\n" + body;
+        std::string out;
+        bool skip = false;
+        for (size_t at = 0; at < body.size();)
+        {
+            const size_t end = std::min(body.find('\n', at), body.size() - 1u) + 1u;
+            const std::string line = body.substr(at, end - at);
+            at = end;
+            if (line == "#if RES > 1\n")
+                skip = true;
+            else if (line == "#else\n" || line == "#endif\n")
+                skip = false;
+            else if (!skip)
+                out += line;
+        }
+        return out;
+    }
+
+    // The programs that depend on the drawing resolution. Nothing changes when one fails to build.
+    bool buildPrograms(uint32_t res)
     {
         const std::string common = kGlslCommon;
-        progDraw = link({compile(kGL_VERTEX_SHADER, kDrawVs), compile(kGL_FRAGMENT_SHADER, common + kDrawFsBody)});
-        progLoad = link({compile(kGL_VERTEX_SHADER, kFullscreenVs), compile(kGL_FRAGMENT_SHADER, common + kLoadFsBody)});
-        progFlush = link({compile(kGL_COMPUTE_SHADER, common + kFlushCsBody)});
-        progClut = link({compile(kGL_COMPUTE_SHADER, common + kClutCsBody)});
-        if (!progDraw || !progLoad || !progFlush || !progClut)
+        const GLuint draw = link({compile(kGL_VERTEX_SHADER, kDrawVs), compile(kGL_FRAGMENT_SHADER, common + forScale(kDrawFsBody, res))});
+        const GLuint load = link({compile(kGL_VERTEX_SHADER, kFullscreenVs), compile(kGL_FRAGMENT_SHADER, common + forScale(kLoadFsBody, res))});
+        const GLuint flush = link({compile(kGL_COMPUTE_SHADER, common + forScale(kFlushCsBody, res))});
+        const GLuint present = res == 1u ? 0u : link({compile(kGL_VERTEX_SHADER, kFullscreenVs), compile(kGL_FRAGMENT_SHADER, common + forScale(kPresentFsBody, res))});
+        if (!draw || !load || !flush || (res != 1u && !present))
+        {
+            for (GLuint p : {draw, load, flush, present})
+                if (p)
+                    p_glDeleteProgram(p);
             return false;
+        }
+        for (GLuint p : {progDraw, progLoad, progFlush, progPresent})
+            if (p)
+                p_glDeleteProgram(p);
+        progDraw = draw;
+        progLoad = load;
+        progFlush = flush;
+        progPresent = present;
         uDrawScale = p_glGetUniformLocation(progDraw, "uScale");
         uDrawPass = p_glGetUniformLocation(progDraw, "uPass");
         uLoadRt = p_glGetUniformLocation(progLoad, "uRt");
         uFlushRt = p_glGetUniformLocation(progFlush, "uRt");
         uFlushSize = p_glGetUniformLocation(progFlush, "uSize");
         uFlushOrigin = p_glGetUniformLocation(progFlush, "uOrigin");
+        return true;
+    }
+
+    // Takes over g_ps2xGsScale: everything drawn so far goes to local memory (its GPU copy), and the targets are made anew
+    // at the new size. Called between frames; costs one shader build, so only on a change.
+    void takeScale()
+    {
+        const uint32_t want = std::min(static_cast<uint32_t>(std::clamp(g_ps2xGsScale.load(std::memory_order_relaxed), 1, 6)), maxScale);
+        if (want == scale || want == refusedScale)
+            return;
+        for (auto &rt : rts)
+            recordFlush(rt.get());
+        kick();
+        p_glUseProgram(0);
+        const auto buildStart = std::chrono::steady_clock::now();
+        const bool built = buildPrograms(want);
+        const double buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart).count();
+        if (!built)
+        {
+            refusedScale = want;
+            std::fprintf(stderr, "[gs-gpu] drawing resolution x%u failed, staying at x%u\n", want, scale);
+            return;
+        }
+        refusedScale = 0;
+        dropAllTargets();
+        releasePool();
+        scale = want;
+        shownKey = {};
+        glPointSize(static_cast<GLfloat>(scale)); // a point or line is one GS pixel wide
+        glLineWidth(static_cast<GLfloat>(scale));
+        std::fprintf(stderr, "[gs-gpu] drawing resolution x%u (shaders built in %.0f ms)\n", scale, buildMs);
+    }
+
+    bool initGl()
+    {
+        if (!buildPrograms(1u))
+            return false;
+        progClut = link({compile(kGL_COMPUTE_SHADER, std::string(kGlslCommon) + kClutCsBody)});
+        if (!progClut)
+            return false;
+        GLint maxTexture = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexture);
+        maxScale = std::clamp<uint32_t>(static_cast<uint32_t>(std::max(maxTexture, 0)) / 2048u, 1u, 6u); // FBW reaches 2048 pixels
         uClutA = p_glGetUniformLocation(progClut, "uA");
         uClutB = p_glGetUniformLocation(progClut, "uB");
 
@@ -776,6 +1037,7 @@ struct GSGpuBackend::Impl
         glDisable(GL_DITHER);
         glEnable(GL_SCISSOR_TEST);
         cpuDirty.set();
+        takeScale();
         return true;
     }
 
@@ -791,9 +1053,10 @@ struct GSGpuBackend::Impl
         cpu = std::make_unique<GSCpuBackend>();
         cpu->SetRasterThreads(1u);
         ready->set_value(true);
+        SetThreadDescription(GetCurrentThread(), L"GS-GPU"); // for profilers
+        WorkList work;
         for (;;)
         {
-            std::vector<Command> work;
             {
                 std::unique_lock<std::mutex> lock(queueMutex);
                 // Briefly wait for more work before submitting what is recorded, so draws keep batching.
@@ -804,12 +1067,14 @@ struct GSGpuBackend::Impl
                     lock.unlock();
                     // Nothing queued: let the GPU start on what is recorded, and keep the hidden window responsive.
                     kick();
+                    pollShown();
                     MSG msg;
                     while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE))
                         DispatchMessageA(&msg);
                     lock.lock();
                 }
-                queueReady.wait_for(lock, std::chrono::milliseconds(50), [this]() { return stop || !queue.empty(); });
+                // While a frame is being read back: look for its fence soon.
+                queueReady.wait_for(lock, std::chrono::milliseconds(shownPending != 0u ? 1 : 50), [this]() { return stop || !queue.empty(); });
                 if (queue.empty())
                 {
                     if (stop)
@@ -819,22 +1084,26 @@ struct GSGpuBackend::Impl
                 work.swap(queue);
             }
             queueProgress.notify_all();
-            for (Command &command : work)
+            uint32_t sincePoll = 0;
+            for (Command &command : work.commands)
             {
+                if (shownPending != 0u && (++sincePoll & 15u) == 0u)
+                    pollShown();
                 try
                 {
-                    execute(command);
+                    execute(command, work);
                 }
                 catch (const std::exception &error)
                 {
                     std::cerr << "[gs-gpu] command " << static_cast<int>(command.kind) << " failed: " << error.what() << std::endl;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(queueMutex);
-                    ++completed;
-                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                completed += work.commands.size();
             }
             queueProgress.notify_all();
+            work.clear();
         }
         kick();
         releaseAll();
@@ -846,45 +1115,142 @@ struct GSGpuBackend::Impl
         for (auto &[key, fbo] : fbos)
             p_glDeleteFramebuffers(1, &fbo);
         fbos.clear();
-        for (auto &rt : rts)
-            glDeleteTextures(1, &rt->tex);
-        rts.clear();
-        for (auto &rt : graveyard)
-            glDeleteTextures(1, &rt->tex);
-        graveyard.clear();
+        for (auto *list : {&rts, &graveyard})
+        {
+            for (auto &rt : *list)
+            {
+                glDeleteTextures(1, &rt->tex);
+                if (rt->copyTex)
+                    glDeleteTextures(1, &rt->copyTex);
+            }
+            list->clear();
+        }
+        releasePool();
+        for (ShownFrame &f : shownFrames)
+        {
+            if (f.fence)
+                p_glDeleteSync(f.fence);
+            if (f.buffer)
+                p_glDeleteBuffers(1, &f.buffer); // unmaps it
+            f = ShownFrame{};
+        }
+        if (shownFbo)
+            p_glDeleteFramebuffers(1, &shownFbo);
+        if (shownTex)
+            glDeleteTextures(1, &shownTex);
+        shownFbo = shownTex = 0;
+    }
+
+    void deleteTexture(GLuint tex)
+    {
+        for (auto it = fbos.begin(); it != fbos.end();)
+        {
+            if (it->first.first == tex || it->first.second == tex)
+            {
+                p_glDeleteFramebuffers(1, &it->second);
+                it = fbos.erase(it);
+            }
+            else
+                ++it;
+        }
+        glDeleteTextures(1, &tex);
+    }
+
+    void releasePool()
+    {
+        for (PooledTexture &t : pool)
+            deleteTexture(t.tex);
+        pool.clear();
+    }
+
+    // A texture for a target (kind as RenderTarget::kind) at the drawing resolution. Its contents are undefined.
+    GLuint newTexture(uint32_t kind, uint32_t width, uint32_t rows)
+    {
+        for (auto it = pool.begin(); it != pool.end(); ++it)
+            if (it->kind == kind && it->width == width && it->rows == rows)
+            {
+                const GLuint tex = it->tex;
+                pool.erase(it);
+                return tex;
+            }
+        GLuint tex = 0;
+        p_glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+        p_glTextureStorage2D(tex, 1, kind == 2u ? kGL_DEPTH_COMPONENT32F : (kind == 1u ? kGL_RGB5_A1 : kGL_RGBA8),
+                             static_cast<GLsizei>(width * scale), static_cast<GLsizei>(rows * scale));
+        p_glTextureParameteri(tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTextureParameteri(tex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        return tex;
     }
 
     // ================================================================ queue (any thread)
+    // Call with queueMutex held: waits for room and, once per VBlank, queues the capture of the picture.
+    void beforeQueueing(std::unique_lock<std::mutex> &lock)
+    {
+        if (queueFull())
+            queueProgress.wait(lock, [this]() { return !queueFull(); });
+        if (!displayRegs)
+            return;
+        const uint64_t tick = displayRegs->vsyncTick.load(std::memory_order_acquire);
+        if (tick == lastQueuedVSync)
+            return;
+        lastQueuedVSync = tick;
+        Command capture{};
+        capture.kind = Command::Kind::Capture;
+        capture.display.pmode = displayRegs->pmode;
+        capture.display.smode2 = displayRegs->smode2;
+        capture.display.dispfb1 = displayRegs->dispfb1;
+        capture.display.display1 = displayRegs->display1;
+        capture.display.dispfb2 = displayRegs->dispfb2;
+        capture.display.display2 = displayRegs->display2;
+        capture.display.bgcolor = displayRegs->bgcolor;
+        capture.display.vsyncTick = tick;
+        queue.commands.push_back(std::move(capture));
+        ++submitted;
+    }
+
     void enqueue(Command &&command)
     {
         {
             std::unique_lock<std::mutex> lock(queueMutex);
-            if (queue.size() >= kMaxQueued)
-                queueProgress.wait(lock, [this]() { return queue.size() < kMaxQueued; });
-            if (displayRegs)
-            {
-                const uint64_t tick = displayRegs->vsyncTick.load(std::memory_order_acquire);
-                if (tick != lastQueuedVSync)
-                {
-                    lastQueuedVSync = tick;
-                    Command capture{};
-                    capture.kind = Command::Kind::Capture;
-                    capture.display.pmode = displayRegs->pmode;
-                    capture.display.smode2 = displayRegs->smode2;
-                    capture.display.dispfb1 = displayRegs->dispfb1;
-                    capture.display.display1 = displayRegs->display1;
-                    capture.display.dispfb2 = displayRegs->dispfb2;
-                    capture.display.display2 = displayRegs->display2;
-                    capture.display.bgcolor = displayRegs->bgcolor;
-                    capture.display.vsyncTick = tick;
-                    queue.push_back(std::move(capture));
-                    ++submitted;
-                }
-            }
-            queue.push_back(std::move(command));
+            beforeQueueing(lock);
+            queue.commands.push_back(std::move(command));
             ++submitted;
         }
         queueReady.notify_one();
+    }
+
+    void enqueuePrimitive(const GSPrimitiveBatch &batch)
+    {
+        const uint32_t count = std::min<uint32_t>(batch.vertexCount, 3u);
+        bool wake = false;
+        {
+            std::unique_lock<std::mutex> lock(queueMutex);
+            beforeQueueing(lock);
+            if (count == 0u)
+                return;
+            // Different padding bytes only start a new command.
+            if (!queue.empty() && queue.commands.back().kind == Command::Kind::Submit && queue.commands.back().vertexCount == count &&
+                std::memcmp(&queue.states.back(), &batch.state, sizeof(GSDrawState)) == 0)
+            {
+                ++queue.commands.back().primCount;
+            }
+            else
+            {
+                wake = queue.empty(); // the render thread takes the whole list: it can only be waiting for its first entry
+                Command command;
+                command.kind = Command::Kind::Submit;
+                command.vertexCount = static_cast<uint8_t>(count);
+                command.state = static_cast<uint32_t>(queue.states.size());
+                command.firstVertex = static_cast<uint32_t>(queue.vertices.size());
+                command.primCount = 1u;
+                queue.states.push_back(batch.state);
+                queue.commands.push_back(std::move(command));
+                ++submitted;
+            }
+            queue.vertices.insert(queue.vertices.end(), batch.vertices.begin(), batch.vertices.begin() + count);
+        }
+        if (wake)
+            queueReady.notify_one();
     }
 
     void waitQueue() const
@@ -904,12 +1270,17 @@ struct GSGpuBackend::Impl
     }
 
     // ================================================================ command execution (GL thread)
-    void execute(Command &command)
+    void execute(Command &command, const WorkList &work)
     {
         switch (command.kind)
         {
         case Command::Kind::Submit:
-            submit(command.batch);
+            if (!vram)
+                break;
+            statPrims.fetch_add(command.primCount, std::memory_order_relaxed);
+            for (uint32_t i = 0; i < command.primCount; ++i)
+                submit(work.states[command.state], work.vertices.data() + command.firstVertex + size_t(i) * command.vertexCount,
+                       command.vertexCount, i == 0u);
             break;
         case Command::Kind::LoadClut:
             loadClut(command.tex0, command.texclut);
@@ -961,19 +1332,15 @@ struct GSGpuBackend::Impl
     void freeGraveyard()
     {
         for (auto &rt : graveyard)
-        {
-            for (auto it = fbos.begin(); it != fbos.end();)
+            for (GLuint tex : {rt->tex, rt->copyTex})
             {
-                if (it->first.first == rt->tex || it->first.second == rt->tex)
-                {
-                    p_glDeleteFramebuffers(1, &it->second);
-                    it = fbos.erase(it);
-                }
+                if (tex == 0u)
+                    continue;
+                if (scale > 1u && pool.size() < 16u)
+                    pool.push_back(PooledTexture{tex, rt->kind(), rt->width, rt->texRows});
                 else
-                    ++it;
+                    deleteTexture(tex);
             }
-            glDeleteTextures(1, &rt->tex);
-        }
         graveyard.clear();
     }
 
@@ -1016,6 +1383,7 @@ struct GSGpuBackend::Impl
         r.y1 = std::min(r.y1, static_cast<int>(rt->rows) - 1);
         rt->dirty = false;
         rt->dirtyRect = Rect{};
+        rt->dirtyBits = 0;
         if (r.empty())
             return;
         Op op;
@@ -1036,7 +1404,7 @@ struct GSGpuBackend::Impl
     // when this primitive can read a texel drawn since the last one: when its texels are, conservatively, outside the
     // frame's dirty rectangle, the write-back would not change anything it reads, and it can join the previous draw.
     // Anything not provably safe (another base, width or layout, the depth target, wrapping, q <= 0) keeps the write-back.
-    bool feedbackReadsOnlyClean(const GSDrawState &s, PrimClass prim, const GSPrimitiveBatch &batch)
+    bool feedbackReadsOnlyClean(const GSDrawState &s, PrimClass prim, const GSVertex *vertices, uint32_t vertexCount)
     {
         static const bool enabled = []() { const char *e = std::getenv("PS2X_GS_GPU_FEEDBACK_SKIP"); return e && e[0] == '1'; }();
         if (!enabled || batchFeedbackDepth || !s.prim.tme || !batchFrame || batchFrame->depth)
@@ -1057,13 +1425,13 @@ struct GSGpuBackend::Impl
             return false;
 
         const uint32_t n = prim == PrimClass::Triangle ? 3u : (prim == PrimClass::Point ? 1u : 2u);
-        if (batch.vertexCount < n)
+        if (vertexCount < n)
             return false;
         const float texW = static_cast<float>(s.textureWidth), texH = static_cast<float>(s.textureHeight);
         float minU = 1e30f, maxU = -1e30f, minV = 1e30f, maxV = -1e30f;
         for (uint32_t i = 0; i < n; ++i)
         {
-            const GSVertex &v = batch.vertices[i];
+            const GSVertex &v = vertices[i];
             float u, w;
             if (s.prim.fst)
             {
@@ -1180,6 +1548,38 @@ struct GSGpuBackend::Impl
         return set;
     }
 
+    // PS2X_GS_GPU_TIGHT_ROWS=0: size targets by the scissor alone, as before. The scissor may be far taller than what is
+    // drawn, and GTA SA keeps textures right behind its depth buffer: a target sized by it covers those textures' pages,
+    // so every textured primitive wrote the depth buffer back first (~99,000 times a second in the intro cutscene).
+    static bool tightRows()
+    {
+        static const bool on = []() { const char *e = std::getenv("PS2X_GS_GPU_TIGHT_ROWS"); return !(e && e[0] == '0'); }();
+        return on;
+    }
+
+    // The rows of `rt` that lie in pages of `pages` (y0..y1, whole page rows; empty: none).
+    Rect sharedRows(const RenderTarget &rt, const PageSet &pages) const
+    {
+        Rect r;
+        uint32_t pw, ph;
+        pageExtent(rt.psm, pw, ph);
+        const uint32_t perRow = std::max<uint32_t>(1u, (rt.fbw * 64u) / pw);
+        for (uint32_t py = 0; py * ph < rt.rows; ++py)
+            for (uint32_t px = 0; px < perRow; ++px)
+                if (pages.test((rt.fbp + py * perRow + px) % kPages))
+                {
+                    r.unite(Rect{0, static_cast<int>(py * ph), 0, static_cast<int>((py + 1u) * ph) - 1});
+                    break;
+                }
+        return r;
+    }
+
+    // Whether anything drawn to `rt` since its last write-back can lie in those rows.
+    static bool drawnInRows(const RenderTarget &rt, const Rect &rows)
+    {
+        return rt.dirty && !rt.dirtyRect.empty() && !rows.empty() && rt.dirtyRect.y0 <= rows.y1 && rows.y0 <= rt.dirtyRect.y1;
+    }
+
     // Flushes and retires every target other than `keep` that shares a page with `pages`.
     void evictOverlapping(const PageSet &pages, RenderTarget *keep, RenderTarget *keep2)
     {
@@ -1228,6 +1628,8 @@ struct GSGpuBackend::Impl
         {
             if (rt->fbp == fbp && rt->fbw == fbw && rt->depth == depth && rt->psm == cls)
             {
+                if (rowsNeeded > rt->texRows)
+                    break; // no room in its texture (scale > 1): written back and made anew below
                 if (rt->rows < rowsNeeded)
                 {
                     const PageSet newPages = rtPages(fbp, fbw, cls, rowsNeeded);
@@ -1248,10 +1650,8 @@ struct GSGpuBackend::Impl
         rt->width = fbw * 64u;
         rt->rows = rowsNeeded;
         rt->pages = rtPages(fbp, fbw, cls, rowsNeeded);
-        p_glCreateTextures(GL_TEXTURE_2D, 1, &rt->tex);
-        p_glTextureStorage2D(rt->tex, 1, depth ? kGL_DEPTH_COMPONENT32F : (is16(cls) ? kGL_RGB5_A1 : kGL_RGBA8), rt->width, kRtHeight);
-        p_glTextureParameteri(rt->tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        p_glTextureParameteri(rt->tex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        rt->texRows = scale > 1u && rowsNeeded <= 512u ? 512u : kRtHeight; // half the memory where it is enough
+        rt->tex = newTexture(rt->kind(), rt->width, rt->texRows);
         evictOverlapping(rt->pages, nullptr, keep);
         uploadCpuDirty();
         recordLoad(rt.get(), 0u, rowsNeeded);
@@ -1397,7 +1797,163 @@ struct GSGpuBackend::Impl
         }
     }
 
-    void setupBatch(const GSDrawState &s, PrimClass prim, const BatchKey &key)
+    // The bits of a 32-bit memory word that a texture of this format reads. The PS2 can keep a paletted texture in the top
+    // byte of a frame or depth buffer (T8H, T4HL, T4HH), where drawing 24-bit colour or depth never touches it.
+    static uint32_t textureReadBits(uint32_t psm)
+    {
+        switch (psm)
+        {
+        case GS_PSM_T8H: return 0xFF000000u;
+        case GS_PSM_T4HL: return 0x0F000000u;
+        case GS_PSM_T4HH: return 0xF0000000u;
+        case GS_PSM_CT24: case GS_PSM_Z24: return 0x00FFFFFFu;
+        default: return 0xFFFFFFFFu;
+        }
+    }
+
+    // scale > 1: the live target a texture is exactly (same base, width and layout), or null: then it is read from local
+    // memory at the PS2's size, as always. Full-screen effects and the copy to the displayed buffer keep the detail this
+    // way. Texel positions need no offset: this renderer samples at pixel centres, so a 1:1 copy maps target pixel to
+    // target pixel at every scale (PCSX2 samples at the GS's corners and needs its half-pixel offset settings instead).
+    RenderTarget *directSource(const GSTex0Reg &t, const GpuLod &lod, const RenderTarget *frame) const
+    {
+        if (scale <= 1u || !batchAllowsDirect || lod.levels > 1u || !isTargetPsm(t.psm))
+            return nullptr;
+        for (auto &rt : rts)
+        {
+            if (rt->depth || rt->fbp * 32u != t.tbp0 || rt->fbw != std::max<uint32_t>(t.tbw, 1u))
+                continue;
+            const bool sameLayout = t.psm == rt->psm || (rt->psm == GS_PSM_CT32 && t.psm == GS_PSM_CT24) ||
+                                    (rt->psm == GS_PSM_Z32 && t.psm == GS_PSM_Z24);
+            if (sameLayout && (rt->drawn || rt.get() == frame))
+                return rt.get();
+        }
+        return nullptr;
+    }
+
+    // Whether a sprite draws its texture at about its own size. Direct sampling is for those. A sprite that shrinks or
+    // enlarges a target is a step of GTA SA's bloom (0x518190: twice down by two, then up by four): on the large target its
+    // filter would reach over S times fewer screen pixels and the glow would shrink, so it reads the PS2-size copy and the
+    // glow stays as it is at scale 1 (PCSX2 has the "native scaling" setting for this, and sets it for this game).
+    static bool spriteKeepsSize(const GSDrawState &s, const GSVertex *vertices, uint32_t vertexCount)
+    {
+        if (vertexCount < 2u)
+            return true;
+        const GSVertex &a = vertices[0], &b = vertices[1];
+        float du, dv;
+        if (s.prim.fst)
+        {
+            du = (static_cast<float>(b.u) - static_cast<float>(a.u)) / 16.0f;
+            dv = (static_cast<float>(b.v) - static_cast<float>(a.v)) / 16.0f;
+        }
+        else
+        {
+            du = (b.s / fabsQ(b.q) - a.s / fabsQ(a.q)) * static_cast<float>(s.textureWidth);
+            dv = (b.t / fabsQ(b.q) - a.t / fabsQ(a.q)) * static_cast<float>(s.textureHeight);
+        }
+        auto near1 = [](float texels, float pixels)
+        {
+            texels = std::fabs(texels);
+            pixels = std::fabs(pixels);
+            return texels > 0.75f * pixels - 1.0f && texels < 1.34f * pixels + 1.0f;
+        };
+        return near1(du, b.x - a.x) && near1(dv, b.y - a.y);
+    }
+
+    // Texel coordinate at the edge `edge` of a filtered UV sprite read from a direct source. The GS reads texel position
+    // u0 at the first pixel and steps du/dx per pixel; the pixel's centre is half a pixel on. At scale 1 the renderer cuts
+    // UV to whole texels, which turns the half texel of GTA SA's colour filter (0x51A670, second pass: the frame again,
+    // filtered, half a texel off, for a slight softening) into a whole one; at a larger scale that is a visible second
+    // outline. So here the position is exact, and an offset of exactly half a texel becomes half a pixel of the source, the
+    // same softening one pixel wide at every scale (as PCSX2's RealignTargetTextureCoordinate does).
+    float directSpriteEdge(float edge, float x0, float x1, float u0, float u1) const
+    {
+        const float span = x1 - x0;
+        if (span == 0.0f)
+            return u0;
+        const float step = (u1 - u0) / span;
+        const float at = u0 + step * (edge - 0.5f - x0);
+        if (step == 1.0f)
+        {
+            const float offset = at - edge, whole = std::ceil(offset - 0.5f);
+            if (offset - whole == 0.5f)
+                return edge + whole + 0.5f / static_cast<float>(scale);
+        }
+        return at;
+    }
+
+    // scale > 1, a draw that samples the frame it draws to: it reads a copy (copyTex) taken before the primitive, as the
+    // PS2 reads what earlier primitives wrote. Copies only the texels the primitive can read, and only when the last copy
+    // does not hold them any more. True: a copy was recorded, so the primitive needs a draw of its own.
+    bool copyForFeedback(const GSDrawState &s, PrimClass prim, uint32_t first, uint32_t count)
+    {
+        const float texW = static_cast<float>(s.textureWidth), texH = static_cast<float>(s.textureHeight);
+        float minU = 1e30f, maxU = -1e30f, minV = 1e30f, maxV = -1e30f;
+        bool bounded = true;
+        for (uint32_t i = first; i < first + count; ++i)
+        {
+            const GpuVertex &v = verts[i];
+            float u = v.s, w = v.t; // sprites: texels already
+            if (prim != PrimClass::Sprite)
+            {
+                if (s.prim.fst)
+                {
+                    u /= 16.0f;
+                    w /= 16.0f;
+                }
+                else
+                {
+                    bounded = bounded && v.q > 0.0f;
+                    u = u / v.q * texW;
+                    w = w / v.q * texH;
+                }
+            }
+            bounded = bounded && std::fabs(u) < 4096.0f && std::fabs(w) < 4096.0f; // also false when not a number
+            minU = std::min(minU, u);
+            maxU = std::max(maxU, u);
+            minV = std::min(minV, w);
+            maxV = std::max(maxV, w);
+        }
+        auto axis = [bounded](float lo, float hi, uint32_t mode, int mn, int mx, int size, int &a, int &b)
+        {
+            a = 0;
+            b = mode == 2u ? mx : size - 1;
+            if (!bounded || mode == 3u || (mode == 0u && (lo < 0.0f || hi > static_cast<float>(size))))
+                return;
+            const int low = mode == 2u ? mn : 0, high = std::max(low, mode == 2u ? mx : size - 1);
+            a = std::clamp(static_cast<int>(std::floor(lo)) - 2, low, high); // two texels for filtering and rounding
+            b = std::clamp(static_cast<int>(std::ceil(hi)) + 2, low, high);
+        };
+        const uint64_t clamp = s.context.clamp;
+        Rect read;
+        axis(minU, maxU, static_cast<uint32_t>(clamp & 3u), static_cast<int>((clamp >> 4) & 0x3FFu), static_cast<int>((clamp >> 14) & 0x3FFu),
+             static_cast<int>(s.textureWidth), read.x0, read.x1);
+        axis(minV, maxV, static_cast<uint32_t>((clamp >> 2) & 3u), static_cast<int>((clamp >> 24) & 0x3FFu), static_cast<int>((clamp >> 34) & 0x3FFu),
+             static_cast<int>(s.textureHeight), read.y0, read.y1);
+        read.x1 = std::min(read.x1, static_cast<int>(batchFrame->width) - 1);
+        read.y1 = std::min(read.y1, static_cast<int>(batchFrame->rows) - 1);
+        if (read.empty())
+            return false;
+        const bool held = !batchCopied.empty() && read.x0 >= batchCopied.x0 && read.y0 >= batchCopied.y0 && read.x1 <= batchCopied.x1 &&
+                          read.y1 <= batchCopied.y1 && !read.intersects(batchDrawn);
+        if (held)
+            return false;
+        Op op;
+        op.kind = Op::Kind::RtCopy;
+        op.rt = batchFrame;
+        op.args[0] = static_cast<uint32_t>(read.x0);
+        op.args[1] = static_cast<uint32_t>(read.y0);
+        op.args[2] = static_cast<uint32_t>(read.x1 + 1);
+        op.args[3] = static_cast<uint32_t>(read.y1 + 1);
+        ops.push_back(std::move(op));
+        batchCopied = read;
+        batchDrawn = Rect{};
+        statDirectCopy.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // `drawnRows`: rows the primitive about to be drawn needs (see primitiveRows).
+    void setupBatch(const GSDrawState &s, PrimClass prim, const BatchKey &key, uint32_t drawnRows)
     {
         batchKey = key;
         batchValid = true;
@@ -1405,6 +1961,7 @@ struct GSGpuBackend::Impl
         batchFeedback = false;
         batchFeedbackDepth = false;
         batchFeedbackFrame = false;
+        batchDirect = nullptr;
         batchExact = false;
         batchFrame = nullptr;
         batchDepth = nullptr;
@@ -1446,7 +2003,9 @@ struct GSGpuBackend::Impl
             return;
         const uint32_t sx1 = std::min<uint32_t>(c.scissor.x1, width - 1u);
         const uint32_t sy1 = std::min<uint32_t>(c.scissor.y1, kRtHeight - 1u);
-        const uint32_t rows = sy1 + 1u;
+        const uint32_t rows = tightRows() ? std::min(sy1 + 1u, std::max(drawnRows, 1u)) : sy1 + 1u;
+        batchRows = rows;
+        batchFrameTexRows = batchDepthTexRows = Rect{};
 
         uploadCpuDirty();
         RenderTarget *frame = anyColor ? getTarget(c.frame.fbp, fbw, fpsm, false, rows, nullptr) : nullptr;
@@ -1464,6 +2023,16 @@ struct GSGpuBackend::Impl
         }
         if (!frame && !depth)
             return;
+        batchRows = std::min(frame ? frame->rows : kRtHeight, depth ? depth->rows : kRtHeight);
+        if (sy1 < batchRows)
+            batchRows = kRtHeight; // the scissor ends inside the targets: no primitive can reach further
+
+        batchFrameBits = !frame ? 0u : (is16(fpsm) ? 0xFFFFFFFFu : (cr ? 0xFFu : 0u) | (cg ? 0xFF00u : 0u) | (cb ? 0xFF0000u : 0u) | (ca ? 0xFF000000u : 0u));
+        batchDepthBits = !depth || !depthWrite ? 0u : (c.zbuf.psm == GS_PSM_Z24 ? 0x00FFFFFFu : 0xFFFFFFFFu);
+        // A target that shares pages with the texture but not bits needs no write-back: the texture cannot see its draws.
+        // PS2X_GS_GPU_BIT_OVERLAP=0: compare pages only, as before.
+        static const bool s_bits = []() { const char *e = std::getenv("PS2X_GS_GPU_BIT_OVERLAP"); return !(e && e[0] == '0'); }();
+        const uint32_t readBits = s_bits ? textureReadBits(c.tex0.psm) : 0xFFFFFFFFu;
 
         // Texture reads see everything drawn so far.
         if (s.prim.tme)
@@ -1475,17 +2044,22 @@ struct GSGpuBackend::Impl
             for (uint32_t level = 1u; level < lod.levels; ++level)
                 addRectPages(tp, t.psm, lod.tbp[level], std::max<uint32_t>(lod.tbw[level], 1u), 0u, 0u,
                              std::max<uint32_t>(s.textureWidth >> level, 1u) - 1u, std::max<uint32_t>(s.textureHeight >> level, 1u) - 1u);
+            batchDirect = directSource(t, lod, frame);
             for (auto &rt : rts)
             {
-                if ((rt->pages & tp).none())
+                if ((rt->pages & tp).none() || rt.get() == batchDirect) // a direct source needs no write-back
                     continue;
-                if (rt.get() == frame || rt.get() == depth)
-                    batchFeedback = true;
+                const Rect shared = tightRows() ? sharedRows(*rt, tp) : Rect{0, 0, 0, static_cast<int>(kRtHeight) - 1};
                 if (rt.get() == depth)
-                    batchFeedbackDepth = true;
+                    batchDepthTexRows = shared;
                 if (rt.get() == frame)
-                    batchFeedbackFrame = true;
-                recordFlush(rt.get());
+                    batchFrameTexRows = shared;
+                if (rt.get() == depth && (!s_bits || (batchDepthBits & readBits) != 0u))
+                    batchFeedback = batchFeedbackDepth = true;
+                if (rt.get() == frame && (!s_bits || (batchFrameBits & readBits) != 0u))
+                    batchFeedback = batchFeedbackFrame = true;
+                if ((!s_bits || (rt->dirtyBits & readBits) != 0u) && drawnInRows(*rt, shared))
+                    recordFlush(rt.get());
             }
             uploadCpuDirty();
         }
@@ -1512,6 +2086,12 @@ struct GSGpuBackend::Impl
             p.p[6] = static_cast<uint32_t>((clamp >> 24) & 0x3FFu) | (static_cast<uint32_t>((clamp >> 34) & 0x3FFu) << 16u);
             p.p[8] = s.texa.ta0 | (s.texa.ta1 << 8u) | (s.texa.aem ? 0x10000u : 0u);
             p.p[9] = (clutSlot & 0xFFFFu) | ((t.cpsm & 0x3Fu) << 16u) | ((t.csm & 1u) << 22u) | ((t.csa & 0x1Fu) << 23u);
+            if (batchDirect)
+            {
+                flags |= 1u << 12u;
+                p.p[9] = batchDirect->rows | (batchDirect->fbw << 12u) | (is16(batchDirect->psm) ? 1u << 31u : 0u);
+                statDirect.fetch_add(1, std::memory_order_relaxed);
+            }
             const GpuLod lod = decodeGpuLod(c);
             if (lod.on)
             {
@@ -1544,6 +2124,13 @@ struct GSGpuBackend::Impl
         base.cb = cb && frame;
         base.ca = ca && frame;
         base.mode = prim == PrimClass::Line ? GL_LINES : (prim == PrimClass::Point ? GL_POINTS : GL_TRIANGLES);
+        if (batchDirect)
+        {
+            if (batchDirect == frame && !frame->copyTex)
+                frame->copyTex = newTexture(frame->kind(), frame->width, frame->texRows);
+            base.directTex = batchDirect == frame ? frame->copyTex : batchDirect->tex;
+            batchCopied = batchDrawn = Rect{};
+        }
         uint32_t ctl = fpsm & 0x3Fu;
         if ((c.fba & 1u) != 0u && fpsm != GS_PSM_CT24)
             ctl |= 1u << 8u;
@@ -1664,21 +2251,91 @@ struct GSGpuBackend::Impl
                (static_cast<uint32_t>(v.a) << 24u);
     }
 
-    void submit(const GSPrimitiveBatch &batch)
+    // PS2X_GS_GPU_STATS=1: every 5 s, which draws cause the per-primitive write-backs (texture against frame and depth).
+    void noteFeedback(const GSDrawState &s, PrimClass prim)
     {
-        if (!vram || batch.vertexCount == 0u)
+        static const bool on = std::getenv("PS2X_GS_GPU_STATS") != nullptr;
+        if (!on)
             return;
-        statPrims.fetch_add(1, std::memory_order_relaxed);
-        const GSDrawState &s = batch.state;
+        using Key = std::array<uint32_t, 12>;
+        static std::map<Key, uint64_t> counts; // render thread only
+        static auto last = std::chrono::steady_clock::now();
+        const GSContext &c = s.context;
+        ++counts[Key{c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, (uint32_t(s.textureWidth) << 16u) | s.textureHeight, c.frame.fbp, c.frame.fbw,
+                     c.frame.psm, c.frame.fbmsk, c.zbuf.zbp, c.zbuf.psm, (c.zbuf.zmask ? 1u : 0u) | (batchFeedbackFrame ? 2u : 0u) | (batchFeedbackDepth ? 4u : 0u),
+                     static_cast<uint32_t>(prim)}];
+        const auto now = std::chrono::steady_clock::now();
+        const double secs = std::chrono::duration<double>(now - last).count();
+        if (secs < 5.0)
+            return;
+        last = now;
+        std::vector<std::pair<uint64_t, Key>> top;
+        for (const auto &[key, n] : counts)
+            top.emplace_back(n, key);
+        std::sort(top.rbegin(), top.rend());
+        for (size_t i = 0; i < top.size() && i < 6u; ++i)
+        {
+            const Key &k = top[i].second;
+            std::fprintf(stderr,
+                         "[gs-gpu feedback] %.0f/s tex(bp=0x%x bw=%u psm=0x%x %ux%u) frame(bp=0x%x bw=%u psm=0x%x mask=0x%08x) z(bp=0x%x psm=0x%x zmask=%u) overlaps frame=%u depth=%u prim=%u\n",
+                         static_cast<double>(top[i].first) / secs, k[0], k[1], k[2], k[3] >> 16u, k[3] & 0xFFFFu, k[4] * 32u, k[5], k[6], k[7],
+                         k[8] * 32u, k[9], k[10] & 1u, (k[10] >> 1u) & 1u, (k[10] >> 2u) & 1u, k[11]);
+        }
+        counts.clear();
+    }
+
+    // Rows (from the top of the target) a primitive can touch, in whole steps of 64 so that targets grow rarely.
+    static uint32_t primitiveRows(const GSDrawState &s, PrimClass prim, const GSVertex *vertices, uint32_t vertexCount)
+    {
+        const float ofy = static_cast<float>(s.context.xyoffset.ofy >> 4);
+        float top = static_cast<float>(kRtHeight), bottom = 0.0f;
+        for (uint32_t i = 0; i < vertexCount && i < 3u; ++i)
+        {
+            const float y = vertices[i].y - ofy;
+            if (!(y < static_cast<float>(kRtHeight - 1u))) // also when not a number
+                return kRtHeight;
+            top = std::min(top, y);
+            bottom = std::max(bottom, y);
+        }
+        // Exact, no margin: a full-screen clear of 448 rows must not reach the memory behind them. A triangle's bottom edge
+        // is exclusive, as is a sprite's (at least one row high); a line or point covers the row it ends in.
+        const float last = prim == PrimClass::Triangle ? std::ceil(bottom)
+                           : prim == PrimClass::Sprite ? std::max(std::floor(bottom), std::floor(std::max(top, 0.0f)) + 1.0f)
+                                                       : std::floor(bottom) + 1.0f;
+        return std::min(kRtHeight, (std::max<uint32_t>(static_cast<uint32_t>(last), 1u) + 63u) & ~63u);
+    }
+
+    // newState: the first primitive of a command. The others have its state and find the batch set up for it, unless a
+    // kick ended that batch.
+    void submit(const GSDrawState &s, const GSVertex *v, uint32_t vertexCount, bool newState)
+    {
         const PrimClass prim = primClass(s.prim.type);
-        const BatchKey key = makeKey(s, prim, clutSlot);
-        if (!batchValid || std::memcmp(&key, &batchKey, sizeof(key)) != 0)
-            setupBatch(s, prim, key);
+        if (scale > 1u && s.prim.tme)
+        {
+            const bool allow = prim != PrimClass::Sprite || spriteKeepsSize(s, v, vertexCount);
+            if (allow != batchAllowsDirect)
+            {
+                batchAllowsDirect = allow;
+                batchValid = false;
+            }
+        }
+        if (newState || !batchValid)
+            submitKey = makeKey(s, prim, clutSlot);
+        const BatchKey &key = submitKey;
+        if (!batchValid || (newState && std::memcmp(&key, &batchKey, sizeof(key)) != 0))
+            setupBatch(s, prim, key, primitiveRows(s, prim, v, vertexCount));
+        else if (!batchSkip && batchRows < kRtHeight && primitiveRows(s, prim, v, vertexCount) > batchRows)
+            setupBatch(s, prim, key, primitiveRows(s, prim, v, vertexCount)); // reaches below the rows held: grow the targets first
         if (batchSkip)
             return;
-        if (batchFeedback && batchFrame && batchOpCount != 0 && !feedbackReadsOnlyClean(s, prim, batch))
+        // Only rows drawn since the last write-back matter, and only where the texture's pages are.
+        const bool textureTouched = batchFeedback && batchFrame && batchOpCount != 0 &&
+                                    ((batchFeedbackFrame && drawnInRows(*batchFrame, batchFrameTexRows)) ||
+                                     (batchFeedbackDepth && batchDepth && drawnInRows(*batchDepth, batchDepthTexRows)));
+        if (textureTouched && !feedbackReadsOnlyClean(s, prim, v, vertexCount))
         {
             statFeedbackFlush.fetch_add(1, std::memory_order_relaxed);
+            noteFeedback(s, prim);
             // The texture is the frame being drawn: each primitive samples what the previous ones wrote.
             // Only the targets the texture overlaps need their writes in VRAM before the next primitive samples it;
             // a write-back of the other target changes nothing this draw can see (each pass costs a compute
@@ -1694,7 +2351,7 @@ struct GSGpuBackend::Impl
         if (verts.size() > (4u << 20))
         {
             kick();
-            setupBatch(s, prim, key);
+            setupBatch(s, prim, key, primitiveRows(s, prim, v, vertexCount));
             if (batchSkip)
                 return;
         }
@@ -1703,12 +2360,11 @@ struct GSGpuBackend::Impl
         const GSContext &c = s.context;
         const float ofx = static_cast<float>(c.xyoffset.ofx >> 4);
         const float ofy = static_cast<float>(c.xyoffset.ofy >> 4);
-        const GSVertex *v = batch.vertices.data();
         switch (prim)
         {
         case PrimClass::Triangle:
         {
-            if (batch.vertexCount < 3u)
+            if (vertexCount < 3u)
                 return;
             for (int i = 0; i < 3; ++i)
             {
@@ -1723,7 +2379,7 @@ struct GSGpuBackend::Impl
         }
         case PrimClass::Sprite:
         {
-            if (batch.vertexCount < 2u)
+            if (vertexCount < 2u)
                 return;
             const int iofx = c.xyoffset.ofx >> 4, iofy = c.xyoffset.ofy >> 4;
             int x0 = static_cast<int>(v[0].x) - iofx, y0 = static_cast<int>(v[0].y) - iofy;
@@ -1743,6 +2399,16 @@ struct GSGpuBackend::Impl
                     v0 = static_cast<float>(v[0].v >> 4);
                     u1 = static_cast<float>(v[1].u >> 4);
                     v1 = static_cast<float>(v[1].v >> 4);
+                    if (batchDirect && s.linearFilter && v[0].x < v[1].x && v[0].y < v[1].y)
+                    {
+                        const float ax = v[0].x - ofx, bx = v[1].x - ofx, ay = v[0].y - ofy, by = v[1].y - ofy;
+                        const float au = static_cast<float>(v[0].u) / 16.0f, bu = static_cast<float>(v[1].u) / 16.0f;
+                        const float av = static_cast<float>(v[0].v) / 16.0f, bv = static_cast<float>(v[1].v) / 16.0f;
+                        u0 = directSpriteEdge(float(x0), ax, bx, au, bu);
+                        u1 = directSpriteEdge(float(x1), ax, bx, au, bu);
+                        v0 = directSpriteEdge(float(y0), ay, by, av, bv);
+                        v1 = directSpriteEdge(float(y1), ay, by, av, bv);
+                    }
                 }
                 else
                 {
@@ -1768,7 +2434,7 @@ struct GSGpuBackend::Impl
         }
         case PrimClass::Line:
         {
-            if (batch.vertexCount < 2u)
+            if (vertexCount < 2u)
                 return;
             for (int i = 0; i < 2; ++i)
             {
@@ -1838,6 +2504,12 @@ struct GSGpuBackend::Impl
                 batchExactRect.unite(box);
         }
 
+        if (batchDirect && batchDirect == batchFrame)
+        {
+            if (copyForFeedback(s, prim, first, count))
+                batchOpCount = 0;
+            batchDrawn.unite(box);
+        }
         if (batchOpCount != 0 && batchOpFirst + batchOpCount == ops.size())
         {
             for (uint32_t i = 0; i < batchOpCount; ++i)
@@ -1863,11 +2535,15 @@ struct GSGpuBackend::Impl
         {
             batchFrame->dirty = true;
             batchFrame->dirtyRect.unite(box);
+            batchFrame->dirtyBits |= batchFrameBits;
+            batchFrame->drawn = true;
+            batchFrame->serial = ++contentSerial;
         }
         if (batchDepth && (batchStates[0].depthWrite || (batchStateCount > 1 && batchStates[1].depthWrite)))
         {
             batchDepth->dirty = true;
             batchDepth->dirtyRect.unite(box);
+            batchDepth->dirtyBits |= batchDepthBits;
         }
     }
 
@@ -1937,10 +2613,11 @@ struct GSGpuBackend::Impl
         const uint32_t w = std::max<uint32_t>(command.trxreg.rrw, 1u), h = std::max<uint32_t>(command.trxreg.rrh, 1u);
         PageSet dst, srcPages;
         transferPages.reset();
+        const auto writtenPages = scale > 1u ? addRectPagesExact : addRectPages;
         switch (command.direction)
         {
         case 0u:
-            addRectPages(dst, b.dpsm, b.dbp, b.dbw, pos.dsax, pos.dsay, pos.dsax + w - 1u, pos.dsay + h - 1u);
+            writtenPages(dst, b.dpsm, b.dbp, b.dbw, pos.dsax, pos.dsay, pos.dsax + w - 1u, pos.dsay + h - 1u);
             prepareCpuWrite(dst);
             cpu->BeginTransfer(command);
             transferPages = dst;
@@ -1953,7 +2630,7 @@ struct GSGpuBackend::Impl
             break;
         case 2u:
             addRectPages(srcPages, b.spsm, b.sbp, b.sbw, pos.ssax, pos.ssay, pos.ssax + w - 1u, pos.ssay + h - 1u);
-            addRectPages(dst, b.dpsm, b.dbp, b.dbw, pos.dsax, pos.dsay, pos.dsax + w - 1u, pos.dsay + h - 1u);
+            writtenPages(dst, b.dpsm, b.dbp, b.dbw, pos.dsax, pos.dsay, pos.dsax + w - 1u, pos.dsay + h - 1u);
             syncToCpu(srcPages);
             prepareCpuWrite(dst);
             cpu->BeginTransfer(command);
@@ -1979,11 +2656,189 @@ struct GSGpuBackend::Impl
     {
         if (!vram)
             return;
+        if (shownPending != 0u)
+            pollShown();
+        if (scale > 1u && captureScaled(display, false))
+        {
+            statShownScaled.fetch_add(1, std::memory_order_relaxed);
+            takeScale();
+            return;
+        }
         syncColorTargets();
+        {
+            std::lock_guard<std::mutex> lock(captureMutex);
+            capturedVram.assign(vram, vram + vramSize);
+            capturedDisplay = display;
+            hasCapture = true;
+            shownIndex = -1;
+            shownSeq = ++captureSeq;
+        }
+        shownKey = {};
+        statShownNative.fetch_add(1, std::memory_order_relaxed);
+        takeScale();
+    }
+
+    // The live target a circuit shows, or null when the picture is not (wholly) in one: uploaded frames such as movies.
+    const RenderTarget *shownTarget(const Circuit &c, bool lineDouble) const
+    {
+        if (c.psm != GS_PSM_CT32 && c.psm != GS_PSM_CT24 && c.psm != GS_PSM_CT16 && c.psm != GS_PSM_CT16S)
+            return nullptr;
+        const uint32_t cls = c.psm == GS_PSM_CT24 ? static_cast<uint32_t>(GS_PSM_CT32) : c.psm;
+        const uint32_t rows = lineDouble ? (c.h + 1u) / 2u : c.h;
+        for (auto &rt : rts)
+            if (!rt->depth && rt->drawn && rt->fbp == c.fbp && rt->fbw == c.fbw && rt->psm == cls && c.x + c.w <= rt->width && c.y + rows <= rt->rows)
+                return rt.get();
+        return nullptr;
+    }
+
+    // Presentation at the drawing resolution. False: the displayed buffers are not live targets, or the display setup is
+    // one this path does not cover; the caller then captures local memory, and the frame has the PS2's size.
+    bool captureScaled(const GSPresentationRequest &display, bool always)
+    {
+        const bool lineDouble = (display.smode2 & 3u) == 3u; // interlaced, frame mode: every line is shown twice
+        const Circuit c1 = decodeCircuit((display.pmode & 1u) != 0u, display.dispfb1, display.display1, lineDouble);
+        const Circuit c2 = decodeCircuit((display.pmode & 2u) != 0u, display.dispfb2, display.display2, lineDouble);
+        if (!c1.on && !c2.on)
+            return false;
+        // The CPU presenter shows a draw buffer in place of page 0 until that page has had a picture (boot). It has to see
+        // that picture, or it would do so later, during a fade.
+        if (!always && !pictureSeen.load(std::memory_order_relaxed) && ((c1.on && c1.fbp == 0u) || (c2.on && c2.fbp == 0u)))
+            return false;
+        const RenderTarget *t1 = c1.on ? shownTarget(c1, lineDouble) : nullptr;
+        const RenderTarget *t2 = c2.on ? shownTarget(c2, lineDouble) : nullptr;
+        if ((c1.on && !t1) || (c2.on && !t2))
+            return false;
+        const ShownKey key{display.pmode, display.smode2, display.dispfb1, display.display1, display.dispfb2, display.display2, display.bgcolor,
+                           t1 ? t1->serial : 0u, t2 ? t2->serial : 0u, 1u};
+        if (key == shownKey)
+            return true; // the newest frame shows exactly this
+
+        kick();
+        const uint32_t w = std::max(c1.on ? c1.w : 0u, c2.on ? c2.w : 0u), h = std::max(c1.on ? c1.h : 0u, c2.on ? c2.h : 0u);
+        const uint32_t pw = w * scale, ph = h * scale;
+        ShownFrame *frame = nullptr;
+        for (int attempt = 0; attempt < 2 && !frame; ++attempt)
+        {
+            {
+                std::lock_guard<std::mutex> lock(captureMutex);
+                for (size_t i = 0; i < shownFrames.size() && !frame; ++i)
+                    if (!shownFrames[i].fence && shownFrames[i].readers == 0 && static_cast<int>(i) != shownIndex)
+                        frame = &shownFrames[i];
+            }
+            if (!frame)
+            {
+                // The GPU is several frames behind: wait for the oldest.
+                ShownFrame *oldest = nullptr;
+                for (ShownFrame &f : shownFrames)
+                    if (f.fence && (!oldest || f.seq < oldest->seq))
+                        oldest = &f;
+                if (oldest)
+                    p_glClientWaitSync(oldest->fence, kGL_SYNC_FLUSH_COMMANDS_BIT, 200000000ull);
+                pollShown();
+            }
+        }
+        if (!frame)
+            return true; // skip this one, the frame before stays on screen
+        const size_t bytes = size_t(pw) * ph * 4u;
+        if (frame->bytes < bytes)
+        {
+            if (frame->buffer)
+                p_glDeleteBuffers(1, &frame->buffer);
+            p_glCreateBuffers(1, &frame->buffer);
+            p_glNamedBufferStorage(frame->buffer, static_cast<GLsizeiptr>(bytes), nullptr, kGL_MAP_READ_PERSISTENT_COHERENT | kGL_CLIENT_STORAGE_BIT);
+            frame->pixels = static_cast<const uint8_t *>(p_glMapNamedBufferRange(frame->buffer, 0, static_cast<GLsizeiptr>(bytes), kGL_MAP_READ_PERSISTENT_COHERENT));
+            frame->bytes = frame->pixels ? bytes : 0u;
+            if (!frame->pixels)
+                return false;
+        }
+        if (shownTexW != pw || shownTexH != ph)
+        {
+            if (shownFbo)
+                p_glDeleteFramebuffers(1, &shownFbo);
+            if (shownTex)
+                glDeleteTextures(1, &shownTex);
+            p_glCreateTextures(GL_TEXTURE_2D, 1, &shownTex);
+            p_glTextureStorage2D(shownTex, 1, kGL_RGBA8, static_cast<GLsizei>(pw), static_cast<GLsizei>(ph));
+            p_glCreateFramebuffers(1, &shownFbo);
+            p_glNamedFramebufferTexture(shownFbo, kGL_COLOR_ATTACHMENT0, shownTex, 0);
+            shownTexW = pw;
+            shownTexH = ph;
+        }
+        p_glUseProgram(progPresent);
+        auto format = [](const Circuit &c) { return !c.on ? 0u : (is16(c.psm) ? 3u : (c.psm == GS_PSM_CT24 ? 2u : 1u)); };
+        p_glUniform4ui(p_glGetUniformLocation(progPresent, "uC1"), c1.x, c1.y, format(c1), lineDouble ? 1u : 0u);
+        p_glUniform4ui(p_glGetUniformLocation(progPresent, "uC2"), c2.x, c2.y, format(c2), lineDouble ? 1u : 0u);
+        p_glUniform2ui(p_glGetUniformLocation(progPresent, "uS1"), c1.w, c1.h);
+        p_glUniform2ui(p_glGetUniformLocation(progPresent, "uS2"), c2.w, c2.h);
+        p_glUniform4ui(p_glGetUniformLocation(progPresent, "uMerge"), c1.on && c2.on ? 1u : 0u, static_cast<uint32_t>((display.pmode >> 5) & 1u),
+                       static_cast<uint32_t>((display.pmode >> 8) & 0xFFu), static_cast<uint32_t>((display.pmode >> 7) & 1u));
+        p_glUniform1ui(p_glGetUniformLocation(progPresent, "uBack"), static_cast<uint32_t>(display.bgcolor & 0xFFFFFFu));
+        p_glBindTextureUnit(0, t1 ? t1->tex : 0u);
+        p_glBindTextureUnit(1, t2 ? t2->tex : 0u);
+        p_glBindFramebuffer(kGL_FRAMEBUFFER, shownFbo);
+        glViewport(0, 0, static_cast<GLsizei>(pw), static_cast<GLsizei>(ph));
+        glScissor(0, 0, static_cast<GLsizei>(pw), static_cast<GLsizei>(ph));
+        glDisable(GL_BLEND);
+        glDisable(GL_DEPTH_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        p_glBindBuffer(kGL_PIXEL_PACK_BUFFER, frame->buffer);
+        glReadPixels(0, 0, static_cast<GLsizei>(pw), static_cast<GLsizei>(ph), GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        p_glBindBuffer(kGL_PIXEL_PACK_BUFFER, 0);
+        frame->fence = p_glFenceSync(kGL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
+        stateKnown = false; // set up again by the next kick
+        curProgram = 0;
+        frame->seq = ++captureSeq;
+        frame->w = pw;
+        frame->h = ph;
+        frame->fbp = c1.on ? c1.fbp : c2.fbp;
+        ++shownPending;
+        shownKey = key;
+        return true;
+    }
+
+    // Hands frames whose read-back has finished to Present.
+    void pollShown()
+    {
+        for (size_t i = 0; shownPending != 0u && i < shownFrames.size(); ++i)
+        {
+            ShownFrame &f = shownFrames[i];
+            if (!f.fence || p_glClientWaitSync(f.fence, 0, 0) == kGL_TIMEOUT_EXPIRED)
+                continue;
+            p_glDeleteSync(f.fence);
+            --shownPending;
+            std::lock_guard<std::mutex> lock(captureMutex);
+            f.fence = nullptr;
+            if (f.seq > shownSeq)
+            {
+                shownIndex = static_cast<int>(i);
+                shownSeq = f.seq;
+                hasCapture = true;
+            }
+        }
+    }
+
+    // The frame Present shows, when it is one at the drawing resolution. Copies outside the lock.
+    bool copyShown(PresentationFrame &out)
+    {
+        ShownFrame *f = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(captureMutex);
+            if (shownIndex < 0)
+                return false;
+            f = &shownFrames[static_cast<size_t>(shownIndex)];
+            ++f->readers;
+        }
+        out.pixels.assign(f->pixels, f->pixels + size_t(f->w) * f->h * 4u); // rows of `width` pixels
+        out.width = f->w;
+        out.height = f->h;
+        out.displayFbp = out.sourceFbp = f->fbp;
+        out.usedPreferred = false;
         std::lock_guard<std::mutex> lock(captureMutex);
-        capturedVram.assign(vram, vram + vramSize);
-        capturedDisplay = display;
-        hasCapture = true;
+        --f->readers;
+        return true;
     }
 
     // ---------------------------------------------------------------- execution of recorded work
@@ -1996,13 +2851,14 @@ struct GSGpuBackend::Impl
         }
         if (!stateKnown || cur.width != s.width)
         {
-            glViewport(0, 0, static_cast<GLsizei>(s.width), static_cast<GLsizei>(kRtHeight));
+            glViewport(0, 0, static_cast<GLsizei>(s.width * scale), static_cast<GLsizei>(kRtHeight * scale));
             p_glUniform2f(uDrawScale, 2.0f / static_cast<float>(s.width), 2.0f / static_cast<float>(kRtHeight));
             cur.width = s.width;
         }
         if (!stateKnown || cur.sx != s.sx || cur.sy != s.sy || cur.sw != s.sw || cur.sh != s.sh)
         {
-            glScissor(s.sx, s.sy, s.sw, s.sh);
+            const int k = static_cast<int>(scale);
+            glScissor(s.sx * k, s.sy * k, s.sw * k, s.sh * k);
             cur.sx = s.sx;
             cur.sy = s.sy;
             cur.sw = s.sw;
@@ -2054,6 +2910,11 @@ struct GSGpuBackend::Impl
         {
             p_glBindTextureUnit(1, s.readTex);
             cur.readTex = s.readTex;
+        }
+        if (scale > 1u && (!stateKnown || cur.directTex != s.directTex))
+        {
+            p_glBindTextureUnit(2, s.directTex);
+            cur.directTex = s.directTex;
         }
         if (!stateKnown || cur.pass != s.pass)
         {
@@ -2146,9 +3007,9 @@ struct GSGpuBackend::Impl
                 useProgram(progLoad);
                 const GLuint fbo = rt->depth ? framebuffer(0u, rt->tex) : framebuffer(rt->tex, 0u);
                 p_glBindFramebuffer(kGL_FRAMEBUFFER, fbo);
-                glViewport(0, 0, static_cast<GLsizei>(rt->width), static_cast<GLsizei>(kRtHeight));
+                glViewport(0, 0, static_cast<GLsizei>(rt->width * scale), static_cast<GLsizei>(kRtHeight * scale));
                 glEnable(GL_SCISSOR_TEST);
-                glScissor(0, static_cast<GLint>(op.y0), static_cast<GLsizei>(rt->width), static_cast<GLsizei>(op.y1 - op.y0));
+                glScissor(0, static_cast<GLint>(op.y0 * scale), static_cast<GLsizei>(rt->width * scale), static_cast<GLsizei>((op.y1 - op.y0) * scale));
                 glDisable(GL_BLEND);
                 glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
                 if (rt->depth)
@@ -2163,6 +3024,13 @@ struct GSGpuBackend::Impl
                 glDrawArrays(GL_TRIANGLES, 0, 3);
                 p_glMemoryBarrier(kGL_ALL_BARRIER_BITS);
                 stateKnown = false;
+                break;
+            }
+            case Op::Kind::RtCopy:
+            {
+                const GLint x = static_cast<GLint>(op.args[0] * scale), y = static_cast<GLint>(op.args[1] * scale);
+                p_glCopyImageSubData(op.rt->tex, GL_TEXTURE_2D, 0, x, y, 0, op.rt->copyTex, GL_TEXTURE_2D, 0, x, y, 0,
+                                     static_cast<GLsizei>((op.args[2] - op.args[0]) * scale), static_cast<GLsizei>((op.args[3] - op.args[1]) * scale), 1);
                 break;
             }
             case Op::Kind::ClutLoad:
@@ -2255,10 +3123,7 @@ void GSGpuBackend::Reset()
 
 void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
-    Impl::Command command;
-    command.kind = Impl::Command::Kind::Submit;
-    command.batch = batch;
-    m_impl->enqueue(std::move(command));
+    m_impl->enqueuePrimitive(batch);
 }
 
 void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
@@ -2338,12 +3203,29 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
                          rate(cur.pagesUploaded, s_last.pagesUploaded), rate(cur.pagesDownloaded, s_last.pagesDownloaded),
                          rate(cur.unsupportedBlends, s_last.unsupportedBlends),
                          rate(m_impl->statFeedbackFlush.load(), s_lastFbFlush), rate(m_impl->statFeedbackSkip.load(), s_lastFbSkip));
+            if (g_ps2xGsScale.load(std::memory_order_relaxed) > 1)
+            {
+                static uint64_t s_lastDirect = 0, s_lastCopy = 0, s_lastScaled = 0, s_lastNative = 0;
+                const uint64_t direct = m_impl->statDirect.load(), copies = m_impl->statDirectCopy.load(),
+                               scaled = m_impl->statShownScaled.load(), native = m_impl->statShownNative.load();
+                std::fprintf(stderr, "[gs-gpu] resolution x%d per s: frames shown at it=%.1f at PS2 size=%.1f direct_batches=%.0f feedback_copies=%.0f\n",
+                             g_ps2xGsScale.load(std::memory_order_relaxed), rate(scaled, s_lastScaled), rate(native, s_lastNative),
+                             rate(direct, s_lastDirect), rate(copies, s_lastCopy));
+                s_lastDirect = direct;
+                s_lastCopy = copies;
+                s_lastScaled = scaled;
+                s_lastNative = native;
+            }
             s_lastFbFlush = m_impl->statFeedbackFlush.load();
             s_lastFbSkip = m_impl->statFeedbackSkip.load();
             s_last = cur;
             s_lastTime = now;
         }
     }
+    // A frame at the drawing resolution: rows of `width` pixels, unlike the CPU presenter's rows of 640.
+    PresentationFrame scaledFrame;
+    if (m_impl->displayRegs && m_impl->copyShown(scaledFrame))
+        return scaledFrame;
     thread_local std::vector<uint8_t> snapshot;
     GSPresentationRequest shown = request;
     bool captured = false;
@@ -2366,7 +3248,15 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
     if (!captured)
     {
         std::vector<uint8_t> &out = snapshot; // the caller's thread_local, not the GL thread's
-        m_impl->runSync([impl = m_impl.get(), &out]() {
+        m_impl->runSync([impl = m_impl.get(), &out, &shown, &scaledFrame]() {
+            impl->takeScale();
+            if (impl->scale > 1u && impl->captureScaled(shown, true))
+            {
+                glFinish();
+                impl->pollShown();
+                if (impl->copyShown(scaledFrame))
+                    return;
+            }
             impl->syncColorTargets();
             if (impl->vram)
                 out.assign(impl->vram, impl->vram + impl->vramSize);
@@ -2374,11 +3264,24 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
                 out.clear();
         });
     }
+    if (scaledFrame)
+        return scaledFrame;
     if (snapshot.empty())
         return {};
     thread_local GSCpuBackend presenter;
     presenter.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
-    return presenter.Present(shown);
+    PresentationFrame frame = presenter.Present(shown);
+    if (g_ps2xGsScale.load(std::memory_order_relaxed) > 1 && frame && frame.displayFbp == 0u && frame.sourceFbp == 0u &&
+        !m_impl->pictureSeen.load(std::memory_order_relaxed))
+    {
+        for (size_t i = 0; i < frame.pixels.size(); i += 4u)
+            if (frame.pixels[i] != 0u || frame.pixels[i + 1u] != 0u || frame.pixels[i + 2u] != 0u)
+            {
+                m_impl->pictureSeen.store(true, std::memory_order_relaxed);
+                break;
+            }
+    }
+    return frame;
 }
 
 bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)

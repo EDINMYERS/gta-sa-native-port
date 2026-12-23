@@ -69,6 +69,18 @@ namespace ps2vif1async
     void enqueue(const void *owner, std::function<void()> job, uint64_t bytes, uint32_t fbrst);
     // Waits until every queued job of the owner finished. Cheap when idle; a no-op on the worker itself.
     void sync(const void *owner, Reason reason);
+    // For the EE's "is VIF1 / the GIF idle" status reads, which return no worker data. GTA SA asks once per game
+    // frame, before the PATH3 texture upload, and a full sync there made it wait for its own frame's 3D (218 ms per
+    // second in traffic). In lag mode with a poll depth of N > 0 this waits only until the work queued before the
+    // N-th last poll has reached the GS, so the picture stays at most N game frames behind; otherwise it is sync().
+    // Anything that reads real results (VU memory, GS registers, image read-back) still syncs by itself.
+    void syncPoll(const void *owner, Reason reason);
+    // True while syncPoll() may answer early (lag mode and PS2X_VU1_ASYNC_POLL_DEPTH > 0).
+    bool relaxedPolls();
+    // Replaces PS2X_VU1_ASYNC_POLL_DEPTH (0..4; -1: environment). For comparisons within one run and tests.
+    void setPollDepth(int polls);
+    // Statistics only: the register the calling thread is about to sync for (printed with the time it cost).
+    void noteSite(uint32_t address, bool write, uint32_t value);
     // PS2X_VU1_ASYNC=2, on the VIF1/VU1 stage: takes a GIF packet the arbiter releases (with the arbiter's
     // process function and PATH id) for the GS stage and returns true. Packets reach the GS stage in release
     // order, one batch per job. Elsewhere returns false and the caller processes the packet itself.
@@ -93,6 +105,12 @@ namespace ps2vif1async
     bool displayLag();
     // Busy time of the two stages since the last call (needs PS2X_VU1_ASYNC_STATS=1); for tools.
     void takeBusyNs(uint64_t &vifStageNs, uint64_t &gsStageNs);
+    // Lag mode: how long the picture trailed the game since the last call (part of the input delay), in ms.
+    void takePictureTrail(double &averageMs, double &maxMs);
+    // Since the start, never reset: for a caller that measures over its own windows.
+    void pictureTrailTotals(uint64_t &ns, uint64_t &count);
+    // How many VBlanks the picture may trail (1..8); replaces PS2X_VU1_ASYNC_LAG_DEPTH. For comparisons within one run.
+    void setLagDepth(int vblanks);
     void setVBlankLagOverride(int value); // tests: 1 lag, 0 drain, -1 environment
     // Display registers the GS backend should read (the shadow under lag, else real).
     const GSRegisters *displayRegisters(const void *owner, GSRegisters *real);
