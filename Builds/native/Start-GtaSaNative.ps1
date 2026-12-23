@@ -18,10 +18,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Exe        = (Join-Path $PSScriptRoot 'build\Release\gta_sa_native.exe'),
-    [string]$RunDir     = (Join-Path $PSScriptRoot '..\..\Runtime\run_2026-11-28'),
+    [string]$Exe        = '', # default build\Release\gta_sa_native.exe (set below: Windows PowerShell 5.1 started with -File has no $PSScriptRoot here)
+    [string]$RunDir     = '', # default ..\..\Runtime\run_2026-11-28
     [int]   $TimeoutSec = 0,
-    [string]$LogDir     = (Join-Path $PSScriptRoot '..\..\Logs'),
+    [string]$LogDir     = '', # default ..\..\Logs
     [switch]$GsSync,        # PS2X_GS_ASYNC=0: rasterize on the game thread (slower, simpler crash attribution)
     [switch]$GsStats,       # PS2X_GS_STATS=1: GS time breakdown every 5 s (noisy)
     [ValidateSet('gpu','cpu')][string]$GsBackend = 'gpu', # PS2X_GS_BACKEND: gpu = OpenGL renderer (default 12-10, gameplay 13-18 -> 30 vps; falls back to cpu if GL 4.5 fails)
@@ -29,16 +29,72 @@ param(
     [ValidateSet('0','1','2')][string]$Vu1Async = '2', # PS2X_VU1_ASYNC: 2 = VU1 stage + GS stage threads (default 12-09, ~+15%), 0 = off
     [switch]$TraceCalls,    # PS2X_TRACE_CALLS=1: per-function enter/exit trace to <RunDir>\ps2_log.txt (very slow, huge)
     [switch]$RenderDoc,     # run under RenderDoc (renderdoccmd capture); captures go to <LogDir>\rdoc. With PS2X_RDOC_CAPTURE_AT=sec,... frames are captured automatically
+    [switch]$NoMessageBox,  # portable folder: say problems in the console instead of a window (for tests)
     [switch]$Ps2Prompts     # keep PS2 pad buttons in prompts (default 12-12: 2005 PC wording with PC keys, TEXT\AMERICAN_PCKEYS.GXT)
 )
 
 Set-StrictMode -Version 2
+$here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $Exe)    { $Exe    = Join-Path $here 'build\Release\gta_sa_native.exe' }
+if (-not $RunDir) { $RunDir = Join-Path $here '..\..\Runtime\run_2026-11-28' }
+if (-not $LogDir) { $LogDir = Join-Path $here '..\..\Logs' }
 $ErrorActionPreference = 'Stop'
+
+# 12-23: the same script starts the portable folder that port\Make-Portable.ps1 makes: game-files.txt (names and sizes of
+# the files on the disc) next to the script marks it. There the exe lies next to the script, and the player's disc files,
+# settings.ini and Logs one folder up. Problems are said in a window: the console closes before a player can read it.
+$portable = Test-Path -LiteralPath (Join-Path $here 'game-files.txt') -PathType Leaf
+if ($portable) {
+    $root = Split-Path -Parent $here
+    if (-not $PSBoundParameters.ContainsKey('Exe'))    { $Exe    = Join-Path $here 'gta_sa_native.exe' }
+    if (-not $PSBoundParameters.ContainsKey('RunDir')) { $RunDir = Join-Path $root 'game' }
+    if (-not $PSBoundParameters.ContainsKey('LogDir')) { $LogDir = Join-Path $root 'Logs' }
+}
 
 $ElfName      = 'SLUS_209.46'
 $ExpectedHash = '84D4980A1253C5490EBBD039EF17384AF875DE75636A21F3451951093E8FC789'
 
+function Show-Player {
+    param([string]$Text, [string]$Icon = 'Error')
+    Write-Host "`n$Text`n"
+    if ($NoMessageBox) { return }
+    Add-Type -AssemblyName System.Windows.Forms
+    $front = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true } # else the box can open behind the game
+    [void][System.Windows.Forms.MessageBox]::Show($front, $Text, 'GTA San Andreas', 'OK', $Icon)
+    $front.Dispose()
+}
+trap {
+    if (-not $portable) { break } # as without a trap: the error goes to the console
+    Show-Player ("The game could not be started.`n`n" + $_.Exception.Message)
+    exit 0 # said already: the .cmd file only stops for problems this script could not say
+}
+
 # ---------------------------------------------------------------- checks
+if ($portable) {
+    Write-Host 'GTA San Andreas is starting. Keep this window open while you play; it closes by itself.'
+    $os = [Environment]::OSVersion.Version
+    if ($os.Major -lt 10 -or -not [Environment]::Is64BitOperatingSystem) { throw 'It needs 64-bit Windows 10 or 11.' }
+    # The exe reads paths as UTF-8, which Windows does from version 1903 on.
+    if ($os.Build -lt 18362 -and $root -match '[^\x20-\x7E]') {
+        throw "This version of Windows is too old for a folder name with special letters:`n$root`n`nMove the folder to a place with a plain name, for example C:\Games."
+    }
+    # Start-Process takes its paths as wildcards.
+    if ($root -match '[\[\]`]') { throw "The game cannot start from a folder with [ or ] in its name. Rename the folder or move it:`n$root" }
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+        throw "This file is missing:`n$Exe`n`nCopy the folder again. If the file disappears again, look in your virus scanner's quarantine."
+    }
+    $wrong = @(foreach ($line in [IO.File]::ReadAllLines((Join-Path $here 'game-files.txt'))) {
+        $size, $name = $line -split ' ', 2
+        $file = New-Object IO.FileInfo (Join-Path $RunDir $name)
+        if (-not $file.Exists) { "$name (missing)" } elseif ($file.Length -ne [long]$size) { "$name (wrong size)" }
+    })
+    if ($wrong.Count -gt 0) {
+        $shown = ($wrong | Select-Object -First 8) -join "`n"
+        if ($wrong.Count -gt 8) { $shown += "`n... and $($wrong.Count - 8) more" }
+        throw ("Files of the game are missing. Copy everything from your own PS2 disc of GTA San Andreas (USA, version 3.00, SLUS-20946) into this folder:`n" +
+            "$RunDir`n`nSo that SLUS_209.46 and the folders ANIM, AUDIO, DATA, MODELS, MOVIES, SYSTEM and TEXT are directly in it. README.txt says how.`n`n$shown")
+    }
+}
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
     Write-Error "Executable not found: $Exe (is the build finished?)"
     exit 2
@@ -58,6 +114,7 @@ if (-not (Test-Path -LiteralPath $ElfPath -PathType Leaf)) {
 Write-Host "Hashing $ElfPath ..."
 $actualHash = (Get-FileHash -LiteralPath $ElfPath -Algorithm SHA256).Hash.ToUpperInvariant()
 if ($actualHash -ne $ExpectedHash) {
+    if ($portable) { throw 'SLUS_209.46 in the game folder is from another version of the game, or damaged. Only the USA disc, version 3.00 (SLUS-20946), works.' }
     Write-Error "ELF SHA-256 mismatch.`n  expected $ExpectedHash`n  actual   $actualHash"
     exit 3
 }
@@ -65,6 +122,9 @@ Write-Host "ELF SHA-256 OK ($actualHash)"
 
 if (-not (Test-Path -LiteralPath $LogDir -PathType Container)) {
     New-Item -ItemType Directory -Path $LogDir | Out-Null
+    if ($portable) { # Radeon RX 6900 XT: twice 15 s, once per place of the exe; closed before the end, it starts over next time
+        Show-Player ("The first start on a PC takes longer, because the graphics driver prepares itself. The game window can stand still for up to a minute, or say 'Not responding'.`n`nPlease wait and do not close it.") 'Information'
+    }
 }
 $LogDir = (Resolve-Path -LiteralPath $LogDir).ProviderPath
 
@@ -100,18 +160,22 @@ if ($TraceCalls) { $envPlan['PS2X_TRACE_CALLS'] = '1' }
 if (-not [Environment]::GetEnvironmentVariable('PS2X_VU1_ASYNC', 'Process')) {   # an explicit env value (A/B runs) wins
     # 12-10: no PS2X_VU1_ASYNC_VBLANK=lag. With lag the boot/intro movies showed a pink screen (no display capture
     # without GS commands after a vblank); async=2 without lag shows them and is within ~5-10% of lag in gameplay.
-    if ($Vu1Async -ne '0') { $envPlan['PS2X_VU1_ASYNC'] = $Vu1Async; $envPlan['PS2X_VU1_ASYNC_VBLANK'] = $null }
+    if ($Vu1Async -ne '0') { $envPlan['PS2X_VU1_ASYNC'] = $Vu1Async }
 }
-if ($Vu1Async -ne '0' -and -not [Environment]::GetEnvironmentVariable('PS2X_VU1_ASYNC_VBLANK', 'Process')) {   # explicit env (A/B runs) wins
+if ($Vu1Async -ne '0') {
     # 12-13: EE and VU1/GS worker in parallel. lag + depth 4: the worker may trail up to 4 VBlanks (GTA draws one
     # frame per 2-5 VBlanks as one VIF1 job); PATH3 is queued on the worker and CSR reads (the game only reads the
     # FIELD bit) do not drain it. Soak route, movies on: gameplay 13.3 -> 21.8-23.5 game fps, frames >50 ms per 5 s
     # 60 -> 17-27, 0 errors. Movies: the glue turns lag (and with it PATH3/CSR) off while they play.
     # Off: PS2X_VU1_ASYNC_VBLANK=drain (any value other than lag).
-    $envPlan['PS2X_VU1_ASYNC_VBLANK']     = 'lag'
-    $envPlan['PS2X_VU1_ASYNC_LAG_DEPTH']  = '4'
-    $envPlan['PS2X_VU1_ASYNC_PATH3']      = '1'
-    $envPlan['PS2X_GS_CSR_NOSYNC']        = '1'
+    # 12-22: each explicit value wins on its own (A/B runs). Before, an explicit VBLANK was removed again above and the
+    # other three were left out, so such a run measured the slow mode.
+    # 12-23: depth 4 -> 2. The native vehicle code took the 3D thread from 85 % to 34 % in traffic, so waiting for it costs no
+    # speed any more: in one drive 4 = 25.3 fps, 12 ms behind; 2 = 26.4, 9 ms; 1 = 26.6, 6 ms.
+    $lagPlan = [ordered]@{ PS2X_VU1_ASYNC_VBLANK = 'lag'; PS2X_VU1_ASYNC_LAG_DEPTH = '2'; PS2X_VU1_ASYNC_PATH3 = '1'; PS2X_GS_CSR_NOSYNC = '1' }
+    foreach ($name in $lagPlan.Keys) {
+        if (-not [Environment]::GetEnvironmentVariable($name, 'Process')) { $envPlan[$name] = $lagPlan[$name] }
+    }
 }
 if (-not [Environment]::GetEnvironmentVariable('PS2X_VU1_HLE', 'Process')) {      # an explicit env value (A/B runs) wins
     # 12-12: native VU1 skin/ped pipeline (skinhle fd3706d, bit-exact on 3 captures). Movies-on bike route:
@@ -124,10 +188,20 @@ if (-not [Environment]::GetEnvironmentVariable('PS2X_VSYNC_CATCHUP', 'Process'))
     # speed (audio_rate 26.5k -> 38.7k), 0 errors, opening cutscene matches PCSX2. PS2X_VSYNC_CATCHUP=0 turns it off.
     $envPlan['PS2X_VSYNC_CATCHUP'] = '1'
 }
+if (-not [Environment]::GetEnvironmentVariable('PS2X_VBLANK_BACKLOG', 'Process')) { # an explicit env value (A/B runs) wins
+    # 12-22: up to 6 overdue VBlanks are delivered late instead of dropped (each dropped one was lost game time and sound).
+    # Driving: game speed 55 -> 60 of 60 at the same fps; opening cutscene 57 -> 60. PS2X_VBLANK_BACKLOG=0 turns it off.
+    $envPlan['PS2X_VBLANK_BACKLOG'] = '6'
+}
+if (-not [Environment]::GetEnvironmentVariable('PS2X_IOP_WAIT_REPAY', 'Process')) { # an explicit env value (A/B runs) wins
+    # 12-22: the sound processor gives back the time it ran ahead while the game waited for it. Without it sound ran 3 %
+    # fast (49,400 samples/s); with it 48,005 of 48,000. PS2X_IOP_WAIT_REPAY=0 turns it off.
+    $envPlan['PS2X_IOP_WAIT_REPAY'] = '1'
+}
 if ($GsThreads -gt 0) { $envPlan['PS2X_GS_THREADS'] = [string]$GsThreads }
 # 12-15: player settings, <RunDir>\settings.ini (key = value; '#' starts a comment). A template with the defaults is
 # written the first time. An explicit environment value (A/B and test runs) wins over the file.
-$settingsPath = Join-Path $RunDir 'settings.ini'
+$settingsPath = Join-Path $(if ($portable) { $root } else { $RunDir }) 'settings.ini'
 if (-not (Test-Path -LiteralPath $settingsPath)) {
     @'
 # GTA San Andreas native port: player settings. Remove the '#' in front of a line to use it.
@@ -135,7 +209,7 @@ if (-not (Test-Path -LiteralPath $settingsPath)) {
 # Mouse look speed (default 3.0).
 # MouseSensitivity = 3.0
 #
-# Invert the mouse's vertical axis: 1 = on, 0 = off (default 0). F3 also toggles it while playing.
+# Invert the mouse's vertical axis at every start: 1 = on, 0 = off. Unset: as you left it with F3 while playing.
 # InvertMouseY = 0
 #
 # 60 fps (the PCSX2 60 FPS patch, cutscenes included): 1 = on, 0 = off (default 0).
@@ -145,7 +219,7 @@ if (-not (Test-Path -LiteralPath $settingsPath)) {
 # Widescreen: 1 = always 16:9, 0 = always 4:3. Unset: follows the game's Display menu.
 # Widescreen = 1
 #
-# Start in borderless fullscreen: 1 = on, 0 = off (default 0). F11 switches while playing.
+# Start in borderless fullscreen: 1 = always, 0 = never. Unset: as you left it with F11 or in the Display menu.
 # Fullscreen = 0
 #
 # PC look (the PCSX2 community patches): 1 = on, 0 = off (default 0).
@@ -168,13 +242,15 @@ foreach ($key in $settingEnv.Keys) {
     if ($valid) { $envPlan[$name] = $v } else { Write-Warning "settings.ini: ignoring $key = $v" }
 }
 # 12-11: prompts with PC key names (2005 PC wording), built from the player's own PS2 + PC text by
-# Tools\gxt\New-PcKeysGxt.ps1. Generated here once if missing and the PC game is installed.
+# Tools\gxt\New-PcKeysGxt.ps1. Generated here if missing or older than that script (its key names changed) and the PC
+# game is installed.
 $pcKeysGxt = Join-Path $RunDir 'TEXT\AMERICAN_PCKEYS.GXT'
 $envPlan['PS2X_VFS_REDIRECT'] = $null
 if (-not $Ps2Prompts) {
-    $gen = Join-Path $PSScriptRoot '..\..\Tools\gxt\New-PcKeysGxt.ps1'
+    $gen = Join-Path $here $(if ($portable) { 'New-PcKeysGxt.ps1' } else { '..\..\Tools\gxt\New-PcKeysGxt.ps1' })
     $pcGxt = 'C:\Program Files (x86)\Rockstar Games\GTA San Andreas\text\american.gxt'
-    if (-not (Test-Path -LiteralPath $pcKeysGxt) -and (Test-Path -LiteralPath $gen) -and (Test-Path -LiteralPath $pcGxt)) {
+    if ((Test-Path -LiteralPath $gen) -and (Test-Path -LiteralPath $pcGxt) -and
+        (-not (Test-Path -LiteralPath $pcKeysGxt) -or (Get-Item -LiteralPath $pcKeysGxt).LastWriteTime -lt (Get-Item -LiteralPath $gen).LastWriteTime)) {
         & $gen -Ps2Gxt (Join-Path $RunDir 'TEXT\AMERICAN.GXT') -PcGxt $pcGxt -Out $pcKeysGxt | Write-Host
     }
     if (Test-Path -LiteralPath $pcKeysGxt) { $envPlan['PS2X_VFS_REDIRECT'] = 'TEXT/AMERICAN.GXT=TEXT/AMERICAN_PCKEYS.GXT' }
@@ -245,8 +321,17 @@ try {
         }
     }
 
+    # Without OpenGL 4.5 the runtime goes on with its CPU renderer and says so only in the log.
+    $watchSec = if ($TimeoutSec -gt 0) { [Math]::Min(20, $TimeoutSec) } else { 20 }
+    while ($portable -and $envPlan['PS2X_GS_BACKEND'] -eq 'gpu' -and $sw.Elapsed.TotalSeconds -lt $watchSec -and -not $proc.WaitForExit(1000)) {
+        if (-not (Select-String -LiteralPath $errLog -Pattern 'using the CPU backend' -SimpleMatch -Quiet)) { continue }
+        Show-Player ("This PC's graphics card or its driver has no OpenGL 4.5. The game runs, but the processor has to draw the picture, which is much slower.`n`n" +
+            'Install the newest driver from the maker of the graphics card (NVIDIA, AMD or Intel).') 'Warning'
+        break
+    }
+
     if ($TimeoutSec -gt 0) {
-        if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+        if (-not $proc.WaitForExit([Math]::Max(1, $TimeoutSec * 1000 - $sw.ElapsedMilliseconds))) {
             Write-Warning "Timeout of $TimeoutSec s reached - killing PID $($proc.Id)"
             if ($RenderDoc) {   # renderdoccmd waits on the game: stop the game it launched first
                 Get-CimInstance Win32_Process -Filter "ParentProcessId=$($proc.Id)" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -333,4 +418,15 @@ if ($pcs.Count -gt 0) {
 }
 Write-Host '============================================='
 
+if ($portable) {
+    if (-not $killed -and $exitCode -ne 0) {
+        $why = if ($exitCode -eq 0xC000001D) { 'The processor of this PC is too old: it lacks SSE4.1 instructions.' }
+               elseif ($exitCode -eq 0xC0000135) { "A DLL is missing next to gta_sa_native.exe. Copy the folder again." }
+               elseif ((Get-MatchCount -Files $logs -Pattern 'Failed to initialize graphic') -gt 0) {
+                   "Windows could not open an OpenGL 3.3 window. Install the newest driver from the maker of the graphics card (NVIDIA, AMD or Intel)."
+               } else { 'The game stopped because of an error.' }
+        Show-Player "$why`n`nCode: $exitText`nLog files: $LogDir"
+    }
+    exit 0
+}
 if ($null -ne $exitCode) { exit $exitCode } else { exit 1 }

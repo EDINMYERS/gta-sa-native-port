@@ -1,0 +1,111 @@
+SPU2: the exact interpolation table of the hardware. Apply in port/runtime.
+The table in the code was marked PROVISIONAL (a generated Gaussian). This is the documented formula; all
+512 values equal the published listing (psx-spx) and PCSX2's SPU2/interpolate_table.h.
+Rebuilds: ps2xIOP only (iop_spu2.cpp, iop_memory.cpp, iop_emulator.cpp) and a link.
+Test: ps2_iop_spu2_tests, testGaussTable (fails on the old table).
+
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+index 35664a4..7dbbaf8 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+@@ -128,30 +128,38 @@ namespace ps2x::iop::detail
+ 
+     const std::array<int16_t, 512> &gaussTable()
+     {
+-        // PROVISIONAL VALUES. The hardware table is a fixed 512-entry ROM constant, published in public
+-        // hardware documentation (psx-spx, "SPU Interpolation"; the SPU2 keeps the PS1 table). No
+-        // offline copy of that listing was available for this change, so the values below are generated
+-        // from a sampled Gaussian kernel with the hardware's layout and scale: entry k is the weight of
+-        // a tap (511.5 - k) / 256 samples from the interpolation point, rising monotonically to the peak
+-        // at 0x1FF, scaled so the four weights of a fraction sum to about 0x7F80 (just under unity, as on
+-        // hardware). The indexing and fixed-point maths in gaussInterpolate are the hardware's; replacing
+-        // this body with the 512 published values makes the interpolation bit-exact.
++        // The hardware table is a fixed 512-entry ROM constant. It is generated here from the closed form
++        // that public emulator documentation gives for it (a sinc under a three-term cosine window, then
++        // every group of four weights corrected so that it sums to 0x7F80); all 512 results equal the
++        // published listing (psx-spx, "SPU Interpolation") and PCSX2's table (SPU2/interpolate_table.h).
+         static const std::array<int16_t, 512> table = []
+         {
+-            constexpr double kSigma = 0.565; // kernel width in samples
++            constexpr double kPi = 3.14159265358979323846;
+             std::array<double, 512> raw{};
+-            for (int k = 0; k < 512; ++k)
++            double total = 0.0;
++            for (uint32_t n = 0; n < 512u; ++n)
+             {
+-                const double d = (511.5 - k) / 256.0;
+-                raw[k] = std::exp(-(d * d) / (2.0 * kSigma * kSigma));
++                const double k = 0.5 + n;
++                const double sinc = std::sin(kPi * k * 2.048 / 1024.0);
++                const double window = (std::cos(kPi * k * 2.0 / 1023.0) - 1.0) * 0.5 +
++                                      (std::cos(kPi * k * 4.0 / 1023.0) - 1.0) * 0.08 + 1.0;
++                raw[511u - n] = sinc * window / k;
++                total += raw[511u - n];
+             }
+-            double total = 0.0;
+-            for (int i = 0; i < 256; ++i)
+-                total += raw[0xFF - i] + raw[0x1FF - i] + raw[0x100 + i] + raw[i];
+-            const double scale = 0x7F80 * 256.0 / total;
++            const double scale = 0x7F80 * 128.0 / total;
++            for (double &weight : raw)
++                weight *= scale;
++
+             std::array<int16_t, 512> out{};
+-            for (int k = 0; k < 512; ++k)
+-                out[k] = static_cast<int16_t>(std::lround(raw[k] * scale));
++            for (uint32_t phase = 0; phase < 128u; ++phase)
++            {
++                const uint32_t taps[4] = {phase, phase + 256u, 511u - phase, 255u - phase};
++                double excess = -static_cast<double>(0x7F80);
++                for (const uint32_t tap : taps)
++                    excess += raw[tap];
++                for (const uint32_t tap : taps)
++                    out[tap] = static_cast<int16_t>(std::lrint(raw[tap] - excess / 4.0));
++            }
+             return out;
+         }();
+         return table;
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.h b/ps2xIOP/src/emulator/core/iop_spu2.h
+index e9bfecd..0db5278 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.h
++++ b/ps2xIOP/src/emulator/core/iop_spu2.h
+@@ -44,7 +44,7 @@ namespace ps2x::iop::detail
+ 
+     // 4-tap Gaussian interpolation table (512 entries), indexed the way the hardware indexes it: with
+     // i = pitch counter bits 4-11, the taps weigh oldest/older/old/new by [0xFF - i], [0x1FF - i],
+-    // [0x100 + i] and [i]. See iop_spu2.cpp for where the values come from.
++    // [0x100 + i] and [i]. The values are the hardware ROM constants.
+     [[nodiscard]] const std::array<int16_t, 512> &gaussTable();
+     // One interpolated sample; `counter` is the voice pitch counter (12-bit fraction, bits 4-11 used).
+     // Each tap is (weight * sample) >> 15 before summing, as on hardware; the sum is clamped to 16 bits.
+diff --git a/ps2xIOP/tests/iop_spu2_tests.cpp b/ps2xIOP/tests/iop_spu2_tests.cpp
+index a500a53..0bebf7c 100644
+--- a/ps2xIOP/tests/iop_spu2_tests.cpp
++++ b/ps2xIOP/tests/iop_spu2_tests.cpp
+@@ -504,15 +504,23 @@ namespace
+     bool testGaussTable()
+     {
+         const std::array<int16_t, 512> &g = gaussTable();
+-        for (uint32_t k = 1; k < 512u; ++k)
++        // Published hardware values (psx-spx "SPU Interpolation", PCSX2 SPU2/interpolate_table.h). The
++        // first entries are slightly negative, and the peak is 0x59B3.
++        const struct
+         {
+-            if (!expect(g[k] >= g[k - 1u], "the Gaussian table rises monotonically to its peak at 0x1FF"))
++            uint32_t index;
++            int32_t value;
++        } published[] = {{0u, -0x0001}, {16u, 0x0000}, {64u, 0x0027}, {100u, 0x00B3}, {128u, 0x01A8}, {200u, 0x0813},
++                         {255u, 0x12C7}, {256u, 0x1307}, {300u, 0x1FD6}, {384u, 0x3E4C}, {448u, 0x520C}, {511u, 0x59B3}};
++        for (const auto &entry : published)
++        {
++            if (!expect(g[entry.index] == entry.value, "the Gaussian table holds the hardware's published values"))
+                 return false;
+         }
+         for (uint32_t i = 0; i < 256u; ++i)
+         {
+             const int32_t sum = g[0xFFu - i] + g[0x1FFu - i] + g[0x100u + i] + g[i];
+-            if (!expect(sum >= 0x7E00 && sum <= 0x8100, "the four weights of every fraction should sum to about unity"))
++            if (!expect(sum >= 0x7F7F && sum <= 0x7F81, "the four weights of every fraction sum to 0x7F80 give or take rounding"))
+                 return false;
+             // Symmetry: fraction i on (a, b, c, d) equals fraction 0xFF - i on the reversed taps.
+             const uint32_t counter = i << 4u;

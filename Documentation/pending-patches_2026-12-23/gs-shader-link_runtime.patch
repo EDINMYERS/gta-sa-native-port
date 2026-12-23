@@ -1,0 +1,223 @@
+Short first start: the draw shader of the OpenGL GS backend links in 0.2 s instead of 17 s and more when the driver has no
+shader cache for it yet. Apply in port/runtime after gs-scale_runtime.patch. Rebuilds gs_gpu_backend.cpp (it includes
+gs_gpu_shaders.inl; the .cpp itself changes only in a comment) and the link.
+
+- Scale 1 samples the texture in a loop with one texel fetch. The old text had a call per mipmap level and texel, some 65
+  copies of the fetch for the driver's compiler. The arithmetic is the same, and so are pictures and local memory.
+- bitAddress (all programs) uses shifts in place of divisions by the page size, which are slow on a GPU. Same addresses; this
+  pays for the loop.
+- The text of every program changes, so each PC builds them once more at the next start (well under a second).
+
+--- a/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp
+@@ -909,8 +909,8 @@
+     }
+ 
+     // A shader body for one drawing resolution. At 1 the parts for larger ones ("#if RES > 1" ... "#else" ... "#endif") are
+-    // taken out here, not by the GLSL preprocessor, so the text stays byte for byte what it was before they existed and the
+-    // driver finds it in its shader cache: without the cache it needs 20 s and more to build kDrawFsBody (12-23).
++    // taken out here, not by the GLSL preprocessor, so a change to them leaves the text at 1, and with it the driver's shader
++    // cache, alone.
+     static std::string forScale(const std::string &body, uint32_t res)
+     {
+         if (res > 1u)
+--- a/ps2xRuntime/src/lib/gs/gs_gpu_shaders.inl
++++ b/ps2xRuntime/src/lib/gs/gs_gpu_shaders.inl
+@@ -49,18 +49,15 @@
+ {
+     return (psm == 27u || psm == 36u) ? 24u : (psm == 44u ? 28u : 0u);
+ }
+-const uint kPageW[8] = uint[8](64u, 64u, 64u, 64u, 64u, 64u, 128u, 128u);
+-const uint kPageH[8] = uint[8](32u, 32u, 64u, 64u, 64u, 64u, 64u, 128u);
+-const uint kSwzOff[8] = uint[8](0u, 2048u, 4096u, 8192u, 12288u, 16384u, 20480u, 28672u);
+-
+ uint bitAddress(uint psm, uint bp, uint bw, uint x, uint y)
+ {
++    // Page sizes are powers of two (64 x 32, 64 x 64, 128 x 64, 128 x 128): shifts, since a GPU divides slowly.
+     uint l = layoutOf(psm);
+-    uint pw = kPageW[l];
+-    uint ph = kPageH[l];
+-    uint ppp = pw * ph;
+-    uint page = bp / 32u + (y / ph) * ((bw * 64u) / pw) + x / pw;
+-    uint pix = page * ppp + (bp % 32u) * (ppp / 32u) + swz[kSwzOff[l] + (y % ph) * pw + (x % pw)];
++    uint sx = l >= 6u ? 7u : 6u;
++    uint sy = l < 2u ? 5u : (l == 7u ? 7u : 6u);
++    uint swzOff = l < 2u ? l * 2048u : (l == 7u ? 28672u : (l - 1u) * 4096u);
++    uint page = (bp >> 5u) + (y >> sy) * ((bw << 6u) >> sx) + (x >> sx);
++    uint pix = (page << (sx + sy)) + ((bp & 31u) << (sx + sy - 5u)) + swz[swzOff + ((y & ((1u << sy) - 1u)) << sx) + (x & ((1u << sx) - 1u))];
+     return pix * unpackedBits(psm) + bitOffsetOf(psm);
+ }
+ uint readPixel(uint psm, uint bp, uint bw, uint x, uint y)
+@@ -215,7 +212,7 @@
+     return w * RES + fr;
+ }
+ // sampleTexture and sampleTextureLod in one, for RES > 1: the same LOD rules and filter, but as a loop with a single texel
+-// fetch. Written out per case as below, the driver's compiler needed minutes and gigabytes for it.
++// fetch (see sampleTexture).
+ // Direct source (p1.x bit 12): coordinates are its own pixels; pixels outside it come from local memory.
+ uvec4 sampleScaled(vec2 tc, float q, Params P)
+ {
+@@ -294,82 +291,84 @@
+     return uvec4(result);
+ }
+ #else
+-// One level: base pointer bp, buffer width bw, size W x H, REGION_CLAMP bounds shifted by the level.
+-uvec4 sampleLevel(vec2 tc, Params P, uint bp, uint bw, int W, int H, uint lvl, bool linear)
+-{
+-    uint f = P.p1.x;
+-    uint wrapU = f & 3u;
+-    uint wrapV = (f >> 2u) & 3u;
+-    uint minU = (P.p1.y & 0xFFFFu) >> lvl, maxU = (P.p1.y >> 16u) >> lvl;
+-    uint minV = (P.p1.z & 0xFFFFu) >> lvl, maxV = (P.p1.z >> 16u) >> lvl;
+-    if (!linear)
+-        return fetchTexelAt(bp, bw, wrapCoord(int(tc.x), W, wrapU, minU, maxU), wrapCoord(int(tc.y), H, wrapV, minV, maxV), P);
+-    vec2 s = tc - 0.5;
+-    vec2 c0 = floor(s);
+-    vec2 fr = s - c0;
+-    int u0 = wrapCoord(int(c0.x), W, wrapU, minU, maxU);
+-    int u1 = wrapCoord(int(c0.x) + 1, W, wrapU, minU, maxU);
+-    int v0 = wrapCoord(int(c0.y), H, wrapV, minV, maxV);
+-    int v1 = wrapCoord(int(c0.y) + 1, H, wrapV, minV, maxV);
+-    vec4 t00 = vec4(fetchTexelAt(bp, bw, u0, v0, P));
+-    vec4 t10 = vec4(fetchTexelAt(bp, bw, u1, v0, P));
+-    vec4 t01 = vec4(fetchTexelAt(bp, bw, u0, v1, P));
+-    vec4 t11 = vec4(fetchTexelAt(bp, bw, u1, v1, P));
+-    vec4 top = t00 + (t10 - t00) * fr.x;
+-    vec4 bottom = t01 + (t11 - t01) * fr.x;
+-    return uvec4(clamp(floor(top + (bottom - top) * fr.y + 0.5), 0.0, 255.0));
+-}
+-uvec4 sampleMip(vec2 tc, Params P, uint lvl, bool linear)
+-{
+-    int W = int(P.p0.w & 0xFFFFu);
+-    int H = int(P.p0.w >> 16u);
+-    if (lvl == 0u)
+-        return sampleLevel(tc, P, P.p0.x, P.p0.y, W, H, 0u, linear);
+-    uint packed = lvl == 1u ? P.p4.z : lvl == 2u ? P.p4.w : lvl == 3u ? P.p5.x : lvl == 4u ? P.p5.y : lvl == 5u ? P.p5.z : P.p5.w;
+-    uint bw = max((packed >> 14u) & 0x3Fu, 1u);
+-    float scale = 1.0 / float(1u << lvl);
+-    return sampleLevel(tc * scale, P, packed & 0x3FFFu, bw, max(W >> lvl, 1), max(H >> lvl, 1), lvl, linear);
+-}
+ // PS2 GS LOD: LOD = K (LCM 1), or K - log2(|Q|) * 2^L (LCM 0); <= 0 magnifies with MMAG, > 0 minifies with MMIN
+ // and, while mipmapping, picks levels (NEAREST rounds, LINEAR blends floor and floor + 1 by the fraction).
+-// Same rules as GSCpuBackend::TextureLod / SampleTextureLod.
+-uvec4 sampleTextureLod(vec2 tc, float q, Params P)
++// Same rules as GSCpuBackend::TextureLod / SampleTextureLod. Without LOD (p4.x bit 0 clear): level 0, filter from p1.x.
++// A loop with one texel fetch in the text. Written out for every level and texel there were some 65 copies of the fetch, and
++// without its cache the driver (AMD, 12-23) needed 17 s to link that, and 20 s and more again at the first draw with each new
++// blend state and target format.
++uvec4 sampleTexture(vec2 tc, float q, Params P)
+ {
++    uint f = P.p1.x;
+     uint lc = P.p4.x;
+-    bool lcm = ((lc >> 1u) & 1u) != 0u;
+-    uint maxLevel = (lc >> 2u) & 7u;
+-    bool mipLinear = ((lc >> 5u) & 1u) != 0u;
+-    bool magLinear = ((lc >> 6u) & 1u) != 0u;
+-    bool minLinear = ((lc >> 7u) & 1u) != 0u;
+-    float k = uintBitsToFloat(P.p4.y);
+-    float aq = abs(q) > 1.0e-8 ? abs(q) : 1.0;
+-    float lod = lcm ? k : k - log2(aq) * float(1u << ((lc >> 8u) & 3u));
+-    if (!(lod > 0.0))
+-        return sampleMip(tc, P, 0u, magLinear);
+-    if (maxLevel == 0u)
+-        return sampleMip(tc, P, 0u, minLinear);
+-    if (!mipLinear)
++    bool linear = ((f >> 4u) & 1u) != 0u;
++    uint lvl = 0u;
++    int weight = 0;
++    if ((lc & 1u) != 0u)
++    {
++        uint maxLevel = (lc >> 2u) & 7u;
++        float k = uintBitsToFloat(P.p4.y);
++        float aq = abs(q) > 1.0e-8 ? abs(q) : 1.0;
++        float lod = ((lc >> 1u) & 1u) != 0u ? k : k - log2(aq) * float(1u << ((lc >> 8u) & 3u));
++        bool minify = lod > 0.0;
++        linear = ((lc >> (minify ? 7u : 6u)) & 1u) != 0u;
++        if (minify && maxLevel != 0u)
++        {
++            bool blendLevels = ((lc >> 5u) & 1u) != 0u;
++            float level = blendLevels ? lod : floor(lod + 0.5);
++            lvl = level >= float(maxLevel) ? maxLevel : uint(level);
++            if (blendLevels && lvl < maxLevel)
++                weight = int((lod - float(lvl)) * 256.0);
++        }
++    }
++    uint wrapU = f & 3u, wrapV = (f >> 2u) & 3u;
++    int levels = weight > 0 ? 2 : 1;
++    int taps = linear ? 4 : 1;
++    ivec4 result = ivec4(0);
++    for (int i = 0; i < levels; ++i)
+     {
+-        float r = floor(lod + 0.5);
+-        return sampleMip(tc, P, r >= float(maxLevel) ? maxLevel : uint(r), minLinear);
++        // Level: base pointer, buffer width, size, REGION_CLAMP bounds shifted by the level.
++        uint l = lvl + uint(i);
++        uint bp = P.p0.x, bw = P.p0.y;
++        int W = int(P.p0.w & 0xFFFFu), H = int(P.p0.w >> 16u);
++        uint minU = P.p1.y & 0xFFFFu, maxU = P.p1.y >> 16u, minV = P.p1.z & 0xFFFFu, maxV = P.p1.z >> 16u;
++        vec2 at = tc;
++        if (l != 0u)
++        {
++            uint packed = l == 1u ? P.p4.z : l == 2u ? P.p4.w : l == 3u ? P.p5.x : l == 4u ? P.p5.y : l == 5u ? P.p5.z : P.p5.w;
++            bp = packed & 0x3FFFu;
++            bw = max((packed >> 14u) & 0x3Fu, 1u);
++            W = max(W >> l, 1);
++            H = max(H >> l, 1);
++            minU >>= l;
++            maxU >>= l;
++            minV >>= l;
++            maxV >>= l;
++            at = tc * (1.0 / float(1u << l));
++        }
++        vec2 s = at - 0.5;
++        vec2 c0 = floor(s);
++        vec2 fr = s - c0;
++        ivec2 c = linear ? ivec2(c0) : ivec2(at);
++        vec4 left = vec4(0.0), top = vec4(0.0);
++        for (int n = 0; n < taps; ++n) // left, right of the upper row, then of the lower one
++        {
++            vec4 t = vec4(fetchTexelAt(bp, bw, wrapCoord(c.x + (n & 1), W, wrapU, minU, maxU), wrapCoord(c.y + (n >> 1), H, wrapV, minV, maxV), P));
++            if ((n & 1) == 0)
++                left = t;
++            else
++            {
++                t = left + (t - left) * fr.x;
++                if (n == 1)
++                    top = t;
++                else
++                    left = clamp(floor(top + (t - top) * fr.y + 0.5), 0.0, 255.0);
++            }
++        }
++        ivec4 r = ivec4(left);
++        result = i == 0 ? r : (result + (((r - result) * weight) >> 8)) & 0xFF;
+     }
+-    if (lod >= float(maxLevel))
+-        return sampleMip(tc, P, maxLevel, minLinear);
+-    uint lvl = uint(lod);
+-    int weight = int((lod - float(lvl)) * 256.0);
+-    uvec4 c0 = sampleMip(tc, P, lvl, minLinear);
+-    if (weight <= 0)
+-        return c0;
+-    ivec4 a = ivec4(c0);
+-    ivec4 b = ivec4(sampleMip(tc, P, lvl + 1u, minLinear));
+-    return uvec4((a + (((b - a) * weight) >> 8)) & 0xFF);
+-}
+-uvec4 sampleTexture(vec2 tc, Params P)
+-{
+-    int W = int(P.p0.w & 0xFFFFu);
+-    int H = int(P.p0.w >> 16u);
+-    bool linear = ((P.p1.x >> 4u) & 1u) != 0u;
+-    return sampleLevel(tc, P, P.p0.x, P.p0.y, W, H, 0u, linear);
++    return uvec4(result);
+ }
+ #endif
+ )GLSL"
+@@ -421,7 +420,7 @@
+ #if RES > 1
+         uvec4 t = sampleScaled(tc, vTex.z, P);
+ #else
+-        uvec4 t = (P.p4.x & 1u) != 0u ? sampleTextureLod(tc, vTex.z, P) : sampleTexture(tc, P);
++        uvec4 t = sampleTexture(tc, vTex.z, P);
+ #endif
+         bool tcc = ((f >> 5u) & 1u) != 0u;
+         uint tfx = (f >> 6u) & 3u;

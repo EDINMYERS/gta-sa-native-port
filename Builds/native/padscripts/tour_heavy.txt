@@ -1,0 +1,8 @@
+# Busy places for speed tests (PS2X_GTA_TOUR=<this file>, format as in tour_stops.txt): the player stands there for 20 s with
+# people and traffic around. Read the [perf] lines between "going to" and "stop" of each place.
+# secs     x       y       z   head  hh mm  weather  name
+ 20   2416.0 -1651.4   12.5   270  12 00   1   Grove Street noon
+ 20   1502.9 -1309.9   13.2     0  23 00   8   Downtown Los Santos night rain
+ 20   1388.6  -928.8   33.2     0  17 00   0   Vinewood afternoon
+ 20  -1804.8   882.1   23.9     0  12 00   5   Downtown San Fierro noon
+ 20   2052.2  1305.2    9.6     0  22 00  11   Las Venturas Strip night

@@ -1,0 +1,28 @@
+Sound output: full level. Optional, a matter of taste: everything gets 3.25 dB louder. Apply in port/runtime.
+raylib's pan law plays a centred stream at 0.6875 of its level. Measured with raylib's own mixer and a null
+device: 0.5 in gave 0.3438 out; with this gain 0.5000. Full-scale samples still do not clip.
+Rebuilds: ps2_audio_stream.cpp and a link. Independent of the other sound patches.
+
+diff --git a/ps2xRuntime/src/lib/ps2_audio_stream.cpp b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
+index fc87e8d..1d21a3f 100644
+--- a/ps2xRuntime/src/lib/ps2_audio_stream.cpp
++++ b/ps2xRuntime/src/lib/ps2_audio_stream.cpp
+@@ -262,6 +262,10 @@ namespace
+         return shaping;
+     }
+ 
++    // raylib pans every stream; at the centre its pan law (0.5 * pan * (3 - pan * pan), pan = 0.5) plays both
++    // sides at 0.6875, 3.25 dB below the samples it is given. This undoes it: full scale in, full scale out.
++    constexpr float kStreamGain = 1.0f / 0.6875f;
++
+     // raylib audio callbacks carry no user pointer.
+     std::atomic<Spu2FrameRing *> g_activeRing{nullptr};
+ 
+@@ -326,6 +330,7 @@ struct Spu2AudioOutput::Impl
+         }
+         g_activeRing.store(&ring, std::memory_order_release);
+         SetAudioStreamCallback(stream, &fillHostAudio);
++        SetAudioStreamVolume(stream, kStreamGain);
+         PlayAudioStream(stream);
+         started = true;
+ #endif

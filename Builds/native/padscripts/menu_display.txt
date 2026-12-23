@@ -1,33 +1,38 @@
-# Display menu check (12-16): pause, walk the tab bar to Display (tab 8), open it, step down over the PC rows
-# (5 Legend, 6 Frame Limiter, 7 Mip Mapping, 8 Fullscreen, 9 Anti Aliasing) and flip Frame Limiter, Mip Mapping and Anti Aliasing; Fullscreen is skipped (it would resize the test window).
-# Use with PS2X_SCREENSHOT_EVERY=1. Clock starts when the game context is on foot.
+# Display and Advanced page check (12-23). The pause menu opens on Map; RIGHT/LEFT only cycle inside a row of tabs (game brief
+# map stats / controller audio gallery display), so Display is one RIGHT (Stats) and one DOWN.
+# Display rows: 0 Brightness 1 Subtitles 2 Radar Mode 3 HUD Mode 4 Legend 5 Advanced.
+# Advanced rows: 0 Frame Limiter 1 Widescreen 2 Mip Mapping 3 Anti Aliasing 4 Upscaling 5 Resolution 6 Fullscreen 7 Back.
+# Steps through every Resolution and puts it back to 1x, then Upscaling on and off. Fullscreen is not touched (test window).
+# Use with -ShotEvery 1 -Seconds 115: stopped earlier, the settings file keeps what was set last.
+# The clock starts when the player exists, which is already so in the opening cutscene: START does nothing there. So Cross
+# skips the cutscene and the menu opens at 22 s.
 # start dur  buttons
-2     0.15 START
-4     0.15 RIGHT
-5.5   0.15 RIGHT
-7     0.15 RIGHT
-8.5   0.15 RIGHT
-10    0.15 RIGHT
-11.5  0.15 RIGHT
-13    0.15 RIGHT
-15    0.15 CROSS        # open the page under the tab
-17    0.15 DOWN
-17.6  0.15 DOWN
-18.2  0.15 DOWN
-18.8  0.15 DOWN
-19.4  0.15 DOWN
-20    0.15 DOWN         # row 6 Frame Limiter
-22    0.15 CROSS        # Frame Limiter OFF (60 fps)
-24    0.15 DOWN         # row 7 Mip Mapping
-26    0.15 CROSS        # Mip Mapping OFF
-28    0.15 CROSS        # Mip Mapping ON
-30    0.15 DOWN         # row 8 Fullscreen (not pressed)
-31    0.15 DOWN         # row 9 Anti Aliasing
-33    0.15 CROSS        # Anti Aliasing ON
-36    0.15 CROSS        # Anti Aliasing OFF
-38    0.15 UP
-38.6  0.15 UP
-39.2  0.15 UP           # back on row 6
-41    0.15 CROSS        # Frame Limiter ON again
-43    0.15 TRIANGLE
-45    0.15 TRIANGLE
+5     0.3  CROSS        # skip the opening cutscene
+8     0.3  CROSS
+22    0.15 START
+24    0.15 RIGHT        # Stats
+25.5  0.15 DOWN         # Display
+27.5  0.15 CROSS        # open the page under the tab
+29.5  0.15 DOWN
+30.1  0.15 DOWN
+30.7  0.15 DOWN
+31.3  0.15 DOWN
+31.9  0.15 DOWN         # Advanced
+33.5  0.15 CROSS        # open it
+35.5  0.15 DOWN
+36.1  0.15 DOWN
+36.7  0.15 DOWN
+37.3  0.15 DOWN
+37.9  0.15 DOWN         # Resolution
+39.5  0.15 RIGHT        # 1280 x 896
+42.5  0.15 RIGHT        # 1920 x 1344
+45.5  0.15 RIGHT        # 2560 x 1792
+48.5  0.15 CROSS        # wraps to 640 x 448
+50.5  0.15 LEFT         # wraps back to 2560 x 1792
+53    0.15 RIGHT        # 640 x 448
+55    0.15 UP           # Upscaling
+57    0.15 CROSS        # FSR on
+60    0.15 CROSS        # off
+62    0.15 TRIANGLE     # Display, cursor on Advanced
+64    0.15 TRIANGLE
+66    0.15 TRIANGLE     # back in the game

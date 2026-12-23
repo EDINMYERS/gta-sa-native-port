@@ -6,8 +6,8 @@ It is not an emulator: the game's MIPS code is translated to C++ and compiled fo
 **This repository contains no game data and no code generated from the game.** You need your own PS2 disc of
 the game; a script builds the port from it on your PC.
 
-Status: work in progress. The game boots, plays the intro and the opening missions; speed is still below a
-good PCSX2 setup in heavy scenes.
+Status: work in progress. The game boots, plays the intro, cutscenes and missions, saves and loads. Speed is 30 fps in
+quiet places and drops in heavy traffic. What changed last and what is next: `Documentation/changes_2026-12-23.md`.
 
 ## What you need
 
@@ -43,12 +43,13 @@ powershell -ExecutionPolicy Bypass -File Builds\native\Start-GtaSaNative.ps1
 Controls are the PC version's defaults (keyboard and mouse, full list in `Documentation/controls_2026-12-15.md`), or an Xbox-style gamepad. F11 switches
 fullscreen. `Runtime\run_2026-11-28\settings.ini` (written on first start) holds mouse sensitivity, invert Y,
 60 FPS, widescreen, fullscreen, no colour filter and no ghosting. Widescreen can also be switched in the game's
-Display menu; the HUD and radar follow it. Saves go to `Documents\GTA San Andreas User Files\PS2` (`PS2X_MC0_DIR` points them elsewhere).
+Display menu (Advanced page); the HUD and radar follow it. Saves go to `Documents\GTA San Andreas User Files\PS2` (`PS2X_MC0_DIR` points them elsewhere).
 
 ## Repository layout
 
 - `Tools/builder/` the build script and the recompiler configuration tool; `Tools/` disc and ELF helpers.
 - `Builds/config/` recompiler settings and function maps (addresses and names only, no game code).
 - `Builds/native/` launcher, glue code (`*.inc`), CMake project, pad scripts for unattended tests.
+- `Tools/port/` build, test and portable-folder scripts.
 - `Documentation/` status board (`OPEN-ISSUES_2026-11-29.md`), design notes, the release builder plan.
 - Runtime fork: branch `runtime` of this repository (PS2Recomp `gta-sa-local`).

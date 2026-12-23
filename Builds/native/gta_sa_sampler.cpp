@@ -54,6 +54,22 @@ namespace
         return out;
     }
 
+    // The start of the host function an address belongs to (its unwind entry, followed out of split-off parts).
+    // 0: a leaf function without unwind data.
+    uintptr_t hostFunctionStart(uintptr_t rip)
+    {
+        DWORD64 base = 0;
+        PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(rip, &base, nullptr);
+        for (int depth = 0; fe && depth < 32; ++depth)
+        {
+            const auto *info = reinterpret_cast<const uint8_t *>(base + fe->UnwindData);
+            if (((info[0] >> 3) & UNW_FLAG_CHAININFO) == 0)
+                return static_cast<uintptr_t>(base + fe->BeginAddress);
+            fe = reinterpret_cast<PRUNTIME_FUNCTION>(base + fe->UnwindData + 4u + ((info[2] + 1u) & ~1u) * 2u);
+        }
+        return 0;
+    }
+
     void samplerLoop(const void *const *table)
     {
         const std::vector<Entry> index = buildIndex(table);
@@ -174,7 +190,10 @@ namespace
             else
             {
                 auto it = std::upper_bound(index.begin(), index.end(), rip, [](uintptr_t v, const Entry &e) { return v < e.host; });
-                if (it == index.begin() || rip - std::prev(it)->host > kMaxFnBytes)
+                // The runtime's code lies right after the last game function, so distance alone is not enough: the first
+                // runtime functions used to be counted as that game function (586940).
+                const uintptr_t start = hostFunctionStart(rip);
+                if (it == index.begin() || rip - std::prev(it)->host > kMaxFnBytes || (start != 0 && start > std::prev(it)->host))
                 {
                     ++other;
                     ++runtimeRvas[static_cast<uint32_t>(rip - imageLo)];
@@ -215,6 +234,17 @@ namespace
                                      static_cast<uint32_t>(v[i].first), static_cast<unsigned long long>(v[i].second));
                     std::fprintf(stderr, "\n");
                     sysPairs.clear();
+                }
+                {
+                    // Whole functions (unwind entries), complete: the list of single addresses above cuts off long loops.
+                    std::unordered_map<uint32_t, uint64_t> functions;
+                    for (const auto &r : runtimeRvas)
+                    {
+                        DWORD64 base = 0;
+                        PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(static_cast<DWORD64>(imageLo) + r.first, &base, nullptr);
+                        functions[fe ? fe->BeginAddress : r.first] += r.second;
+                    }
+                    dumpRvas("runtime-functions", functions);
                 }
                 dumpRvas("runtime-rvas", runtimeRvas);
                 hits.clear();
@@ -264,6 +294,61 @@ static void rdocTick()
         std::fprintf(stderr, "[rdoc] renderdoc.dll not loaded, capture skipped\n");
 }
 
+// PS2X_AB_LAG=4,2,1 (test runs): switches how many VBlanks the picture may trail every 3 s, in turn, and prints each
+// window: [ab] lag=2 fps=21.3 behind_ms=17 over50=3. One drive never repeats another, so settings are only comparable
+// within one run. The first half second after a switch is not counted. A value with a p, as in p0,p1, switches
+// PS2X_VU1_ASYNC_POLL_DEPTH instead (0: the game waits for all 3D at its idle check, 1: for the previous frame's).
+namespace ps2vif1async { void setLagDepth(int vblanks); void setPollDepth(int polls); void pictureTrailTotals(uint64_t &ns, uint64_t &count); }
+static void lagCompareTick(double frameMs, const LARGE_INTEGER &now, const LARGE_INTEGER &freq)
+{
+    static const std::vector<int> s_values = []()
+    {
+        std::vector<int> v;
+        for (const char *p = std::getenv("PS2X_AB_LAG"); p && *p; p = std::strchr(p, ',') ? std::strchr(p, ',') + 1 : nullptr)
+            v.push_back(*p == 'p' ? 100 + std::atoi(p + 1) : std::atoi(p));
+        return v;
+    }();
+    if (s_values.empty())
+        return;
+    static size_t s_index = 0;
+    static LARGE_INTEGER s_start{};
+    static bool s_counting = false;
+    static unsigned s_frames = 0, s_over50 = 0;
+    static double s_ms = 0;
+    static uint64_t s_ns0 = 0, s_n0 = 0;
+    const double el = static_cast<double>(now.QuadPart - s_start.QuadPart) / static_cast<double>(freq.QuadPart);
+    if (s_counting)
+    {
+        ++s_frames;
+        s_ms += frameMs;
+        s_over50 += frameMs > 50.0;
+    }
+    else if (s_start.QuadPart != 0 && el >= 0.5)
+    {
+        s_counting = true;
+        ps2vif1async::pictureTrailTotals(s_ns0, s_n0);
+    }
+    if (s_start.QuadPart != 0 && el < 3.0)
+        return;
+    if (s_frames > 0)
+    {
+        uint64_t ns = 0, n = 0;
+        ps2vif1async::pictureTrailTotals(ns, n);
+        std::fprintf(stderr, "[ab] %s=%d fps=%.1f behind_ms=%.1f over50=%u\n", s_values[s_index] >= 100 ? "poll" : "lag",
+                     s_values[s_index] % 100, 1000.0 * s_frames / s_ms,
+                     n > s_n0 ? static_cast<double>(ns - s_ns0) * 1e-6 / static_cast<double>(n - s_n0) : 0.0, s_over50);
+        s_index = (s_index + 1u) % s_values.size();
+    }
+    if (s_values[s_index] >= 100)
+        ps2vif1async::setPollDepth(s_values[s_index] - 100);
+    else
+        ps2vif1async::setLagDepth(s_values[s_index]);
+    s_start = now;
+    s_counting = false;
+    s_frames = s_over50 = 0;
+    s_ms = 0;
+}
+
 // Frame pacing: a game frame = a step of CTimer::m_FrameCounter (0x66C1B8); the host time between steps is the
 // game's frame time. Every 5 s prints [pacing] game_fps, avg/sd/max frame ms and frames over 50/100 ms (stutter).
 static void pacingTick(const uint8_t *rdram)
@@ -293,6 +378,7 @@ static void pacingTick(const uint8_t *rdram)
     s_max = std::max(s_max, ms);
     s_over50 += ms > 50.0;
     s_over100 += ms > 100.0;
+    lagCompareTick(ms, now, s_freq);
     const double el = static_cast<double>(now.QuadPart - s_report.QuadPart) / static_cast<double>(s_freq.QuadPart);
     if (el >= 5.0)
     {
@@ -322,4 +408,12 @@ void gtaSamplerTick(const void *const *functionTable, const uint8_t *rdram)
         return;
     g_eeThread = self;
     std::thread(samplerLoop, functionTable).detach();
+}
+
+// Not part of the sampler; here because this file is compiled straight into the exe. A laptop with two graphics chips
+// runs an unknown program on the slow one unless the exe exports these (NVIDIA Optimus, AMD switchable graphics).
+extern "C"
+{
+    __declspec(dllexport) DWORD NvOptimusEnablement = 1;
+    __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }

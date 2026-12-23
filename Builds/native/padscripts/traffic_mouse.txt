@@ -1,0 +1,23 @@
+# Mouse look on foot, then a long ride for comparing settings inside one run (PS2X_AB_LAG). MX/MY = mouse, pixels/s.
+# X skips the opening cutscene; the BMX is next to CJ.
+4.0   8    CROSS
+21.0  0.2  MX=2000
+23.0  0.2  MX=-2000
+25.0  1.0  MX=200
+27.5  0.2  MY=-600
+29.0  0.2  MY=600
+31.0  0.3  TRIANGLE
+35.0  120  CROSS
+38.0  0.2  MX=2000
+42.0  0.2  MX=-2000
+46.0  1.0  LX=60
+50.0  0.2  MX=6000
+56.0  1.0  LX=200
+62.0  0.3  MY=-500
+66.0  0.3  MY=500
+72.0  1.5  LX=60
+80.0  2.0  MX=-300
+90.0  1.5  LX=200
+100.0 1.5  LX=60
+110.0 1.5  LX=200
+120.0 0.1  L3

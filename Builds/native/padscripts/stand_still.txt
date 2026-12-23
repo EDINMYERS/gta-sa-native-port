@@ -1,0 +1,3 @@
+# Speed comparisons: after the opening cutscene CJ stands still, so every run shows the same view.
+# start dur  buttons/sticks
+300  0.1 CIRCLE               # never reached in a normal run

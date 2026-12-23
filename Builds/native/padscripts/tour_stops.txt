@@ -1,0 +1,27 @@
+# World tour (PS2X_GTA_TOUR=<this file>, see gta_sa_tour.inc): the player is put at each place in turn.
+# Points are nodes of the game's own walking and driving paths, so there is ground there.
+# heading: 0 north, 90 west, 180 south, 270 east. z: the ground, a few metres off is fine. area=<n>: an interior.
+# weather, in the order of DATA\TIMECYC.DAT:
+#   Los Santos   0 extra sunny  1 sunny  2 extra sunny smog  3 sunny smog  4 cloudy
+#   San Fierro   5 sunny  6 extra sunny  7 cloudy  8 rain  9 fog
+#   Las Venturas 10 sunny  11 extra sunny  12 cloudy
+#   countryside  13 extra sunny  14 sunny  15 cloudy  16 rain       desert 17 extra sunny  18 sunny  19 sandstorm
+#
+# secs     x       y       z   head  hh mm  weather  name
+# Grove Street: the west end, away from the marker at CJ's house that starts a mission scene.
+  6   2416.0 -1651.4   12.5   270  12 00   1   Grove Street noon
+  6   1502.9 -1309.9   13.2     0  23 00   8   Downtown Los Santos night rain
+  6   1388.6  -928.8   33.2     0  20 00   0   Vinewood dusk
+  6    377.0 -1954.5    6.8   190  19 30   0   Santa Maria pier sunset
+  6   1883.2 -2450.0   12.5    90   6 30   4   Los Santos airport dawn cloudy
+  6    658.1  -561.5   15.2     0  17 00  16   Dillimore Red County rain
+  7  -2306.2 -1661.2  482.5     0  14 00  13   Mount Chiliad summit
+  6  -1804.8   882.1   23.9     0  11 00   5   Downtown San Fierro
+  7  -2616.5  1301.5    6.1    12   8 00   9   Gant Bridge from the shore fog
+  6  -1618.1    37.5    2.5    45  13 00   7   Easter Basin docks cloudy
+  7   -302.1  1505.0   74.4    45  14 00  19   The Big Ear sandstorm
+  6    140.0  1937.2   18.2   270   2 00  18   Area 69 night
+  8   2052.2  1305.2    9.6     0  22 00  11   Las Venturas Strip night
+  6   1675.1  1467.0    9.8    90  12 00  10   Las Venturas airport noon
+# An interior, last: it uses one more part of the game (visible area).
+  6   2496.0 -1692.1 1013.8   180  12 00   1   area=3 CJ's house inside

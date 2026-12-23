@@ -23,6 +23,7 @@ namespace ps2vif1async { void setVBlankLagOverride(int value); } // runtime: 1 l
 #include <cstdio>
 #include <filesystem>
 #include "runtime/ee_scheduler.h"
+#include "gta_sa_txdguard.inc" // texture dictionaries: user count of the parents (turned on in apply() below)
 
 // Same convention as setReturnU32 in ps2_runtime.h: 32-bit values are sign-extended into the GPR.
 inline void gtaSetReg32(R5900Context *ctx, int reg, uint32_t value)
@@ -1006,6 +1007,12 @@ namespace gta_sa_libcdvd
         dmaOk += ps2_game_overrides::bindAddressHandler(runtime, 0x0054A7A8u, "sceDmaRecvN") ? 1 : 0; // sceDmaRecv
         std::cout << "[gta_sa:libdma] bound " << dmaOk << "/4 libdma handlers" << std::endl;
 
+        // rand (0x550948) is the host's and keeps its own seed; srand ran as game code and set one rand never read, so
+        // the game's fixed seeds (interior furniture, plants, doors, convoys) did nothing. PS2X_GTA_SRAND=0: as before.
+        const char *seedEnv = std::getenv("PS2X_GTA_SRAND");
+        if (!(seedEnv && seedEnv[0] == '0'))
+            std::cout << "[gta_sa] srand bound: " << ps2_game_overrides::bindAddressHandler(runtime, 0x00550930u, "srand") << std::endl;
+
         struct Binding { uint32_t address; PS2Runtime::RecompiledFunction fn; const char *name; };
         const Binding bindings[] = {
             {0x0051E1F8u, &readDvdDualInfo, "sceCdReadDvdDualInfo"},
@@ -1028,8 +1035,10 @@ namespace gta_sa_libcdvd
 
         // Diagnostic: wrap scePadGetState (called right before the CPad::Update switch that read 0).
         // Snapshot the loaded main image now; on the first pad call, report ranges that became zero.
+        // PS2X_GTA_DIAG_IMAGE=1 only: it keeps a 5.4 MB copy.
+        static const bool s_diagImage = std::getenv("PS2X_GTA_DIAG_IMAGE") != nullptr;
         static std::vector<uint8_t> s_image(runtime.memory().getRDRAM() + 0x00100000u,
-                                            runtime.memory().getRDRAM() + 0x0066B900u);
+                                            runtime.memory().getRDRAM() + (s_diagImage ? 0x0066B900u : 0x00100000u));
         // Diagnostic: CTimer::Update (0x27B500; mapped from the PC 1.0 build). Logs timestep (0x66C1B0),
         // timescale (0x66C1A8) and frame counter (0x66C1B8) every 60 frames and whenever the step is large.
         if (std::getenv("PS2X_GTA_DIAG_TIMER") != nullptr)
@@ -1112,7 +1121,7 @@ namespace gta_sa_libcdvd
         }
 
         static PS2Runtime::RecompiledFunction s_padGetState = runtime.lookupFunction(0x00532D80u);
-        runtime.replaceFunction(0x00532D80u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) {
+        if (s_diagImage) runtime.replaceFunction(0x00532D80u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) {
             static bool diffed = false;
             if (!diffed)
             {
@@ -1254,9 +1263,9 @@ namespace gta_sa_libcdvd
             });
         }
 
-        // Diagnostic: log large memsets (memset = 0x54EC68: (dst, value, size)).
+        // Diagnostic: log large memsets (memset = 0x54EC68: (dst, value, size)). PS2X_GTA_DIAG_MEMSET=1 only.
         static PS2Runtime::RecompiledFunction s_memset = runtime.lookupFunction(0x0054EC68u);
-        runtime.replaceFunction(0x0054EC68u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) {
+        if (std::getenv("PS2X_GTA_DIAG_MEMSET") != nullptr) runtime.replaceFunction(0x0054EC68u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) {
             static int logged = 0;
             const uint32_t dst = getRegU32(ctx, 4), size = getRegU32(ctx, 6);
             if (size >= 0x10000u && logged < 64)
@@ -1271,6 +1280,8 @@ namespace gta_sa_libcdvd
         // Diagnostic: CLOTHES octree nodes in scratchpad with a bad vtable (see gta_sa_clothes_diag).
         if (std::getenv("PS2X_GTA_DIAG_CLOTHES") != nullptr)
             gta_sa_clothes_diag::apply(runtime);
+
+        gta_sa_txdguard::apply(runtime);
 
         // Last: register jump thunks in the main ELF code range (after all other bindings).
         gta_sa_thunks::apply(runtime.memory().getRDRAM(), runtime, 0x00100000u, 0x0066B900u);

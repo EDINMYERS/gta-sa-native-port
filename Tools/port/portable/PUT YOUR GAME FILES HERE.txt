@@ -1,0 +1,4 @@
+Copy everything from your own PS2 disc of GTA San Andreas (USA, version 3.00, SLUS-20946) into this folder, so that
+SLUS_209.46 and the folders ANIM, AUDIO, DATA, MODELS, MOVIES, SYSTEM and TEXT are directly in it (about 4.2 GB).
+
+README.txt, one folder up, says how.

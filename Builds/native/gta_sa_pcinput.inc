@@ -31,6 +31,9 @@
 #include "runtime/pc_keymap.h"
 #define GTA_PCINPUT_HAVE_KEYMAP 1
 #endif
+#include "gta_sa_hints.inc" // on-screen hints follow the device in use (turned on in apply() below)
+#include "gta_sa_mouselook.inc" // the mouse turns the camera directly (turned on in apply() below)
+#include "gta_sa_tour.inc" // PS2X_GTA_TOUR=<stop list>: unattended world tour (ticked in updatePadsWrap)
 
 #include <atomic>
 #include <chrono>
@@ -82,7 +85,7 @@ namespace detail
             return c;
         // 12-10: CCutsceneMgr::ms_running is NOT used here any more. Treating it as "menu" left the context stuck
         // on menu in gameplay after the intro (F did not enter vehicles, clicks punched). Cutscenes are skipped
-        // with Space (= Cross on foot) without it.
+        // through skipPressedWrap below instead.
         uint32_t n = rd8(m, kPlayerInFocus);
         if (n > 1u)
             n = 0u;
@@ -369,6 +372,26 @@ namespace detail
     Ctx s_lastLogged = static_cast<Ctx>(0);
     bool s_log = false;
 
+#if defined(PS2X_PC_KEYMAP_HAS_SKIP_KEY)
+    // Cutscene skip. The game has one test for it, 0x304990: Cross down in this frame and up in the last one (pad 0
+    // +0x20 / +0x48). It is called only while a scene can be skipped: by the cutscene manager (CUTSCENE overlay
+    // 0x8909F8), by scripts with a skip address (0x1FA798) and by the script command (0x524D90). Space is Cross only
+    // on foot; in a vehicle it is R1 (handbrake), and Enter is Triangle in both, so a scene that starts with CJ in a
+    // vehicle could not be skipped with either key. Here Enter, Num Enter and Space count as well, in every context.
+    constexpr uint32_t kSkipPressed = 0x00304990u;
+    PS2Runtime::RecompiledFunction s_origSkipPressed = nullptr;
+    void skipPressedWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const gta_sa_frontend::CallFrame frame(ctx);
+        s_origSkipPressed(rdram, ctx, rt);
+        if (frame.returned(ctx) && getRegU32(ctx, 2) == 0u && ps2x::input::skipKeyJustPressed())
+        {
+            gta_sa_frontend::setReg32(ctx, 2, 1u);
+            std::cout << "[gta_sa:pcinput] scene skipped with the keyboard" << std::endl;
+        }
+    }
+#endif
+
     void updatePadsWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         gtaSamplerTick(reinterpret_cast<const void *const *>(g_ps2RecompiledFunctionTable), rdram);
@@ -377,14 +400,28 @@ namespace detail
         static const int s_force = []() { const char *e = std::getenv("PS2X_GTA_WIDESCREEN"); return e && *e ? (e[0] == '0' ? 0 : 1) : -1; }();
         if (s_force >= 0)
             rdram[kMenuWidescreen] = static_cast<uint8_t>(s_force);
-        // PS2X_GTA_60FPS=1: the PCSX2 "60 FPS" patch (someother1ne). The VSync handler (0x34D728) lets a game frame
-        // through every N vblanks, N = the byte at 0x66804C (gp-0x3824): 2 caps the game at 30 fps, 1 at 60.
+        // Frame Limiter OFF (Display menu, gta_sa_pcmenu.inc; PS2X_GTA_60FPS=1 starts with it off): the PCSX2 "60 FPS"
+        // patch (someother1ne). The VSync handler (0x34D728) lets a game frame through every N vblanks, N = the byte at
+        // 0x66804C (gp-0x3824): 2 caps the game at 30 fps, 1 at 60.
         // Like the pnach, only the stock value 2 is changed, every frame (the game rewrites it), cutscenes included.
+        // Frame Limiter ON again: a 1 written here goes back to 2 (only our own write is undone).
         // TODO keep cutscenes at 30: kCutsceneRunning (0x66C7F8) cannot tell them apart, it stays set in gameplay
         // after the intro (12-10, see the board), so it would keep gameplay at 30. Needs a reliable cutscene flag.
-        static const bool s_fps60 = []() { const char *e = std::getenv("PS2X_GTA_60FPS"); return e && e[0] == '1'; }();
-        if (s_fps60 && rdram[0x66804Cu] == 2u)
-            rdram[0x66804Cu] = 1u;
+        static bool s_fps60Set = false;
+        if (gta_sa_pcmenu::g_frameLimiter.load(std::memory_order_relaxed) == 0)
+        {
+            if (rdram[0x66804Cu] == 2u)
+            {
+                rdram[0x66804Cu] = 1u;
+                s_fps60Set = true;
+            }
+        }
+        else if (s_fps60Set)
+        {
+            if (rdram[0x66804Cu] == 1u)
+                rdram[0x66804Cu] = 2u;
+            s_fps60Set = false;
+        }
         // PS2X_GTA_NO_GHOSTING=1: the PCSX2 "Remove Ghosting Effects" patch (Silent, PeterDelta; SLUS-20946 2C6BE434).
         // Once: CPostEffects::m_bSeamRemover (0x668C5C, u8) and m_RadiosityFilterPasses (0x668CE4) = 0. Every frame
         // (the init overlay reads them from stream.ini): m_colour{Left,Right}UOffset, m_colour{Top,Bottom}VOffset = 0.
@@ -450,10 +487,13 @@ namespace detail
                 g_ps2xLetterboxRows.store(0, std::memory_order_relaxed);
         }
         const Context c = readContext(rdram);
+        if (c.ctx != Ctx::Menu)
+            gta_sa_pcmenu::restoreGameFields(rdram); // once: no menu was drawn before gameplay (no save to load)
         ps2x::input::publishGameContext(static_cast<ps2x::input::GameContext>(c.ctx), c.zoomWeapon);
 #if GTA_TEST_HOOKS
         autopilotTick(rdram, c.ctx);
 #endif
+        gta_sa_tour::tick(rdram, rt, c.ctx == Ctx::OnFoot); // nothing unless PS2X_GTA_TOUR is set
         if (s_log && c.ctx != s_lastLogged)
         {
             s_lastLogged = c.ctx;
@@ -482,7 +522,16 @@ inline void apply(PS2Runtime &runtime)
     s_origUpdatePads = runtime.lookupFunction(kUpdatePads);
     const bool ok = s_origUpdatePads != nullptr && runtime.replaceFunction(kUpdatePads, &updatePadsWrap);
     if (ok)
+    {
         ps2x::input::setPcKeysEnabled(true); // only with a context source: otherwise keep the generic map
+        gta_sa_hints::apply(runtime);
+        gta_sa_mouselook::apply(runtime);
+#if defined(PS2X_PC_KEYMAP_HAS_SKIP_KEY)
+        s_origSkipPressed = runtime.hasFunction(kSkipPressed) ? runtime.lookupFunction(kSkipPressed) : nullptr;
+        if (s_origSkipPressed == nullptr || !runtime.replaceFunction(kSkipPressed, &skipPressedWrap))
+            std::cerr << "[gta_sa:pcinput] could not wrap the cutscene skip test 0x304990: Space skips on foot only" << std::endl;
+#endif
+    }
     std::cerr << "[gta_sa:pcinput] " << (ok ? "PC default keybinds on (context hook CPad::UpdatePads 0x2479A0)"
                                             : "FAILED to hook CPad::UpdatePads 0x2479A0; generic keyboard map")
               << std::endl;

@@ -151,7 +151,9 @@ if (Step 10 'compile gta_sa_native (about 1 hour the first time)') {
     $buildDir = Join-Path $native 'build'
     # AVX2 when this PC has it (PF_AVX2_INSTRUCTIONS_AVAILABLE = 40); otherwise the SSE2 build that runs everywhere.
     $cpu = Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint f);' -Name CpuFeatures -Namespace GtaBuilder -PassThru
-    $avx2 = if ($cpu::IsProcessorFeaturePresent(40)) { 'ON' } else { 'OFF' }
+    # 2026-12-22: always OFF. An AVX2 build draws wrong colours (solid yellow/red/green sky and fog, missing ground),
+    # as OPEN-ISSUES_2026-11-29.md recorded on 12-10 for the VU1 sources; the 12-16 whole-build option repeated it.
+    $avx2 = if ($false -and $cpu::IsProcessorFeaturePresent(40)) { 'ON' } else { 'OFF' }
     Write-Host "CPU AVX2: $avx2"
     Invoke-Native { cmake -S $native -B $buildDir -G 'Visual Studio 17 2022' -A x64 "-DPS2RECOMP_ROOT=$Ps2Recomp" -DGTA_TEST_HOOKS=OFF "-DGTA_AVX2=$avx2" }
     if ($LASTEXITCODE) { throw 'configuring gta_sa_native failed' }

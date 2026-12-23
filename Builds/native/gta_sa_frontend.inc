@@ -11,6 +11,8 @@
 //   3. Exit Game: a "Quit Game" (FEP_QUI) entry is added to page 1 "Game" (shared by the boot menu and the
 //      pause menu). It opens a Yes/No confirm page; Yes calls PS2Runtime::requestStop() (same clean
 //      shutdown path as closing the window).
+//   4. PC Display options and the quit question: gta_sa_pcmenu.inc, included at the end of this file; apply()
+//      below turns it on last, after the table patches it builds on.
 //
 // Evidence: Documentation\ps2-frontend-menu-map_2026-11-29.md, re-checked read-only in Ghidra
 // (GTA_SA_SLUS20946, -readOnly -noanalysis, DecompileList.java) on 2026-12-02:
@@ -34,6 +36,12 @@
 
 extern const PS2Runtime::OverlayFunctionEntry g_ovl_MC[];
 extern const std::size_t g_ovl_MC_count;
+
+namespace gta_sa_pcmenu
+{
+    void keepMenuSettings(uint8_t *rdram, uint32_t block);
+    void apply(PS2Runtime &runtime); // gta_sa_pcmenu.inc (included at the end of this file)
+}
 
 namespace gta_sa_frontend
 {
@@ -240,6 +248,14 @@ namespace gta_sa_frontend
         s_setDisplayPos(rdram, ctx, rt);
     }
 
+    // MC 0x894C50(block, ...): puts a loaded save's first block into the game, its old Display settings included.
+    static PS2Runtime::RecompiledFunction s_loadVars = nullptr;
+    void loadVarsWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        gta_sa_pcmenu::keepMenuSettings(rdram, getRegU32(ctx, 4));
+        s_loadVars(rdram, ctx, rt);
+    }
+
     // MC 0x893180(TheMemoryCard, slot): card poll + slot list. Run the real function (it fills the slot
     // arrays from the emulated card), then force the result to OK. On a failure the function has already
     // marked all 8 slots empty, so the menus show "card present, no saves" instead of an MC screen.
@@ -296,6 +312,11 @@ namespace gta_sa_frontend
                 s_mcPoll = e.fn;
                 e.fn = &mcPollWrap;
             }
+            else if (e.pc == 0x00894C50u && e.fn != nullptr)
+            {
+                s_loadVars = e.fn;
+                e.fn = &loadVarsWrap;
+            }
         if (s_mcPoll != nullptr)
         {
             runtime.registerOverlayTable(7u, s_mcTable.data(), s_mcTable.size());
@@ -308,5 +329,11 @@ namespace gta_sa_frontend
         // now if the bytes match, otherwise the wrappers above retry before the menu is used.
         ensurePatched(runtime.memory().getRDRAM());
         std::cout << "[gta_sa:frontend] PC frontend active: " << ok << "/4 hooks (set PS2X_GTA_PS2_FRONTEND=1 for the PS2 original)" << std::endl;
+
+        // Last: the PC Display rows go into page 4 after Screen Position is hidden, the quit question into page 31
+        // after the Exit Game patch (both checked by gta_sa_pcmenu before it writes).
+        gta_sa_pcmenu::apply(runtime);
     }
 }
+
+#include "gta_sa_pcmenu.inc" // PC Display options (Legend, Frame Limiter, Mip Mapping, Fullscreen, Anti Aliasing)
