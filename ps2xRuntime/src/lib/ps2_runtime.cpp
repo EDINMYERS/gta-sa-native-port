@@ -2628,8 +2628,25 @@ void PS2Runtime::excludeAsyncCallbackStackRange(uint32_t base, uint32_t end)
     m_asyncCallbackStackTop = base & ~(kGuestHeapDefaultAlignment - 1u);
 }
 
+namespace
+{
+    // The scratchpad at its usual address, 0x70000000 (16 KB): plain memory, but above main RAM, so every access to it comes
+    // through Load / Store. GTA SA works in it all the time. Null: anything else, for the general way below.
+    inline uint8_t *scratchpadAt(PS2Memory &memory, uint32_t vaddr, uint32_t bytes)
+    {
+        static_assert(PS2_SCRATCHPAD_BASE == 0x70000000u && PS2_SCRATCHPAD_SIZE == 0x4000u);
+        return (vaddr & (~0x3FFFu | (bytes - 1u))) == PS2_SCRATCHPAD_BASE && !g_eeProfile ? memory.getScratchpad() + (vaddr & 0x3FFFu) : nullptr;
+    }
+}
+
 uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *at = scratchpadAt(m_memory, vaddr, 1u))
+    {
+        uint8_t value;
+        std::memcpy(&value, at, sizeof(value));
+        return value;
+    }
     EeMemProfileScope eeProfile(vaddr, false);
     try
     {
@@ -2644,6 +2661,12 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *at = scratchpadAt(m_memory, vaddr, 2u))
+    {
+        uint16_t value;
+        std::memcpy(&value, at, sizeof(value));
+        return value;
+    }
     EeMemProfileScope eeProfile(vaddr, false);
     try
     {
@@ -2658,6 +2681,12 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *at = scratchpadAt(m_memory, vaddr, 4u))
+    {
+        uint32_t value;
+        std::memcpy(&value, at, sizeof(value));
+        return value;
+    }
     EeMemProfileScope eeProfile(vaddr, false);
     try
     {
@@ -2672,6 +2701,12 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *at = scratchpadAt(m_memory, vaddr, 8u))
+    {
+        uint64_t value;
+        std::memcpy(&value, at, sizeof(value));
+        return value;
+    }
     EeMemProfileScope eeProfile(vaddr, false);
     try
     {
@@ -2686,6 +2721,12 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *at = scratchpadAt(m_memory, vaddr, 16u))
+    {
+        __m128i value;
+        std::memcpy(&value, at, sizeof(value));
+        return value;
+    }
     EeMemProfileScope eeProfile(vaddr, false);
     try
     {
@@ -2700,8 +2741,13 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
 {
-    EeMemProfileScope eeProfile(vaddr, true);
     ps2TraceGuestWrite(rdram, vaddr,1u, value, 0u, "WRITE8", ctx);
+    if (uint8_t *at = scratchpadAt(m_memory, vaddr, 1u))
+    {
+        std::memcpy(at, &value, sizeof(value));
+        return;
+    }
+    EeMemProfileScope eeProfile(vaddr, true);
     try
     {
         m_memory.write8(vaddr, value);
@@ -2714,8 +2760,13 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
 
 void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value)
 {
-    EeMemProfileScope eeProfile(vaddr, true);
     ps2TraceGuestWrite(rdram, vaddr,2u, value, 0u, "WRITE16", ctx);
+    if (uint8_t *at = scratchpadAt(m_memory, vaddr, 2u))
+    {
+        std::memcpy(at, &value, sizeof(value));
+        return;
+    }
+    EeMemProfileScope eeProfile(vaddr, true);
     try
     {
         m_memory.write16(vaddr, value);
@@ -2728,8 +2779,14 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
-    EeMemProfileScope eeProfile(vaddr, true);
     ps2TraceGuestWrite(rdram, vaddr,4u, value, 0u, "WRITE32", ctx);
+    if (uint8_t *at = scratchpadAt(m_memory, vaddr, 4u))
+    {
+        std::memcpy(at, &value, sizeof(value));
+        drainCompletedDmacHandlers(rdram);
+        return;
+    }
+    EeMemProfileScope eeProfile(vaddr, true);
     try
     {
         m_memory.write32(vaddr, value);
@@ -2743,8 +2800,13 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
 {
-    EeMemProfileScope eeProfile(vaddr, true);
     ps2TraceGuestWrite(rdram, vaddr,8u, value, 0u, "WRITE64", ctx);
+    if (uint8_t *at = scratchpadAt(m_memory, vaddr, 8u))
+    {
+        std::memcpy(at, &value, sizeof(value));
+        return;
+    }
+    EeMemProfileScope eeProfile(vaddr, true);
     try
     {
         m_memory.write64(vaddr, value);
@@ -2761,6 +2823,11 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
     _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
     EeMemProfileScope eeProfile(vaddr, true);
     ps2TraceGuestWrite(rdram, vaddr,16u, _parts[0], _parts[1], "WRITE128", ctx);
+    if (uint8_t *at = scratchpadAt(m_memory, vaddr, 16u))
+    {
+        std::memcpy(at, &value, sizeof(value));
+        return;
+    }
     try
     {
         m_memory.write128(vaddr, value);

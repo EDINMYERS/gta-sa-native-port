@@ -279,6 +279,9 @@ namespace
 // GIF_STAT (0x10003020) FQC bits may be non-zero: advanceEeTimers clears them, which costs a register-map lookup on every
 // guest dispatch (~1M/s); this flag skips it while nothing has set them (GIF DMA FQC, a GIF_STAT write).
 static std::atomic<bool> s_gifFqcMaybeSet{true};
+// Finished DMA channels waiting in any m_completedDmacCauses. Every hardware register write asks for them, nearly always in
+// vain: with 0 here that needs no lock and no new vector.
+static std::atomic<uint64_t> s_completedDmacWaiting{0u};
 
 // PS2X_VU1_ASYNC_POLL_DEPTH > 0: the PATH3 mask as the last VIF1 FIFO write leaves it, for the GIF_STAT.M3P loop that
 // follows it (EE thread only). After a VIF1 DMA kick it is unknown again and M3P shows how far the worker has got, as
@@ -460,6 +463,7 @@ bool PS2Memory::initialize(size_t ramSize)
     m_vifWriteCount.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(m_completedDmacMutex);
+        s_completedDmacWaiting.fetch_sub(m_completedDmacCauses.size(), std::memory_order_relaxed);
         m_completedDmacCauses.clear();
     }
     m_codeRegions.clear();
@@ -1747,6 +1751,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         const uint8_t *tp = tagBase + physTag;
                         uint64_t tag = loadScalar<uint64_t>(tp, 0, 16, "dma chain tag", tagAddr);
+                        // A busy scene has thousands of tags a frame, and the data of each is somewhere else in memory. Tags
+                        // that only refer to data come in a row: fetch what the one after the next will copy.
+                        if (!tagInSPR && physTag + 48u <= PS2_RAM_SIZE)
+                        {
+                            uint64_t later = 0u;
+                            std::memcpy(&later, tp + 32u, sizeof(later));
+                            const uint32_t laterData = static_cast<uint32_t>(later >> 32u);
+                            if (((later >> 28u) & 0x7u) == 3u && laterData < PS2_RAM_SIZE - 256u)
+                            {
+                                const uint32_t lines = std::min<uint32_t>(4u, (static_cast<uint32_t>(later & 0xFFFFu) + 3u) / 4u);
+                                for (uint32_t line = 0u; line < lines; ++line)
+                                    _mm_prefetch(reinterpret_cast<const char *>(m_rdram + laterData + line * 64u), _MM_HINT_T0);
+                            }
+                        }
                         uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFF);
                         uint32_t id = static_cast<uint32_t>((tag >> 28) & 0x7);
                         const bool irq = ((tag >> 31) & 0x1ull) != 0ull;
@@ -2815,13 +2833,17 @@ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
+    s_completedDmacWaiting.fetch_add(1u, std::memory_order_release);
 }
 
 std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
 {
+    if (s_completedDmacWaiting.load(std::memory_order_acquire) == 0u)
+        return {};
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     std::vector<uint32_t> causes;
     causes.swap(m_completedDmacCauses);
+    s_completedDmacWaiting.fetch_sub(causes.size(), std::memory_order_relaxed);
     return causes;
 }
 

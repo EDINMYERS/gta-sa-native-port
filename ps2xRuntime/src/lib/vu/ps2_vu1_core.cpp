@@ -111,20 +111,39 @@ namespace
     {
         const VU1Interpreter *owner = nullptr;
         std::unique_ptr<ps2vu::FastVu> engine;
-        uint64_t lastUse = 0;
+        std::atomic<uint64_t> lastUse{0};
+        bool interpreterStale = false; // reset() left the interpreter's own pipelines alone, see there
     };
     std::mutex g_fastMutex;
-    std::vector<FastEntry> g_fastEngines;
-    uint64_t g_fastUse = 0;
+    std::vector<std::unique_ptr<FastEntry>> g_fastEngines;
+    std::atomic<uint64_t> g_fastUse{0};
+    std::atomic<uint64_t> g_fastRemoved{0}; // changes when an entry goes away
 
-    ps2vu::FastVu *findFast(const VU1Interpreter *owner)
+    // The last entry this thread used. The game thread starts tens of thousands of small VU0 programs a second, and each
+    // looks its engine up several times.
+    struct FastLast
     {
-        for (FastEntry &e : g_fastEngines)
+        const VU1Interpreter *owner = nullptr;
+        FastEntry *entry = nullptr;
+        uint64_t removed = 0;
+    };
+    thread_local FastLast t_fastLast;
+
+    FastEntry *findFast(const VU1Interpreter *owner)
+    {
+        if (t_fastLast.owner == owner && t_fastLast.entry != nullptr && t_fastLast.removed == g_fastRemoved.load(std::memory_order_acquire))
         {
-            if (e.owner == owner)
+            t_fastLast.entry->lastUse.store(g_fastUse.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+            return t_fastLast.entry;
+        }
+        std::lock_guard<std::mutex> lock(g_fastMutex);
+        for (auto &e : g_fastEngines)
+        {
+            if (e->owner == owner)
             {
-                e.lastUse = ++g_fastUse;
-                return e.engine.get();
+                e->lastUse.store(g_fastUse.fetch_add(1u, std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+                t_fastLast = {owner, e.get(), g_fastRemoved.load(std::memory_order_relaxed)};
+                return e.get();
             }
         }
         return nullptr;
@@ -132,22 +151,23 @@ namespace
 
     ps2vu::FastVu &fastFor(const VU1Interpreter *owner, bool vu1, const VU1State &state)
     {
-        std::lock_guard<std::mutex> lock(g_fastMutex);
-        if (ps2vu::FastVu *found = findFast(owner))
-            return *found;
+        if (FastEntry *found = findFast(owner))
+            return *found->engine;
+        std::lock_guard<std::mutex> lock(g_fastMutex); // only the owner's thread makes its entry, so nobody else did meanwhile
         if (g_fastEngines.size() >= 64u)
         {
             auto oldest = std::min_element(g_fastEngines.begin(), g_fastEngines.end(),
-                                           [](const FastEntry &a, const FastEntry &b) { return a.lastUse < b.lastUse; });
+                                           [](const auto &a, const auto &b) { return a->lastUse.load() < b->lastUse.load(); });
+            g_fastRemoved.fetch_add(1u, std::memory_order_release);
             g_fastEngines.erase(oldest);
         }
-        FastEntry entry;
-        entry.owner = owner;
-        entry.engine = std::make_unique<ps2vu::FastVu>(vu1);
-        entry.engine->resetAll(state);
-        entry.lastUse = ++g_fastUse;
+        auto entry = std::make_unique<FastEntry>();
+        entry->owner = owner;
+        entry->engine = std::make_unique<ps2vu::FastVu>(vu1);
+        entry->engine->resetAll(state);
+        entry->lastUse = g_fastUse.fetch_add(1u, std::memory_order_relaxed) + 1u;
         g_fastEngines.push_back(std::move(entry));
-        return *g_fastEngines.back().engine;
+        return *g_fastEngines.back()->engine;
     }
 
     thread_local ps2vu::GifSinkFn t_gifSink = nullptr;
@@ -265,11 +285,16 @@ void VU1Interpreter::reset()
     m_state.q = 1.0f;
     m_state.r = 0x3F800000u;
     m_cycle = 0;
-    resetScheduler();
     // A fast engine left by an earlier interpreter at this address (or by this one) starts over too.
-    std::lock_guard<std::mutex> lock(g_fastMutex);
-    if (ps2vu::FastVu *fast = findFast(this))
-        fast->resetAll(m_state);
+    FastEntry *fast = findFast(this);
+    if (fast != nullptr)
+        fast->engine->resetAll(m_state);
+    // The interpreter's own pipelines are several KB, and the fast engine never looks at them: run() clears them first if
+    // the interpreter is used after all. (reset() comes before every VU0 program.)
+    if (fast != nullptr && ps2vu::fastEngineSelected())
+        fast->interpreterStale = true;
+    else
+        resetScheduler();
 }
 
 float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
@@ -1887,6 +1912,11 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         return;
     }
 
+    if (FastEntry *fast = findFast(this); fast != nullptr && fast->interpreterStale)
+    {
+        fast->interpreterStale = false;
+        resetScheduler();
+    }
     const bool stats = m_unit == Unit::VU1 && vu1StatsEnabled();
     const int64_t startNs = stats ? vu1StatsNowNs() : 0;
     const uint64_t startCycle = m_cycle;

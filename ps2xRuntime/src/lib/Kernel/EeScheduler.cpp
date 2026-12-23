@@ -2362,6 +2362,7 @@ void EeScheduler::processPendingEvents()
 
 void EeScheduler::processDueDeadlines()
 {
+    std::chrono::steady_clock::time_point knownNow{}; // read a moment ago: good enough for the first look below
     if (ps2x_eeprof::g_vsyncCatchup)
     {
         // A VBlank overdue in host time while the guest has not yet run its cycles: move the
@@ -2370,6 +2371,7 @@ void EeScheduler::processDueDeadlines()
         {
             std::lock_guard lock(m_eventMutex);
             const auto now = std::chrono::steady_clock::now();
+            knownNow = now;
             for (const ScheduledEvent &item : m_deadlines)
             {
                 if (item.event.type == EeEventType::VBlankStart && item.deadlineCycle > m_eeCycle &&
@@ -2381,6 +2383,7 @@ void EeScheduler::processDueDeadlines()
         }
         if (catchupTo > m_eeCycle)
         {
+            knownNow = {}; // the sound processor runs now, which takes time
             uint64_t remaining = catchupTo - m_eeCycle;
             if (ps2x_eeprof::g_enabled)
             {
@@ -2402,7 +2405,8 @@ void EeScheduler::processDueDeadlines()
         std::chrono::steady_clock::time_point pacingDeadline{};
         {
             std::unique_lock lock(m_eventMutex);
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = knownNow != std::chrono::steady_clock::time_point{} ? knownNow : std::chrono::steady_clock::now();
+            knownNow = {};
             // PS2X_VSYNC_CATCHUP: only VBlankStart is paced to the host clock. Events inside a frame (VBlankEnd,
             // DMAC, alarms) fire as soon as their guest cycle is reached, as on the console; waiting for their host
             // time stalled the EE ~15% of gameplay while the game was already behind real time (12-12 sampler).
