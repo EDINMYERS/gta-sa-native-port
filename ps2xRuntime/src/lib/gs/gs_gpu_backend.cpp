@@ -909,8 +909,8 @@ struct GSGpuBackend::Impl
     }
 
     // A shader body for one drawing resolution. At 1 the parts for larger ones ("#if RES > 1" ... "#else" ... "#endif") are
-    // taken out here, not by the GLSL preprocessor, so the text stays byte for byte what it was before they existed and the
-    // driver finds it in its shader cache: without the cache it needs 20 s and more to build kDrawFsBody (12-23).
+    // taken out here, not by the GLSL preprocessor, so a change to them leaves the text at 1, and with it the driver's shader
+    // cache, alone.
     static std::string forScale(const std::string &body, uint32_t res)
     {
         if (res > 1u)
