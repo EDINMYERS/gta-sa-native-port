@@ -962,6 +962,96 @@ namespace
         std::memcpy(host.guest.data() + 0xF00u, handler, sizeof(handler));
     }
 
+    // Starts a thread that starts a sound transfer inside CpuSuspendIntr, waits far longer than the transfer takes (marker
+    // 0x102F0 = 1), sets the marker to 2 and resumes interrupts. The transfer's interrupt handler copies the marker to 0x102F4.
+    void writeCriticalSectionDmaIrx(TestHost &host, uint32_t address)
+    {
+        constexpr uint32_t codeOffset = 0x100u;
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t createThreadStub = loadAddress + 0x154u;
+        constexpr uint32_t startThreadStub = loadAddress + 0x15Cu;
+        constexpr uint32_t sleepThreadStub = loadAddress + 0x164u;
+        constexpr uint32_t registerHandlerStub = loadAddress + 0x194u;
+        constexpr uint32_t enableIntrStub = loadAddress + 0x19Cu;
+        constexpr uint32_t suspendIntrStub = loadAddress + 0x1A4u;
+        constexpr uint32_t resumeIntrStub = loadAddress + 0x1ACu;
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = 0x300u; program.memsz = 0x500u; program.flags = 7u; program.align = 4u;
+
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const uint32_t entry[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,                 // addiu sp, -0x20; sw ra, 0x1c(sp)
+            0x3C040001u, 0x348401D0u,                 // a0 = thread parameters
+            jal(createThreadStub), 0x00000000u,
+            0x00402021u, 0x00002821u,                 // a0 = thread id, a1 = 0
+            jal(startThreadStub), 0x00000000u,
+            0x8FBF001Cu, 0x00001021u, 0x27BD0020u, 0x03E00008u, 0x00000000u,
+        };
+        const uint32_t thread[] = {
+            0x24040024u, 0x24050001u,                 // a0 = SPU2 core 0 transfer done (0x24), a1 = 1
+            0x3C060001u, 0x34C602C0u, 0x00003821u,    // a2 = handler, a3 = 0
+            jal(registerHandlerStub), 0x00000000u,
+            0x24040024u, jal(enableIntrStub), 0x00000000u,
+            0x3C040001u, 0x348402F8u,                 // a0 = &state
+            jal(suspendIntrStub), 0x00000000u,
+            0x3C080001u, 0x24090001u, 0xAD0902F0u,    // marker = 1
+            0x3C0B1F80u, 0x3C090004u, 0xAD6910C0u,    // channel 4: from 0x40000,
+            0x3C090004u, 0x35290010u, 0xAD6910C4u,    // 4 blocks of 16 words,
+            0x3C090100u, 0x35290201u, 0xAD6910C8u,    // to the SPU2, start
+            0x3C0A0002u,                              // t2 = 0x20000
+            0x254AFFFFu, 0x1540FFFEu, 0x00000000u,    // spin until t2 reaches zero
+            0x3C080001u, 0x24090002u, 0xAD0902F0u,    // marker = 2
+            0x3C040001u, 0x8C8402F8u, 0x00000000u,    // a0 = state
+            jal(resumeIntrStub), 0x00000000u,
+            jal(sleepThreadStub), 0x00000000u,
+            0x1000FFFDu, 0x00000000u,                 // sleep again if woken
+        };
+        const uint32_t handler[] = {
+            0x3C020001u, 0x8C4802F0u, 0x00000000u,    // t0 = marker
+            0xAC4802F4u, 0x03E00008u, 0x24020001u,    // seen = t0; return 1
+        };
+        static_assert(sizeof(thread) <= 0xC0u && sizeof(handler) <= 0x30u);
+        const uint32_t threadImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x61626874u, 0x00006573u, // "thbase"
+            0x03E00008u, 0x24000004u,                                 // CreateThread
+            0x03E00008u, 0x24000006u,                                 // StartThread
+            0x03E00008u, 0x24000018u,                                 // SleepThread
+            0u, 0u,
+        };
+        const uint32_t interruptImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x72746E69u, 0x006E616Du, // "intrman"
+            0x03E00008u, 0x24000004u,                                 // RegisterIntrHandler
+            0x03E00008u, 0x24000006u,                                 // EnableIntr
+            0x03E00008u, 0x24000011u,                                 // CpuSuspendIntr
+            0x03E00008u, 0x24000012u,                                 // CpuResumeIntr
+            0u, 0u,
+        };
+        const uint32_t threadParameters[] = {0x02000000u, 0u, loadAddress + 0x200u, 0x800u, 0x40u};
+
+        std::vector<uint8_t> segment(program.filesz, 0u);
+        const auto put = [&](uint32_t offset, const void *data, size_t size)
+        { std::memcpy(segment.data() + offset, data, size); };
+        put(0x000u, entry, sizeof(entry));
+        put(0x140u, threadImports, sizeof(threadImports));
+        put(0x180u, interruptImports, sizeof(interruptImports));
+        put(0x1D0u, threadParameters, sizeof(threadParameters));
+        put(0x200u, thread, sizeof(thread));
+        put(0x2C0u, handler, sizeof(handler));
+        std::memset(host.guest.data() + address, 0, codeOffset + 0x400u);
+        std::memcpy(host.guest.data() + address, &header, sizeof(header));
+        std::memcpy(host.guest.data() + address + sizeof(header), &program, sizeof(program));
+        std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+    }
+
     void writeCdvdLifecycleIrx(TestHost &host, uint32_t address)
     {
         constexpr uint32_t codeOffset = 0x100u;
@@ -1601,6 +1691,26 @@ int main()
         std::memcpy(&seenMarker, host.guest.data() + 0xA00u, sizeof(seenMarker));
         if (!expect(criticalResult.handled && seenMarker == 2u,
                     "The RPC server must wait until a preempted thread leaves CpuSuspendIntr")) return 1;
+    }
+
+    iop.reset();
+    {
+        // LIBSD changes the SPU2 ATTR register with load/change/store inside CpuSuspendIntr, and the handler that ends a
+        // transfer clears two bits of the same register: run in between, its change is lost and the channel stays "busy".
+        writeCriticalSectionDmaIrx(host, 0x100u);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 0, "Critical-section DMA module did not start")) return 1;
+        const auto word = [&](uint32_t at)
+        {
+            uint32_t value = 0u;
+            (void)iop.readMemory(at, &value, sizeof(value));
+            return value;
+        };
+        iop.runEeCycles(8u * 20000u);
+        if (!expect(word(0x000102F0u) == 1u, "The thread should be inside its critical section")) return 1;
+        if (!expect(word(0x000102F4u) == 0u, "An interrupt handler ran while a thread had interrupts suspended")) return 1;
+        iop.runEeCycles(8u * 800000u);
+        if (!expect(word(0x000102F0u) == 2u, "The thread should have left its critical section")) return 1;
+        if (!expect(word(0x000102F4u) == 2u, "The held-back interrupt must run once interrupts are back on")) return 1;
     }
 
     iop.reset();

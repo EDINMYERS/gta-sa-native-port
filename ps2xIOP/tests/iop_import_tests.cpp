@@ -537,6 +537,34 @@ namespace
         return expect(running != nullptr && running->id == waker, "the preempted thread goes on before others of its priority");
     }
 
+    bool testInterruptSwitchBelongsToTheThread()
+    {
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+        const int first = startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
+        const int second = startTestThread(kernel, memory, 0x3040u, 0x20000u, 40u);
+        IopThread *running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == first, "the urgent thread should run first"))
+            return false;
+        memory.setInterruptControl(0u);                            // CpuSuspendIntr
+        (void)kernel.dispatchThreadImport(24u, running->cpu, 0u); // SleepThread, with interrupts still off
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+        if (!expect(memory.interruptControl() == 1u, "a sleeping thread must not hold interrupts back"))
+            return false;
+
+        running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == second && memory.interruptControl() == 1u, "the next thread has interrupts on"))
+            return false;
+        running->cpu.gpr[4] = static_cast<uint32_t>(first);
+        (void)kernel.dispatchThreadImport(25u, running->cpu, 0u); // WakeupThread
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+
+        running = kernel.beginNextReady(0u);
+        return expect(running != nullptr && running->id == first && memory.interruptControl() == 0u,
+                      "the thread that suspended interrupts goes on with them off");
+    }
+
     bool testRpcServerKeepsItsThreadPriority()
     {
         // An RPC handler stands in for its server thread, so the emulator must know that thread's
@@ -1165,7 +1193,7 @@ int main()
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testStreamLockDeadlockFix() || !testSignalSemaSwitchesToTheMoreUrgentThreadAtOnce() ||
-        !testWakingAThreadOnlyPreemptsWhenItIsMoreUrgent() ||
+        !testWakingAThreadOnlyPreemptsWhenItIsMoreUrgent() || !testInterruptSwitchBelongsToTheThread() ||
         !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testKprintfAndFormatterEdgeCases() ||
         !testLookCtypeTableClassifiesCharacters())

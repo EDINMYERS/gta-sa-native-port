@@ -494,6 +494,10 @@ namespace ps2x::iop::detail
             {
                 if (!step(cpu))
                     break;
+                // CpuSuspendIntr holds every interrupt back until CpuResumeIntr. LIBSD relies on it: it changes the SPU2
+                // ATTR register with load/change/store there, and its DMA handler clears two bits of the same register.
+                if (memory.interruptControl() == 0u)
+                    continue;
                 if (!servicingDmaInterrupts && totalCycles >= earliestDmaInterrupt)
                     servicePendingDmaInterrupts();
                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
@@ -651,9 +655,12 @@ namespace ps2x::iop::detail
                 while (totalCycles < target)
                 {
                     advanceSpu2();
-                    servicePendingDmaInterrupts();
-                    servicePendingGuestCallbacks();
-                    timrman.serviceDue(totalCycles, *this);
+                    if (!kernel.hasCriticalSectionInProgress()) // a slice that ended inside CpuSuspendIntr goes on first
+                    {
+                        servicePendingDmaInterrupts();
+                        servicePendingGuestCallbacks();
+                        timrman.serviceDue(totalCycles, *this);
+                    }
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
                     {
@@ -902,7 +909,8 @@ namespace ps2x::iop::detail
                 memory.advanceSpu2(frames, spu2Output);
                 spu2Cycle += static_cast<uint64_t>(frames) * IopSpu2::kCyclesPerSample;
                 schedulePendingDma();
-                servicePendingDmaInterrupts();
+                if (!kernel.hasCriticalSectionInProgress())
+                    servicePendingDmaInterrupts();
                 if (spu2Output.size() >= kFlushFrames * 2u)
                 {
                     host.audioOutput(spu2Output.data(), spu2Output.size() / 2u);

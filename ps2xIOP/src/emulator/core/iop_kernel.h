@@ -46,6 +46,8 @@ namespace ps2x::iop::detail
         // ready, and with interrupts suspended (CpuSuspendIntr) not even that can preempt it.
         bool sliceEnded = false;
         bool sliceEndedWithInterruptsOff = false;
+        // I_CTRL belongs to the thread context on the console: a switch restores the next thread's own state.
+        uint32_t interruptControl = 1u;
         // This thread woke a more urgent one (SignalSema, SetEventFlag, StartThread...) and gave way to it.
         bool preempted = false;
     };

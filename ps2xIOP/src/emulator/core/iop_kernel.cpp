@@ -99,6 +99,7 @@ namespace ps2x::iop::detail
             thread.cpu.gpr[28] = cpu.gpr[28];
             thread.cpu.gpr[29] = alignUp(thread.stackBase + thread.stackSize, 16u) - 16u;
             thread.cpu.gpr[31] = kThreadReturnSentinel;
+            thread.interruptControl = 1u;
             thread.state = IopThreadState::Ready;
             setV0(0);
             giveWayToMoreUrgent(cpu);
@@ -768,6 +769,7 @@ namespace ps2x::iop::detail
         next->state = IopThreadState::Running;
         next->cpu.stopped = false;
         next->cpu.yielded = false;
+        m_memory.setInterruptControl(next->interruptControl);
         return next;
     }
 
@@ -797,6 +799,8 @@ namespace ps2x::iop::detail
             thread.sliceEndedWithInterruptsOff = !thread.cpu.yielded && m_memory.interruptControl() == 0u;
         }
         thread.preempted = false;
+        thread.interruptControl = m_memory.interruptControl();
+        m_memory.setInterruptControl(1u);
         m_currentThread = nullptr;
         cleanupDeadThreads();
     }
