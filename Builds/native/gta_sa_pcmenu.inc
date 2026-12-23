@@ -12,7 +12,10 @@
 //   Fullscreen      borderless fullscreen, same as F11 (runtime g_ps2xFullscreen, ps2_runtime.cpp).
 //   Anti Aliasing   FXAA when the frame is drawn to the window (runtime g_ps2xAntiAlias, ps2_runtime.cpp).
 //   Upscaling       OFF = plain scaling to the window, FSR = FSR 1 (runtime g_ps2xUpscale, ps2_present_upscale.h).
-//   Resolution      how large the GPU renderer draws the game: 1 to 4 times the PS2's 640x448 (g_ps2xGsScale).
+//   Resolution      the usual 4:3 and 16:9 sizes (kResolutions). The GPU renderer draws in whole multiples of the PS2's
+//                   640x448 (g_ps2xGsScale), so a size picks the multiple that reaches its height; the picture is then
+//                   scaled to the window or screen. It also sets the window's size, and turns Widescreen on for a 16:9
+//                   size and off for a 4:3 one. Widescreen can still be changed afterwards.
 // The Quit Game confirm (gta_sa_frontend) gets an "Are you sure?" line above No / Yes, as on PC.
 // The Display settings are kept between sessions in <save folder>\..\gta_sa_port_settings.ini, the role of the
 // PC's gta_sa.set (PS2 SaveSettings 0x2412D0 is an empty stub: the PS2 kept them only inside save games).
@@ -53,6 +56,7 @@ extern std::atomic<int> g_ps2xUpscale;   // ps2_runtime.cpp: 1 = FSR 1 when the 
 #endif
 #if GTA_HAVE_GS_SCALE
 extern std::atomic<int> g_ps2xGsScale;   // gs_gpu_backend.cpp: drawing resolution, times the PS2's
+extern std::atomic<uint32_t> g_ps2xWindowSize; // ps2_runtime.cpp: window size outside fullscreen, width << 16 | height
 #endif
 extern std::atomic<int> g_ps2xMouseInvertY; // ps2_pad.cpp: 1 = mouse up/down inverted (F3 flips it)
 
@@ -86,6 +90,20 @@ namespace gta_sa_pcmenu
 #endif
         kRowCount, kMouseInvert = kRowCount, kOptCount
     };
+#if GTA_HAVE_GS_SCALE
+    struct Resolution { const char *text; int width, height, scale; };
+    // scale * 448 rows reach the height (640 x 480 and 1600 x 900 miss it by 7 % and 0.4 %).
+    constexpr Resolution kResolutions[] = {
+        {"640 x 480", 640, 480, 1}, {"800 x 600", 800, 600, 2}, {"1024 x 768", 1024, 768, 2}, {"1280 x 960", 1280, 960, 3},
+        {"1600 x 1200", 1600, 1200, 3},
+        {"1280 x 720", 1280, 720, 2}, {"1366 x 768", 1366, 768, 2}, {"1600 x 900", 1600, 900, 2},
+        {"1920 x 1080", 1920, 1080, 3}, {"2560 x 1440", 2560, 1440, 4}, {"3840 x 2160", 3840, 2160, 5},
+    };
+    constexpr int kResolutionCount = static_cast<int>(sizeof(kResolutions) / sizeof(kResolutions[0]));
+    inline bool isWide(const Resolution &r) { return r.width * 10 > r.height * 15; }
+    int s_resolution = 0; // index in kResolutions; 0 = the PS2's own drawing size
+#endif
+
     // min..max: the values a row steps through (0..1 = off / on).
     struct OptDef { const char *key, *label, *ini, *env; int min = 0, max = 1; };
     constexpr OptDef kOpts[kOptCount] = {
@@ -95,7 +113,7 @@ namespace gta_sa_pcmenu
         {"PCX_AAS", "Anti Aliasing", "AntiAliasing", "PS2X_AA"},
         {"PCX_UPS", "Upscaling", "Upscaling", "PS2X_UPSCALE"},
 #if GTA_HAVE_GS_SCALE
-        {"PCX_RES", "Resolution", "Resolution", "PS2X_GS_SCALE", 1, 4},
+        {"PCX_RES", "Resolution", "Resolution", "PS2X_GS_SCALE", 0, kResolutionCount - 1},
 #endif
         {nullptr, nullptr, "InvertMouseY", "PS2X_MOUSE_INVERT_Y"},
     };
@@ -148,7 +166,7 @@ namespace gta_sa_pcmenu
         case kAntiAlias: return g_ps2xAntiAlias.load(std::memory_order_relaxed) != 0;
         case kUpscale: return g_ps2xUpscale.load(std::memory_order_relaxed) != 0;
 #if GTA_HAVE_GS_SCALE
-        case kResolution: return g_ps2xGsScale.load(std::memory_order_relaxed);
+        case kResolution: return s_resolution;
 #endif
         case kMouseInvert: return g_ps2xMouseInvertY.load(std::memory_order_relaxed) != 0;
         default: return 0;
@@ -165,7 +183,14 @@ namespace gta_sa_pcmenu
         case kAntiAlias: g_ps2xAntiAlias.store(v, std::memory_order_relaxed); break;
         case kUpscale: g_ps2xUpscale.store(v, std::memory_order_relaxed); break;
 #if GTA_HAVE_GS_SCALE
-        case kResolution: g_ps2xGsScale.store(v, std::memory_order_relaxed); break;
+        case kResolution:
+        {
+            s_resolution = v;
+            const Resolution &r = kResolutions[v];
+            g_ps2xGsScale.store(r.scale, std::memory_order_relaxed);
+            g_ps2xWindowSize.store(static_cast<uint32_t>(r.width) << 16 | static_cast<uint32_t>(r.height), std::memory_order_relaxed);
+            break;
+        }
 #endif
         case kMouseInvert: g_ps2xMouseInvertY.store(v, std::memory_order_relaxed); break;
         default: break;
@@ -187,8 +212,24 @@ namespace gta_sa_pcmenu
 
     // Our labels and the values other than the game's own ON / OFF, in guest memory the game never touches (the
     // callback-stack area, as in gta_sa_hints.inc): kRowCount option labels, then these.
-    enum Text : uint32_t { kTextAdvanced = kRowCount, kTextBack, kTextFsr, kTextRes1, kTextRes2, kTextRes3, kTextRes4, kTextCount };
-    constexpr const char *kTexts[] = {"Advanced", "Back", "FSR", "640 x 448", "1280 x 896", "1920 x 1344", "2560 x 1792"};
+    enum Text : uint32_t { kTextAdvanced = kRowCount, kTextBack, kTextFsr, kTextFirstRes,
+#if GTA_HAVE_GS_SCALE
+        kTextCount = kTextFirstRes + kResolutionCount
+#else
+        kTextCount = kTextFirstRes
+#endif
+    };
+    constexpr const char *kTexts[] = {"Advanced", "Back", "FSR"};
+    inline const char *textFor(uint32_t i)
+    {
+        if (i < kRowCount)
+            return kOpts[i].label;
+#if GTA_HAVE_GS_SCALE
+        if (i >= kTextFirstRes)
+            return kResolutions[i - kTextFirstRes].text;
+#endif
+        return kTexts[i - kRowCount];
+    }
     constexpr uint32_t kTextSize = 16u;
     uint32_t s_texts = 0;
     inline uint32_t textAddr(uint32_t i) { return s_texts + i * kTextSize; }
@@ -203,7 +244,7 @@ namespace gta_sa_pcmenu
         {
             char *p = reinterpret_cast<char *>(ram(rdram, textAddr(i)));
             std::memset(p, 0, kTextSize);
-            std::strncpy(p, i < kRowCount ? kOpts[i].label : kTexts[i - kRowCount], kTextSize - 1u);
+            std::strncpy(p, textFor(i), kTextSize - 1u);
         }
         return true;
     }
@@ -214,7 +255,7 @@ namespace gta_sa_pcmenu
             return textAddr(kTextFsr);
 #if GTA_HAVE_GS_SCALE
         if (o == kResolution)
-            return textAddr(kTextRes1 + static_cast<uint32_t>(std::clamp(optValue(o), 1, 4)) - 1u);
+            return textAddr(kTextFirstRes + static_cast<uint32_t>(s_resolution));
 #endif
         return 0u;
     }
@@ -279,8 +320,16 @@ namespace gta_sa_pcmenu
                 // A launcher value the player did not change is for this run only: the file keeps its own.
                 const bool launcherValue = std::getenv(kOpts[o].env) != nullptr && s.opt[o] == s_loadedOpt[o];
                 const int v = launcherValue ? s_fileOpt[o] : s.opt[o];
-                if (v >= 0)
-                    out << kOpts[o].ini << '=' << v << '\n';
+                if (v < 0)
+                    continue;
+#if GTA_HAVE_GS_SCALE
+                if (o == kResolution) // as text, so the list can change
+                {
+                    out << kOpts[o].ini << '=' << kResolutions[v].width << 'x' << kResolutions[v].height << '\n';
+                    continue;
+                }
+#endif
+                out << kOpts[o].ini << '=' << v << '\n';
             }
             for (size_t i = 0; i < kFemCount; ++i)
                 out << kFemFields[i].ini << '=' << s.fem[i] << '\n';
@@ -299,7 +348,7 @@ namespace gta_sa_pcmenu
     // fields after the game's own init: on the first menu frame or, when the game starts without a menu (no save to
     // load), on the first gameplay frame (gta_sa_pcinput.inc).
     template <typename Fn>
-    void forEachSetting(Fn &&fn) // fn(name, value)
+    void forEachSetting(Fn &&fn) // fn(name, value); Resolution (width x height): its place in the list, or left out
     {
         std::ifstream in(settingsPath());
         for (std::string line; in && std::getline(in, line);)
@@ -307,7 +356,21 @@ namespace gta_sa_pcmenu
             const size_t eq = line.find('=');
             if (line.empty() || line[0] == ';' || eq == std::string::npos)
                 continue;
-            fn(line.substr(0, eq), std::strtol(line.c_str() + eq + 1, nullptr, 10));
+            const std::string name = line.substr(0, eq);
+            char *rest = nullptr;
+            long value = std::strtol(line.c_str() + eq + 1, &rest, 10);
+#if GTA_HAVE_GS_SCALE
+            if (name == kOpts[kResolution].ini)
+            {
+                const long height = rest && *rest == 'x' ? std::strtol(rest + 1, nullptr, 10) : 0;
+                const auto *r = std::find_if(std::begin(kResolutions), std::end(kResolutions),
+                                             [&](const Resolution &e) { return e.width == value && e.height == height; });
+                if (r == std::end(kResolutions))
+                    continue;
+                value = static_cast<long>(r - std::begin(kResolutions));
+            }
+#endif
+            fn(name, value);
         }
     }
 
@@ -335,7 +398,8 @@ namespace gta_sa_pcmenu
                   << s_loadedOpt[kMipMapping] << " fullscreen=" << s_loadedOpt[kFullscreen] << " anti-aliasing="
                   << s_loadedOpt[kAntiAlias] << " upscaling=" << s_loadedOpt[kUpscale]
 #if GTA_HAVE_GS_SCALE
-                  << " resolution=" << s_loadedOpt[kResolution]
+                  << " resolution=" << kResolutions[s_loadedOpt[kResolution]].text << " (drawn at "
+                  << g_ps2xGsScale.load(std::memory_order_relaxed) << "x)"
 #endif
                   << " mouse inverted=" << s_loadedOpt[kMouseInvert] << std::endl;
     }
@@ -600,6 +664,10 @@ namespace gta_sa_pcmenu
         const bool down = getRegU32(ctx, 31) == kRaLeftRight && static_cast<int8_t>(getRegU32(ctx, 19)) < 0;
         const int first = down ? kOpts[o].max : kOpts[o].min, last = down ? kOpts[o].min : kOpts[o].max;
         setOpt(o, optValue(o) == last ? first : optValue(o) + (down ? -1 : 1));
+#if GTA_HAVE_GS_SCALE
+        if (o == kResolution)
+            ram(rdram, kFem + 0x4Fu)[0] = isWide(kResolutions[s_resolution]) ? 1u : 0u; // the game's own Widescreen setting
+#endif
         std::cout << "[gta_sa:pcmenu] " << kOpts[o].label << " -> " << optValue(o) << std::endl;
         ctx->pc = getRegU32(ctx, 31); // the game's toggle is skipped (it would flip Subtitles)
     }
