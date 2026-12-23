@@ -897,7 +897,7 @@ namespace ps2x::iop::detail
                 const uint64_t due = (totalCycles - spu2Cycle) / IopSpu2::kCyclesPerSample;
                 // Stop at each AutoDMA block so a completion IRQ can restart the stream before the next pull.
                 const uint32_t frames = static_cast<uint32_t>(std::min<uint64_t>(due, memory.spu2FramesUntilBlock()));
-                memory.mixSpu2(frames, spu2Output);
+                memory.advanceSpu2(frames, spu2Output);
                 spu2Cycle += static_cast<uint64_t>(frames) * IopSpu2::kCyclesPerSample;
                 schedulePendingDma();
                 servicePendingDmaInterrupts();

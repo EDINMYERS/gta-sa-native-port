@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <random>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -630,6 +632,120 @@ namespace
             return false;
         return true;
     }
+    // advance() lets frames wait and mixes them in batches, voice by voice. Nothing outside may notice: the same random
+    // traffic, mixed one frame at a time, has to give the same samples, register reads and interrupts at the same frame.
+    bool testBatchedMixingMatchesSingleFrames()
+    {
+        setReverbSwitch("");
+        for (uint32_t seed = 1u; seed <= 24u; ++seed)
+        {
+            std::mt19937 rng(seed);
+            const auto pick = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+            std::vector<uint8_t> iop(0x200000u);
+            IopSpu2 single{std::span<uint8_t>(iop)}, batched{std::span<uint8_t>(iop)};
+            const auto write = [&](uint32_t offset, uint32_t value)
+            {
+                single.write16(kSpu + offset, static_cast<uint16_t>(value));
+                batched.write16(kSpu + offset, static_cast<uint16_t>(value));
+            };
+            const auto address = [&](uint32_t offset, uint32_t value)
+            {
+                write(offset, value >> 16u);
+                write(offset + 2u, value & 0xFFFFu);
+            };
+            for (uint32_t block = 0; block < 0x800u; ++block) // looping, ending and loop start blocks
+            {
+                const uint32_t kind = pick(16u), flags = kind < 11u ? 0u : (kind < 13u ? 4u : (kind < 15u ? 3u : 1u));
+                const uint16_t head = static_cast<uint16_t>(flags << 8u | pick(5u) << 4u | (2u + pick(9u)));
+                std::memcpy(&iop[0x10000u + block * 16u], &head, 2u);
+                for (uint32_t i = 2u; i < 16u; ++i)
+                    iop[0x10000u + block * 16u + i] = static_cast<uint8_t>(rng());
+            }
+            address(0x1A8u, 0u);
+            (void)single.startDma(0u, 0x10000u, 0x8000u, true);
+            (void)batched.startDma(0u, 0x10000u, 0x8000u, true);
+            const bool reverb = (seed & 1u) != 0u, special = seed % 5u == 0u;
+            for (uint32_t core = 0; core < 2u; ++core)
+            {
+                const uint32_t base = core * kCore1, globals = 0x760u + core * 0x28u;
+                write(base + 0x198u, core != 0u ? 0xF0Cu : 0xF00u);
+                for (const uint32_t reg : {0x188u, 0x18Au, 0x190u, 0x192u})
+                    write(base + reg, 0xFFFFu);
+                for (uint32_t i = 0; i < 8u; ++i)
+                    write(globals + i * 2u, i < 2u ? 0x3FFFu : 0x7FFFu);
+                if (reverb)
+                {
+                    address(base + 0x2E0u, 0xE8000u + core * 0x10000u);
+                    write(base + 0x33Cu, 0xEu + core);
+                    for (uint32_t i = 0; i < 22u; ++i)
+                        address(base + 0x2E4u + i * 4u, pick(0x2000u));
+                    for (uint32_t i = 0; i < 10u; ++i)
+                        write(globals + 0x14u + i * 2u, rng());
+                    if (seed % 3u == 0u)
+                        write(base + 0x18Cu, 0xFFFFu);
+                }
+                write(base + 0x19Au, reverb ? 0xC080u : 0xC000u);
+            }
+
+            std::vector<int16_t> expected, actual;
+            for (uint32_t step = 0; step < 24000u; ++step)
+            {
+                const uint32_t frames = std::min(pick(8u) != 0u ? 1u : 1u + pick(40u), batched.framesUntilBlock());
+                uint32_t events = 0u;
+                for (uint32_t i = 0; i < frames; ++i)
+                {
+                    single.generate(1u, expected);
+                    events |= single.takeEvents();
+                }
+                batched.advance(frames, actual);
+                if (!expect(batched.takeEvents() == events, "a batch must raise interrupts in the same step as single frames"))
+                    return false;
+                if (pick(24u) != 0u)
+                    continue;
+                const uint32_t core = pick(2u) * kCore1, voice = pick(24u), base = core + voice * 16u;
+                switch (pick(8u))
+                {
+                case 0u:
+                    write(base + pick(2u) * 2u, 0x8000u | pick(4u) << 13u | (0x30u + pick(0x20u)));
+                    break;
+                case 1u:
+                    write(core + (voice < 16u ? 0x1A4u : 0x1A6u), 1u << (voice & 15u));
+                    break;
+                case 2u: // interrupt when a voice reads this block
+                    write(core + 0x19Au, reverb ? 0xC080u : 0xC000u);
+                    address(core + 0x19Cu, pick(0x4000u));
+                    write(core + 0x19Au, reverb ? 0xC0C0u : 0xC040u);
+                    break;
+                case 3u:
+                    if (special)
+                        write(core + 0x180u + pick(4u) * 2u, pick(2u) << pick(16u)); // pitch modulation, noise
+                    break;
+                case 4u:
+                {
+                    const uint32_t reg = pick(2u) != 0u ? base + 0xAu + pick(3u) * 2u : core + 0x1C0u + voice * 12u + pick(6u) * 2u;
+                    if (!expect(single.read16(kSpu + reg) == batched.read16(kSpu + reg), "a register read must see every frame that is due"))
+                        return false;
+                    break;
+                }
+                default:
+                    write(base, pick(0x4000u));
+                    write(base + 2u, pick(0x4000u));
+                    write(base + 4u, 0x100u + pick(0x2000u));
+                    write(base + 6u, 0xFFu);
+                    write(base + 8u, 0x1FC0u | pick(0x40u));
+                    address(core + 0x1C0u + voice * 12u, pick(0x800u) * 8u);
+                    write(core + (voice < 16u ? 0x1A0u : 0x1A2u), 1u << (voice & 15u));
+                    break;
+                }
+            }
+            single.generate(1u, expected);
+            batched.generate(1u, actual);
+            if (!expect(actual == expected, "batches must give the same samples as single frames") ||
+                !expect(std::any_of(expected.begin(), expected.end(), [](int16_t sample) { return sample > 1000; }), "the test must make sound"))
+                return false;
+        }
+        return true;
+    }
 }
 
 int main()
@@ -637,7 +753,8 @@ int main()
     if (!testAdpcmDecode() || !testVoicePlaysAndEnds() || !testVoiceIrqAndKeyOff() || !testDmaWritesSoundRam() ||
         !testAutoDmaStreamsPcm() || !testReverbAddressing() || !testSweepCurves() ||
         !testMasterVolumeSweep() || !testReverbDelay() || !testNoiseVoice() || !testPitchModulation() ||
-        !testGaussTable() || !testGaussInterpolation() || !testInterpolationSwitch() || !testReverbIrq())
+        !testGaussTable() || !testGaussInterpolation() || !testInterpolationSwitch() || !testReverbIrq() ||
+        !testBatchedMixingMatchesSingleFrames())
         return EXIT_FAILURE;
     std::cout << "ps2xIOP SPU2 tests passed\n";
     return EXIT_SUCCESS;

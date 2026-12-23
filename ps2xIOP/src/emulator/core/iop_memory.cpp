@@ -330,6 +330,17 @@ namespace ps2x::iop::detail
     void IopMemory::mixSpu2(uint32_t frames, std::vector<int16_t> &out)
     {
         m_spu2.generate(frames, out);
+        publishSpu2Events();
+    }
+
+    void IopMemory::advanceSpu2(uint32_t frames, std::vector<int16_t> &out)
+    {
+        m_spu2.advance(frames, out);
+        publishSpu2Events();
+    }
+
+    void IopMemory::publishSpu2Events()
+    {
         for (uint32_t core = 0; core < 2u; ++core)
         {
             const uint32_t chcr = core == 0u ? kDmaSpu0Chcr : kDmaSpu1Chcr;

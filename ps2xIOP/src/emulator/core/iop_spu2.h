@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace ps2x::iop::detail
@@ -35,6 +36,10 @@ namespace ps2x::iop::detail
 
         void write(uint16_t value);
         void tick();
+        // Ticks after the last one that only count, i.e. leave the level as it is (all of them when idle).
+        [[nodiscard]] uint32_t quietTicks() const;
+        // The same as `ticks` calls of tick().
+        void advance(uint32_t ticks);
     };
 
     // Reverb work area [ESA, (EEA << 16) | 0xFFFF] (word addresses). The reverb address registers are
@@ -67,6 +72,7 @@ namespace ps2x::iop::detail
         static constexpr uint32_t kSampleRate = 48000u;
         static constexpr uint32_t kVoicesPerCore = 24u;
         static constexpr uint32_t kAdmaBlockFrames = 256u;
+        static constexpr uint32_t kBatchFrames = 64u; // 1.3 ms
         static constexpr int kIrq = 9;
 
         enum Event : uint32_t
@@ -86,17 +92,36 @@ namespace ps2x::iop::detail
         // Starts DMA channel 4 (core 0) or 7 (core 1). Returns false for AutoDMA, which drains at the
         // playback rate and reports completion through takeEvents().
         bool startDma(uint32_t core, uint32_t madr, uint32_t bytes, bool toSpu);
-        void stopAutoDma(uint32_t core) noexcept { m_cores[core & 1u].adma.active = false; }
+        void stopAutoDma(uint32_t core)
+        {
+            catchUp();
+            m_cores[core & 1u].adma.active = false;
+        }
         [[nodiscard]] bool autoDmaActive(uint32_t core) const noexcept { return m_cores[core & 1u].adma.active; }
         [[nodiscard]] uint32_t autoDmaAddress(uint32_t core) const noexcept { return m_cores[core & 1u].adma.address; }
 
         // Frames until an AutoDMA core pulls its next 256-frame block; DMA completions only happen there.
-        [[nodiscard]] uint32_t framesUntilBlock() const noexcept { return kAdmaBlockFrames - m_admaFrame; }
+        [[nodiscard]] uint32_t framesUntilBlock() const noexcept
+        {
+            return kAdmaBlockFrames - (m_admaFrame + m_deferred) % kAdmaBlockFrames;
+        }
         // Appends `frames` interleaved stereo samples.
         void generate(uint32_t frames, std::vector<int16_t> &out);
+        // The same samples, but in batches: while game code runs, time passes a sample or less at a call, and
+        // mixing 48 voices for a single frame costs far more than its share of a block. Frames wait until
+        // enough of them are due, and are mixed before anything can tell the difference: a register access,
+        // a DMA transfer, or a frame that could raise an interrupt or finish an AutoDMA transfer.
+        void advance(uint32_t frames, std::vector<int16_t> &out);
         [[nodiscard]] uint32_t takeEvents() noexcept;
 
-        [[nodiscard]] std::span<uint16_t> ram() noexcept { return m_ram; }
+        // Direct access to the sound RAM. Writes through it are not seen, so the reverb no longer skips
+        // work on the assumption that its work area is still empty.
+        [[nodiscard]] std::span<uint16_t> ram()
+        {
+            catchUp();
+            m_ramExposed = true;
+            return m_ram;
+        }
 
     private:
         enum class Phase : uint8_t
@@ -156,6 +181,11 @@ namespace ps2x::iop::detail
             uint32_t cursor = 0u; // position in the work area, one word per half-rate step
             bool odd = false;
             bool idle = true; // rings hold only zeros
+            // An empty reverb stays empty: with silent input, silent rings and a work area of zeros a step
+            // writes zeros over zeros, so only the positions have to move.
+            uint32_t silentFrames = 0u; // frames in a row that stored zeros in all rings
+            bool areaEmpty = false;     // the work area was scanned and nothing was written to it since
+            uint32_t nextScan = 0u;     // frames until it is worth scanning again
         };
 
         struct Core
@@ -187,7 +217,25 @@ namespace ps2x::iop::detail
         void loadBlock(uint32_t coreIndex, Voice &voice, uint32_t voiceIndex);
         int32_t nextSample(uint32_t coreIndex, Voice &voice, uint32_t voiceIndex);
         static void tickEnvelope(Voice &voice);
+        static uint32_t quietEnvelopeTicks(const Voice &voice);
         static void tickNoise(Core &core);
+        static void advanceNoise(Core &core, uint32_t frames);
+        // The two mixers give the same samples and state. By voice is the fast one; by frame also handles
+        // what ties voices together inside a frame (pitch modulation, noise, reads of the reverb area).
+        void mix(uint32_t frames, std::vector<int16_t> &out);
+        void catchUp();
+        // Frames from now on that certainly raise no event.
+        [[nodiscard]] uint32_t framesWithoutEvents() const;
+        void mixByFrame(uint32_t frames, int16_t *out);
+        void mixByVoice(uint32_t frames, int16_t *out);
+        [[nodiscard]] bool canMixByVoice() const;
+        void mixVoice(uint32_t coreIndex, uint32_t voiceIndex, uint32_t frames, int32_t *left, int32_t *right,
+                      int32_t *wetLeft, int32_t *wetRight);
+        // Reverb work area of a core as (start, size); size 0 when it is not usable.
+        [[nodiscard]] std::pair<uint32_t, uint32_t> reverbArea(const Core &core) const;
+        [[nodiscard]] bool reverbIsEmpty(uint32_t coreIndex, uint32_t frames);
+        static void skipEmptyReverb(Reverb &reverb, uint32_t size, uint32_t frames);
+        void noteRamWrite(uint32_t start, uint32_t count);
         void pullAdmaBlock(uint32_t coreIndex);
         // One 48 kHz frame of wet input in, wet output (before EVOL) out.
         void processReverb(uint32_t coreIndex, int32_t wetLeft, int32_t wetRight, int32_t &outLeft, int32_t &outRight);
@@ -204,5 +252,9 @@ namespace ps2x::iop::detail
         uint32_t m_events = 0u;
         bool m_reverbEnabled = true;
         bool m_linearInterp = false;
+        bool m_ramExposed = false;
+        uint32_t m_deferred = 0u;                // frames due but not mixed yet, see advance()
+        uint32_t m_deferLimit = 0u;              // how many may wait
+        std::vector<int16_t> m_deferredOutput;   // mixed by catchUp(), handed out by the next call
     };
 }

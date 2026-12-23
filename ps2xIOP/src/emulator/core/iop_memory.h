@@ -137,6 +137,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool hasDmaStart() const noexcept { return !m_dmaStarts.empty(); }
         // Mixes SPU2 output in emulated time and queues the IRQs and AutoDMA completions it caused.
         void mixSpu2(uint32_t frames, std::vector<int16_t> &out);
+        // As mixSpu2(), but frames that nothing can notice yet are mixed later, in batches (IopSpu2::advance).
+        void advanceSpu2(uint32_t frames, std::vector<int16_t> &out);
         [[nodiscard]] uint32_t spu2FramesUntilBlock() const noexcept { return m_spu2.framesUntilBlock(); }
         [[nodiscard]] IopSpu2 &spu2() noexcept { return m_spu2; }
         // Attaches a raw memory card image to a SIO2 port; a missing file is created blank on first access.
@@ -146,6 +148,7 @@ namespace ps2x::iop::detail
         [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
 
     private:
+        void publishSpu2Events(); // AutoDMA progress and interrupts after a mix
         [[nodiscard]] uint8_t read8Slow(uint32_t address) const;
         [[nodiscard]] uint16_t read16Slow(uint32_t address) const;
         [[nodiscard]] uint32_t read32Slow(uint32_t address) const;
