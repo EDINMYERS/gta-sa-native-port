@@ -46,6 +46,8 @@ namespace ps2x::iop::detail
         // ready, and with interrupts suspended (CpuSuspendIntr) not even that can preempt it.
         bool sliceEnded = false;
         bool sliceEndedWithInterruptsOff = false;
+        // This thread woke a more urgent one (SignalSema, SetEventFlag, StartThread...) and gave way to it.
+        bool preempted = false;
     };
 
     class IopKernel
@@ -108,6 +110,8 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] bool referThreadStatus(int id, uint32_t outputAddress);
         void wakeOneSemaphore(int id);
+        // Ends the running thread's slice when its own kernel call made a more urgent thread ready.
+        void giveWayToMoreUrgent(IopCpuState &cpu);
         [[nodiscard]] static bool eventSatisfied(const EventFlag &event, uint32_t bits, uint32_t mode);
         void wakeEventWaiters(EventFlag &event);
 

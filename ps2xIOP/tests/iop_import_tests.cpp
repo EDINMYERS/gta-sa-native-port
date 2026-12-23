@@ -412,6 +412,131 @@ namespace
                       "once interrupts are back on, the higher-priority thread must run");
     }
 
+    // The loader and music threads of GTA San Andreas' IOPAUDIO.IRX (our own words, same shape). The loader (52) signals
+    // "chunk loaded" and then does "--requests" without a lock; the music thread (51) does "++requests" when it wakes. This
+    // only works because SignalSema hands the CPU to the more urgent thread at once. Whatever the length of the
+    // emulator's slices, no request may get lost: that leaves both threads asleep for good.
+    bool testSignalSemaSwitchesToTheMoreUrgentThreadAtOnce()
+    {
+        constexpr uint32_t kLoader = 0x1000u, kMusic = 0x2000u, kSignal = 0x3000u, kWait = 0x3010u, kRequests = 0x4000u, kLoaded = 0x4004u;
+        const auto li = [](uint32_t rt, uint32_t v) { return 0x24000000u | (rt << 16u) | v; };
+        const auto jal = [](uint32_t to) { return 0x0C000000u | (to >> 2u); };
+        const auto lw = [](uint32_t rt, uint32_t a) { return 0x8C000000u | (rt << 16u) | a; };
+        const auto sw = [](uint32_t rt, uint32_t a) { return 0xAC000000u | (rt << 16u) | a; };
+        const auto add = [](uint32_t r, int32_t v) { return 0x24000000u | (r << 21u) | (r << 16u) | (static_cast<uint32_t>(v) & 0xFFFFu); };
+        for (uint32_t slice = 1u; slice <= 48u; ++slice)
+        {
+            IopMemory memory;
+            IopCpuCore core(memory);
+            IopKernel kernel(memory);
+            kernel.reset();
+            const auto createSema = [&](uint32_t maximum)
+            {
+                memory.write32(0x5000u, 0u);
+                memory.write32(0x5004u, 0u);
+                memory.write32(0x5008u, 0u);
+                memory.write32(0x500Cu, maximum);
+                IopCpuState cpu{};
+                cpu.gpr[4] = 0x5000u;
+                (void)kernel.dispatchSemaphoreImport(4u, cpu);
+                return cpu.gpr[2];
+            };
+            const uint32_t wake = createSema(1u), loaded = createSema(1u);
+            const uint32_t loader[] = {
+                li(4u, wake), jal(kWait), 0u, 0x10000009u, 0u,            // wait(wake); b check
+                li(4u, loaded), jal(kSignal), 0u,                         // work: signal(loaded)
+                lw(3u, kRequests), 0u, add(3u, -1), sw(3u, kRequests), 0u, // --requests
+                lw(3u, kRequests), 0u, 0x1C60FFF5u, 0u,                    // check: if (requests > 0) goto work
+                0x1000FFEEu, 0u,                                          // loop
+            };
+            const uint32_t music[] = {
+                lw(2u, kRequests), li(4u, wake), add(2u, 1), jal(kSignal), sw(2u, kRequests), // ++requests; signal(wake)
+                li(4u, loaded), jal(kWait), 0u,                                               // wait(loaded)
+                add(17u, 1), sw(17u, kLoaded), 0x1000FFF5u, 0u,                               // ++chunks; loop
+            };
+            (void)memory.writeRam(kLoader, loader, sizeof(loader));
+            (void)memory.writeRam(kMusic, music, sizeof(music));
+            if (startTestThread(kernel, memory, 0x5100u, kLoader, 52u) <= 0 || startTestThread(kernel, memory, 0x5140u, kMusic, 51u) <= 0)
+                return expect(false, "could not create the loader and music threads");
+            uint64_t cycle = 0u;
+            while (cycle < 20000u)
+            {
+                IopThread *running = kernel.beginNextReady(cycle);
+                if (!expect(running != nullptr, "a request got lost: the loader and the music thread both sleep"))
+                    return false;
+                IopCpuState &cpu = running->cpu;
+                for (uint32_t i = 0u; i < slice && !cpu.yielded; ++i, ++cycle)
+                {
+                    if (cpu.pc == kSignal || cpu.pc == kWait)
+                    {
+                        (void)kernel.dispatchSemaphoreImport(cpu.pc == kSignal ? 6u : 8u, cpu);
+                        cpu.pc = cpu.gpr[31];
+                        cpu.branchPending = false;
+                    }
+                    else
+                        (void)core.executeInstruction(cpu);
+                }
+                kernel.endTimeslice(*running, kThreadReturnSentinel);
+            }
+            if (!expect(memory.read32(kLoaded) > 400u, "the music should keep getting its chunks"))
+                return false;
+        }
+        return true;
+    }
+
+    bool testWakingAThreadOnlyPreemptsWhenItIsMoreUrgent()
+    {
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+        const auto wake = [&](IopThread &by, int id, uint16_t ordinal)
+        {
+            by.cpu.gpr[4] = static_cast<uint32_t>(id);
+            (void)kernel.dispatchThreadImport(ordinal, by.cpu, 0u);
+            return by.cpu.yielded;
+        };
+        const auto sleep = [&](int id)
+        {
+            IopThread *running = kernel.beginNextReady(0u);
+            if (running == nullptr || running->id != id)
+                return false;
+            (void)kernel.dispatchThreadImport(24u, running->cpu, 0u); // SleepThread
+            kernel.endTimeslice(*running, kThreadReturnSentinel);
+            return true;
+        };
+        const int urgent = startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
+        const int equal = startTestThread(kernel, memory, 0x3040u, 0x20000u, 40u);
+        if (!expect(sleep(urgent) && sleep(equal), "both threads should run once and sleep"))
+            return false;
+        const int waker = startTestThread(kernel, memory, 0x3080u, 0x30000u, 40u);
+        IopThread *running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == waker, "the waker should run") ||
+            !expect(!wake(*running, equal, 25u), "waking an equal-priority thread must not end the slice") ||
+            !expect(!wake(*running, urgent, 26u), "iWakeupThread takes effect after the interrupt handler, not inside it"))
+            return false;
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+        if (!expect(sleep(urgent), "the urgent thread comes next"))
+            return false;
+
+        running = kernel.beginNextReady(0u);
+        memory.setInterruptControl(0u); // CpuSuspendIntr
+        if (!expect(running != nullptr && running->id == waker && !wake(*running, urgent, 25u), "not with interrupts suspended"))
+            return false;
+        memory.setInterruptControl(1u);
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+        if (!expect(sleep(urgent), "the urgent thread comes next"))
+            return false;
+
+        running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == waker && wake(*running, urgent, 25u), "waking the urgent thread must switch at once"))
+            return false;
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+        if (!expect(sleep(urgent), "the urgent thread comes next"))
+            return false;
+        running = kernel.beginNextReady(0u);
+        return expect(running != nullptr && running->id == waker, "the preempted thread goes on before others of its priority");
+    }
+
     bool testRpcServerKeepsItsThreadPriority()
     {
         // An RPC handler stands in for its server thread, so the emulator must know that thread's
@@ -1039,7 +1164,8 @@ int main()
         !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
-        !testStreamLockDeadlockFix() ||
+        !testStreamLockDeadlockFix() || !testSignalSemaSwitchesToTheMoreUrgentThreadAtOnce() ||
+        !testWakingAThreadOnlyPreemptsWhenItIsMoreUrgent() ||
         !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testKprintfAndFormatterEdgeCases() ||
         !testLookCtypeTableClassifiesCharacters())

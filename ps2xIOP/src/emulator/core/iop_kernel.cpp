@@ -101,6 +101,7 @@ namespace ps2x::iop::detail
             thread.cpu.gpr[31] = kThreadReturnSentinel;
             thread.state = IopThreadState::Ready;
             setV0(0);
+            giveWayToMoreUrgent(cpu);
             return true;
         }
         case 8: // ExitThread
@@ -146,6 +147,8 @@ namespace ps2x::iop::detail
             }
             it->second.priority = std::clamp<uint32_t>(cpu.gpr[5], 1u, 126u);
             setV0(0);
+            if (ordinal == 14)
+                giveWayToMoreUrgent(cpu);
             return true;
         }
         case 16:
@@ -171,6 +174,8 @@ namespace ps2x::iop::detail
                 it->second.state = IopThreadState::Ready;
             }
             setV0(0);
+            if (ordinal == 18)
+                giveWayToMoreUrgent(cpu);
             return true;
         }
         case 20:
@@ -208,6 +213,8 @@ namespace ps2x::iop::detail
             else
                 ++it->second.wakeupCount;
             setV0(0);
+            if (ordinal == 25)
+                giveWayToMoreUrgent(cpu);
             return true;
         }
         case 27:
@@ -254,6 +261,8 @@ namespace ps2x::iop::detail
             if (it->second.state == IopThreadState::Suspended)
                 it->second.state = IopThreadState::Ready;
             setV0(0);
+            if (ordinal == 31)
+                giveWayToMoreUrgent(cpu);
             return true;
         }
         case 33: // DelayThread
@@ -391,6 +400,8 @@ namespace ps2x::iop::detail
                 ++it->second.current;
             wakeOneSemaphore(id);
             setV0(0);
+            if (ordinal == 6)
+                giveWayToMoreUrgent(cpu);
             return true;
         }
         case 8:
@@ -470,6 +481,27 @@ namespace ps2x::iop::detail
             --semaphore->second.current;
             best->state = IopThreadState::Ready;
             best->waitId = 0;
+        }
+    }
+
+    // The IOP kernel switches threads inside the call that wakes a more urgent one. Modules rely on it: in GTA San Andreas'
+    // IOPAUDIO the loader signals "chunk loaded" and then does "--requests" without a lock, because the music thread it woke
+    // has already queued its next request. Letting the loader run on until its slice ended let the music thread add that
+    // request between the loader's load and store; the request was lost and both threads slept forever.
+    // The i... variants run in interrupt handlers and only take effect once the handler is done.
+    void IopKernel::giveWayToMoreUrgent(IopCpuState &cpu)
+    {
+        if (m_currentThread == nullptr || &m_currentThread->cpu != &cpu ||
+            m_currentThread->state != IopThreadState::Running || m_memory.interruptControl() == 0u)
+            return;
+        for (const auto &[id, thread] : m_threads)
+        {
+            if (thread.state == IopThreadState::Ready && thread.priority < m_currentThread->priority)
+            {
+                m_currentThread->preempted = true;
+                cpu.yielded = true;
+                return;
+            }
         }
     }
 
@@ -593,6 +625,7 @@ namespace ps2x::iop::detail
                 }
             }
             setV0(0);
+            giveWayToMoreUrgent(cpu);
             return true;
         }
         case 6:
@@ -604,6 +637,8 @@ namespace ps2x::iop::detail
                 return true;
             }
             setV0(0);
+            if (ordinal == 6)
+                giveWayToMoreUrgent(cpu);
             return true;
         }
         case 8:
@@ -756,10 +791,12 @@ namespace ps2x::iop::detail
         else if (thread.state == IopThreadState::Running)
         {
             thread.state = IopThreadState::Ready;
-            // A yield (e.g. RotateThreadReadyQueue) gives way; running out of emulator budget does not.
-            thread.sliceEnded = !thread.cpu.yielded;
-            thread.sliceEndedWithInterruptsOff = thread.sliceEnded && m_memory.interruptControl() == 0u;
+            // A yield (e.g. RotateThreadReadyQueue) gives way; running out of emulator budget does not, and a preempted
+            // thread goes on before the others of its priority.
+            thread.sliceEnded = !thread.cpu.yielded || thread.preempted;
+            thread.sliceEndedWithInterruptsOff = !thread.cpu.yielded && m_memory.interruptControl() == 0u;
         }
+        thread.preempted = false;
         m_currentThread = nullptr;
         cleanupDeadThreads();
     }
