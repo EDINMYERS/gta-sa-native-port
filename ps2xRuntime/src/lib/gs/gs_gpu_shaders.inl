@@ -619,6 +619,7 @@ layout(binding = 1) uniform sampler2D uSrc2;
 uniform uvec4 uC1, uC2, uMerge;
 uniform uvec2 uS1, uS2;
 uniform uint uBack;
+uniform vec4 uShrink; // drawn pixels per output pixel (x, y) and the drawn size; x = 0: one to one
 out vec4 oColor;
 uvec4 circuit(sampler2D s, uvec4 c, uvec2 at)
 {
@@ -631,9 +632,8 @@ uvec4 circuit(sampler2D s, uvec4 c, uvec2 at)
     uvec4 v = uvec4(round(t * 255.0));
     return uvec4(v.rgb, c.z == 2u ? 255u : v.a);
 }
-void main()
+ivec3 picture(uvec2 at)
 {
-    uvec2 at = uvec2(gl_FragCoord.xy);
     ivec3 o;
     if (uMerge.x == 0u)
         o = ivec3((uC1.z != 0u ? circuit(uSrc1, uC1, at) : circuit(uSrc2, uC2, at)).rgb);
@@ -650,7 +650,26 @@ void main()
             o = clamp(o + sign(d) * (abs(d) / 255), ivec3(0), ivec3(255));
         }
     }
-    oColor = vec4(vec3(o) / 255.0, 1.0);
+    return o;
+}
+void main()
+{
+    if (uShrink.x == 0.0)
+    {
+        oColor = vec4(vec3(picture(uvec2(gl_FragCoord.xy))) / 255.0, 1.0);
+        return;
+    }
+    // Anti-aliasing: the mean of all drawn pixels under this one, each by the part of it that is covered.
+    vec2 a = floor(gl_FragCoord.xy) * uShrink.xy, b = min(a + uShrink.xy, uShrink.zw);
+    ivec2 first = ivec2(a), last = ivec2(ceil(b)) - 1;
+    vec3 sum = vec3(0.0);
+    for (int y = first.y; y <= last.y; ++y)
+        for (int x = first.x; x <= last.x; ++x)
+        {
+            vec2 p = vec2(x, y), part = max(min(b, p + 1.0) - max(a, p), 0.0);
+            sum += part.x * part.y * vec3(picture(uvec2(x, y)));
+        }
+    oColor = vec4(sum / ((b.x - a.x) * (b.y - a.y) * 255.0), 1.0);
 }
 )GLSL";
 

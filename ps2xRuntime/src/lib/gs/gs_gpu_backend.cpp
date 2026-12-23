@@ -49,13 +49,22 @@
 // the glue; kept out of the headers on purpose (like g_ps2xGameWidescreen).
 std::atomic<int> g_ps2xGpuMipmap{[]() { const char *e = std::getenv("PS2X_GS_GPU_MIPMAP"); return (e && e[0] == '0') ? 0 : 1; }()};
 
-// Drawing resolution of the GPU renderer in multiples of the PS2's, 1 (default) to 6; PS2X_GS_SCALE sets the start value.
+// Drawing resolution of the GPU renderer in multiples of the PS2's, 1 (default) to 12; PS2X_GS_SCALE sets the start value.
 // May change at any time (settings screen): the GL thread takes a new value over at the next vblank. Declared extern by
 // its users, like g_ps2xGpuMipmap.
 std::atomic<int> g_ps2xGsScale{[]() {
     const char *e = std::getenv("PS2X_GS_SCALE");
     const int v = e ? std::atoi(e) : 1;
-    return v < 1 ? 1 : (v > 6 ? 6 : v);
+    return v < 1 ? 1 : (v > 12 ? 12 : v);
+}()};
+// The largest drawing resolution this graphics card can take (its texture size and memory); 12 until the renderer has started.
+std::atomic<int> g_ps2xGsMaxScale{12};
+// Anti-aliasing: a picture drawn larger than this size (width << 16 | height) is shrunk to it on the graphics card, every
+// drawn pixel counted. 0 (default) = frames keep the drawn size. PS2X_GS_OUTPUT=<width>x<height> sets the start value.
+std::atomic<uint32_t> g_ps2xGsOutput{[]() -> uint32_t {
+    const char *e = std::getenv("PS2X_GS_OUTPUT");
+    unsigned w = 0u, h = 0u;
+    return e && std::sscanf(e, "%ux%u", &w, &h) == 2 && w <= 0xFFFFu && h <= 0xFFFFu ? w << 16 | h : 0u;
 }()};
 
 #if PS2X_GS_GPU_AVAILABLE
@@ -124,6 +133,7 @@ namespace
     X(void, glUniform1ui, (GLint, GLuint))                                                                    \
     X(void, glUniform2ui, (GLint, GLuint, GLuint))                                                            \
     X(void, glUniform4ui, (GLint, GLuint, GLuint, GLuint, GLuint))                                            \
+    X(void, glUniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))                                         \
     X(void, glUniform2f, (GLint, GLfloat, GLfloat))                                                           \
     X(void, glCreateBuffers, (GLsizei, GLuint *))                                                             \
     X(void, glDeleteBuffers, (GLsizei, const GLuint *))                                                       \
@@ -696,6 +706,7 @@ struct GSGpuBackend::Impl
     uint32_t scale = 1;        // GL thread
     uint32_t refusedScale = 0; // its shaders failed to build
     uint32_t maxScale = 1;
+    uint32_t maxTexture = 0; // width and height the driver takes
     struct PooledTexture
     {
         GLuint tex = 0;
@@ -719,6 +730,7 @@ struct GSGpuBackend::Impl
     std::array<ShownFrame, 4> shownFrames;
     using ShownKey = std::array<uint64_t, 10>;
     ShownKey shownKey{};       // what the newest one shows
+    uint32_t shownOutput = 0;  // the g_ps2xGsOutput it was made for
     uint32_t shownPending = 0; // fences outstanding (GL thread)
     uint64_t captureSeq = 0;
     int shownIndex = -1;       // captureMutex: what Present returns, or -1: capturedVram
@@ -967,7 +979,7 @@ struct GSGpuBackend::Impl
     // at the new size. Called between frames; costs one shader build, so only on a change.
     void takeScale()
     {
-        const uint32_t want = std::min(static_cast<uint32_t>(std::clamp(g_ps2xGsScale.load(std::memory_order_relaxed), 1, 6)), maxScale);
+        const uint32_t want = std::min(static_cast<uint32_t>(std::clamp(g_ps2xGsScale.load(std::memory_order_relaxed), 1, 12)), maxScale);
         if (want == scale || want == refusedScale)
             return;
         for (auto &rt : rts)
@@ -993,6 +1005,33 @@ struct GSGpuBackend::Impl
         std::fprintf(stderr, "[gs-gpu] drawing resolution x%u (shaders built in %.0f ms)\n", scale, buildMs);
     }
 
+    // Texture size: a target of 1024 pixels has to fit (FBW reaches 2048; newTexture lowers the limit if one comes). Memory:
+    // about 24 textures of 640 x 512 are alive, in use or in the pool. Above 6 only when the driver says there is room.
+    void chooseMaxScale()
+    {
+        GLint size = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &size);
+        maxTexture = static_cast<uint32_t>(std::max(size, 0));
+        while (glGetError() != GL_NO_ERROR)
+        {
+        }
+        GLint freeKb[4] = {};
+        glGetIntegerv(0x9049 /* GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX */, freeKb);
+        if (glGetError() != GL_NO_ERROR || freeKb[0] <= 0)
+        {
+            freeKb[0] = 0;
+            glGetIntegerv(0x87FC /* TEXTURE_FREE_MEMORY_ATI */, freeKb);
+            if (glGetError() != GL_NO_ERROR || freeKb[0] < 0)
+                freeKb[0] = 0;
+        }
+        const double room = static_cast<double>(freeKb[0]) * 1024.0 * 0.6 / (24.0 * 640.0 * 512.0 * 4.0);
+        const uint32_t byMemory = std::max(6u, static_cast<uint32_t>(std::sqrt(room)));
+        maxScale = std::clamp(std::min(maxTexture / 1024u, byMemory), 1u, 12u);
+        g_ps2xGsMaxScale.store(static_cast<int>(maxScale), std::memory_order_relaxed);
+        std::fprintf(stderr, "[gs-gpu] drawing resolution up to x%u (textures up to %u, %d MB of video memory free)\n", maxScale, maxTexture,
+                     freeKb[0] / 1024);
+    }
+
     bool initGl()
     {
         if (!buildPrograms(1u))
@@ -1000,9 +1039,7 @@ struct GSGpuBackend::Impl
         progClut = link({compile(kGL_COMPUTE_SHADER, std::string(kGlslCommon) + kClutCsBody)});
         if (!progClut)
             return false;
-        GLint maxTexture = 0;
-        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexture);
-        maxScale = std::clamp<uint32_t>(static_cast<uint32_t>(std::max(maxTexture, 0)) / 2048u, 1u, 6u); // FBW reaches 2048 pixels
+        chooseMaxScale();
         uClutA = p_glGetUniformLocation(progClut, "uA");
         uClutB = p_glGetUniformLocation(progClut, "uB");
 
@@ -1173,6 +1210,11 @@ struct GSGpuBackend::Impl
                 pool.erase(it);
                 return tex;
             }
+        if (width * scale > maxTexture && maxTexture >= width) // wrong for this frame; the next vblank takes the lower limit over
+        {
+            maxScale = std::min(maxScale, maxTexture / width);
+            g_ps2xGsMaxScale.store(static_cast<int>(maxScale), std::memory_order_relaxed);
+        }
         GLuint tex = 0;
         p_glCreateTextures(GL_TEXTURE_2D, 1, &tex);
         p_glTextureStorage2D(tex, 1, kind == 2u ? kGL_DEPTH_COMPONENT32F : (kind == 1u ? kGL_RGB5_A1 : kGL_RGBA8),
@@ -2710,12 +2752,16 @@ struct GSGpuBackend::Impl
             return false;
         const ShownKey key{display.pmode, display.smode2, display.dispfb1, display.display1, display.dispfb2, display.display2, display.bgcolor,
                            t1 ? t1->serial : 0u, t2 ? t2->serial : 0u, 1u};
-        if (key == shownKey)
+        const uint32_t output = g_ps2xGsOutput.load(std::memory_order_relaxed);
+        if (key == shownKey && output == shownOutput)
             return true; // the newest frame shows exactly this
+        shownOutput = output;
 
         kick();
         const uint32_t w = std::max(c1.on ? c1.w : 0u, c2.on ? c2.w : 0u), h = std::max(c1.on ? c1.h : 0u, c2.on ? c2.h : 0u);
-        const uint32_t pw = w * scale, ph = h * scale;
+        const uint32_t drawnW = w * scale, drawnH = h * scale;
+        const bool shrink = output != 0u && drawnW > output >> 16 && drawnH > (output & 0xFFFFu);
+        const uint32_t pw = shrink ? output >> 16 : drawnW, ph = shrink ? output & 0xFFFFu : drawnH;
         ShownFrame *frame = nullptr;
         for (int attempt = 0; attempt < 2 && !frame; ++attempt)
         {
@@ -2773,6 +2819,8 @@ struct GSGpuBackend::Impl
         p_glUniform4ui(p_glGetUniformLocation(progPresent, "uMerge"), c1.on && c2.on ? 1u : 0u, static_cast<uint32_t>((display.pmode >> 5) & 1u),
                        static_cast<uint32_t>((display.pmode >> 8) & 0xFFu), static_cast<uint32_t>((display.pmode >> 7) & 1u));
         p_glUniform1ui(p_glGetUniformLocation(progPresent, "uBack"), static_cast<uint32_t>(display.bgcolor & 0xFFFFFFu));
+        p_glUniform4f(p_glGetUniformLocation(progPresent, "uShrink"), shrink ? static_cast<float>(drawnW) / static_cast<float>(pw) : 0.0f,
+                      static_cast<float>(drawnH) / static_cast<float>(ph), static_cast<float>(drawnW), static_cast<float>(drawnH));
         p_glBindTextureUnit(0, t1 ? t1->tex : 0u);
         p_glBindTextureUnit(1, t2 ? t2->tex : 0u);
         p_glBindFramebuffer(kGL_FRAMEBUFFER, shownFbo);
