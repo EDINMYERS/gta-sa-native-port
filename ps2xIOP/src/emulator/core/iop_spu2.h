@@ -44,7 +44,7 @@ namespace ps2x::iop::detail
 
     // 4-tap Gaussian interpolation table (512 entries), indexed the way the hardware indexes it: with
     // i = pitch counter bits 4-11, the taps weigh oldest/older/old/new by [0xFF - i], [0x1FF - i],
-    // [0x100 + i] and [i]. See iop_spu2.cpp for where the values come from.
+    // [0x100 + i] and [i]. The values are the hardware ROM constants.
     [[nodiscard]] const std::array<int16_t, 512> &gaussTable();
     // One interpolated sample; `counter` is the voice pitch counter (12-bit fraction, bits 4-11 used).
     // Each tap is (weight * sample) >> 15 before summing, as on hardware; the sum is clamped to 16 bits.

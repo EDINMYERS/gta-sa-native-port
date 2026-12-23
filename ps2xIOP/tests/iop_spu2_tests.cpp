@@ -504,15 +504,23 @@ namespace
     bool testGaussTable()
     {
         const std::array<int16_t, 512> &g = gaussTable();
-        for (uint32_t k = 1; k < 512u; ++k)
+        // Published hardware values (psx-spx "SPU Interpolation", PCSX2 SPU2/interpolate_table.h). The
+        // first entries are slightly negative, and the peak is 0x59B3.
+        const struct
         {
-            if (!expect(g[k] >= g[k - 1u], "the Gaussian table rises monotonically to its peak at 0x1FF"))
+            uint32_t index;
+            int32_t value;
+        } published[] = {{0u, -0x0001}, {16u, 0x0000}, {64u, 0x0027}, {100u, 0x00B3}, {128u, 0x01A8}, {200u, 0x0813},
+                         {255u, 0x12C7}, {256u, 0x1307}, {300u, 0x1FD6}, {384u, 0x3E4C}, {448u, 0x520C}, {511u, 0x59B3}};
+        for (const auto &entry : published)
+        {
+            if (!expect(g[entry.index] == entry.value, "the Gaussian table holds the hardware's published values"))
                 return false;
         }
         for (uint32_t i = 0; i < 256u; ++i)
         {
             const int32_t sum = g[0xFFu - i] + g[0x1FFu - i] + g[0x100u + i] + g[i];
-            if (!expect(sum >= 0x7E00 && sum <= 0x8100, "the four weights of every fraction should sum to about unity"))
+            if (!expect(sum >= 0x7F7F && sum <= 0x7F81, "the four weights of every fraction sum to 0x7F80 give or take rounding"))
                 return false;
             // Symmetry: fraction i on (a, b, c, d) equals fraction 0xFF - i on the reversed taps.
             const uint32_t counter = i << 4u;

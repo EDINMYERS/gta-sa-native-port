@@ -3,6 +3,9 @@
 #include "ps2x/iop/iop_subsystem.h"
 #include "../../ps2xIOP/tests/iop_compat_test_support.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <vector>
 
 namespace
@@ -22,6 +25,53 @@ namespace
     {
         return std::vector<int16_t>(frames * 2u, value);
     }
+
+    constexpr double kToneStep = 2.0 * 3.14159265358979323846 * 1000.0 / 48000.0;
+
+    // Plays a 1 kHz tone through a ring the way the game feeds it: `burst` frames at a time, produced
+    // `speed` times as fast as the 480-frame callbacks play them.
+    struct ToneRun
+    {
+        Spu2FrameRing ring{24000u, 1920u, 19200u, 7200u};
+        std::vector<double> played; // left channel
+        double owed = 0.0;
+        uint64_t made = 0u;
+
+        void feed(size_t frames)
+        {
+            std::vector<int16_t> block(frames * 2u);
+            for (size_t i = 0; i < frames; ++i, ++made)
+                block[i * 2u] = block[i * 2u + 1u] =
+                    static_cast<int16_t>(std::lrint(8000.0 * std::sin(kToneStep * static_cast<double>(made % 48000u))));
+            ring.push(block.data(), frames);
+        }
+
+        void run(size_t callbacks, size_t burst, double speed)
+        {
+            std::vector<int16_t> out(960u);
+            for (size_t i = 0; i < callbacks; ++i)
+            {
+                owed += 480.0 * speed;
+                while (owed >= static_cast<double>(burst))
+                {
+                    feed(burst);
+                    owed -= static_cast<double>(burst);
+                }
+                ring.pop(out.data(), 480u);
+                for (size_t frame = 0; frame < 480u; ++frame)
+                    played.push_back(out[frame * 2u]);
+            }
+        }
+
+        // Largest departure from a steady tone: near 0 for a clean one, hundreds for a skipped sample.
+        double worstStep() const
+        {
+            double worst = 0.0;
+            for (size_t i = 1u; i + 1u < played.size(); ++i)
+                worst = std::max(worst, std::abs(played[i + 1u] - 2.0 * std::cos(kToneStep) * played[i] + played[i - 1u]));
+            return worst;
+        }
+    };
 }
 
 void register_ps2_audio_stream_tests()
@@ -235,6 +285,97 @@ void register_ps2_audio_stream_tests()
             t.Equals(out[2], int16_t{500}, "and blends");
             t.Equals(out[6], int16_t{-500}, "into the new read position");
             t.Equals(out[8], int16_t{-1000}, "after the crossfade the signal is untouched");
+        });
+
+        tc.Run("audio that arrives in bursts plays untouched", [](TestCase &t)
+        {
+            // 30 frames per second: the queue swings by 11% around its target at every burst.
+            ToneRun tone;
+            tone.feed(7600u);
+            tone.run(3000u, 1600u, 1.0);
+            t.IsTrue(tone.worstStep() < 4.0, "no skipped or repeated samples in 30 s");
+            t.Equals(tone.ring.underruns(), uint64_t{0}, "no gaps");
+        });
+
+        tc.Run("a lasting speed difference is corrected without steps, and then playback is exact again", [](TestCase &t)
+        {
+            ToneRun tone;
+            tone.feed(7600u);
+            tone.run(3000u, 800u, 1.01); // 1% fast for 30 s
+            t.IsTrue(tone.ring.available() < 11000u, "the queue is held near its target");
+            tone.run(3000u, 800u, 1.0);
+            tone.run(1000u, 800u, 0.985);
+            tone.run(3000u, 800u, 1.0);
+            t.IsTrue(tone.worstStep() < 10.0, "the rate changes leave no steps in the tone");
+            t.Equals(tone.ring.underruns() + tone.ring.latencyDroppedFrames(), uint64_t{0}, "nothing is lost");
+
+            const uint64_t resampled = tone.ring.resampledFrames();
+            t.IsTrue(resampled != 0u, "the difference was resampled away");
+            tone.run(500u, 800u, 1.0);
+            t.Equals(tone.ring.resampledFrames(), resampled, "back at the target, samples pass through untouched");
+        });
+    });
+
+    MiniTest::Case("Spu2TimeStretch", [](TestCase &tc)
+    {
+        // Feeds 800-frame blocks of a ramp every `interval` seconds and keeps what comes out.
+        struct Feed
+        {
+            Spu2TimeStretch stretch;
+            std::vector<int16_t> out;
+            double now = 100.0;
+            int made = 0;
+
+            void run(int blocks, double interval, double fill)
+            {
+                for (int i = 0; i < blocks; ++i)
+                {
+                    now += interval;
+                    const std::vector<int16_t> block = rampFrames(800u, static_cast<int16_t>(made % 30000));
+                    made += 800;
+                    stretch.process(block.data(), 800u, fill, now,
+                                    [this](const int16_t *s, size_t n) { out.insert(out.end(), s, s + n * 2u); });
+                }
+            }
+        };
+
+        tc.Run("a slow game is stretched to real time, and nothing is lost when it recovers", [](TestCase &t)
+        {
+            Feed feed;
+            feed.run(10, 800.0 / 48000.0, 1.0);
+            t.IsFalse(feed.stretch.stretching(), "full speed passes through");
+            const size_t before = feed.out.size() / 2u;
+            feed.run(31, 1600.0 / 48000.0, 0.4); // half speed, the queue runs low
+            t.IsTrue(feed.stretch.stretching(), "half speed is stretched");
+            t.IsTrue(feed.out.size() / 2u - before > 31u * 800u * 5u / 4u, "it yields clearly more audio than went in");
+
+            size_t last = 0u;
+            for (int i = 0; i < 100 && feed.stretch.stretching(); ++i)
+            {
+                last = feed.out.size() / 2u;
+                feed.run(1, 800.0 / 48000.0, 1.0);
+            }
+            t.IsFalse(feed.stretch.stretching(), "full speed switches it off");
+            // From the last stretched segment to the newest input the ramp must not miss a frame.
+            bool continuous = true;
+            for (size_t i = last; i < feed.out.size() / 2u; ++i)
+            {
+                const int step = feed.out[i * 2u] - feed.out[(i - 1u) * 2u];
+                continuous = continuous && (step == 1 || step == 1 - 30000);
+            }
+            t.IsTrue(continuous, "the audio it still held is played, not dropped");
+        });
+
+        tc.Run("a single stall or a full queue does not start it", [](TestCase &t)
+        {
+            Feed feed;
+            feed.run(20, 800.0 / 48000.0, 1.0);
+            feed.run(1, 0.140, 0.1); // one 140 ms stall that the queue covers ...
+            feed.run(7, 0.0, 0.5);   // ... and the audio of that time, delivered at once
+            feed.run(40, 800.0 / 48000.0, 0.95);
+            t.Equals(feed.stretch.timesStarted(), uint64_t{0}, "a covered stall needs no stretching");
+            feed.run(10, 2400.0 / 48000.0, 0.9);
+            t.Equals(feed.stretch.timesStarted(), uint64_t{0}, "a low rate with audio still queued needs none");
         });
     });
 

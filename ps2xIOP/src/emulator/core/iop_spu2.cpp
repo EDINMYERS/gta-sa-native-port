@@ -128,30 +128,38 @@ namespace ps2x::iop::detail
 
     const std::array<int16_t, 512> &gaussTable()
     {
-        // PROVISIONAL VALUES. The hardware table is a fixed 512-entry ROM constant, published in public
-        // hardware documentation (psx-spx, "SPU Interpolation"; the SPU2 keeps the PS1 table). No
-        // offline copy of that listing was available for this change, so the values below are generated
-        // from a sampled Gaussian kernel with the hardware's layout and scale: entry k is the weight of
-        // a tap (511.5 - k) / 256 samples from the interpolation point, rising monotonically to the peak
-        // at 0x1FF, scaled so the four weights of a fraction sum to about 0x7F80 (just under unity, as on
-        // hardware). The indexing and fixed-point maths in gaussInterpolate are the hardware's; replacing
-        // this body with the 512 published values makes the interpolation bit-exact.
+        // The hardware table is a fixed 512-entry ROM constant. It is generated here from the closed form
+        // that public emulator documentation gives for it (a sinc under a three-term cosine window, then
+        // every group of four weights corrected so that it sums to 0x7F80); all 512 results equal the
+        // published listing (psx-spx, "SPU Interpolation") and PCSX2's table (SPU2/interpolate_table.h).
         static const std::array<int16_t, 512> table = []
         {
-            constexpr double kSigma = 0.565; // kernel width in samples
+            constexpr double kPi = 3.14159265358979323846;
             std::array<double, 512> raw{};
-            for (int k = 0; k < 512; ++k)
-            {
-                const double d = (511.5 - k) / 256.0;
-                raw[k] = std::exp(-(d * d) / (2.0 * kSigma * kSigma));
-            }
             double total = 0.0;
-            for (int i = 0; i < 256; ++i)
-                total += raw[0xFF - i] + raw[0x1FF - i] + raw[0x100 + i] + raw[i];
-            const double scale = 0x7F80 * 256.0 / total;
+            for (uint32_t n = 0; n < 512u; ++n)
+            {
+                const double k = 0.5 + n;
+                const double sinc = std::sin(kPi * k * 2.048 / 1024.0);
+                const double window = (std::cos(kPi * k * 2.0 / 1023.0) - 1.0) * 0.5 +
+                                      (std::cos(kPi * k * 4.0 / 1023.0) - 1.0) * 0.08 + 1.0;
+                raw[511u - n] = sinc * window / k;
+                total += raw[511u - n];
+            }
+            const double scale = 0x7F80 * 128.0 / total;
+            for (double &weight : raw)
+                weight *= scale;
+
             std::array<int16_t, 512> out{};
-            for (int k = 0; k < 512; ++k)
-                out[k] = static_cast<int16_t>(std::lround(raw[k] * scale));
+            for (uint32_t phase = 0; phase < 128u; ++phase)
+            {
+                const uint32_t taps[4] = {phase, phase + 256u, 511u - phase, 255u - phase};
+                double excess = -static_cast<double>(0x7F80);
+                for (const uint32_t tap : taps)
+                    excess += raw[tap];
+                for (const uint32_t tap : taps)
+                    out[tap] = static_cast<int16_t>(std::lrint(raw[tap] - excess / 4.0));
+            }
             return out;
         }();
         return table;
