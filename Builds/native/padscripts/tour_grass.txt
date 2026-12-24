@@ -1,0 +1,4 @@
+# The two places where tufts of grass were drawn as bright solid sheets on 2026-12-23.
+# secs     x       y       z   head  hh mm  weather  name
+ 25  -2100.0  -700.0   32.9   180  18 10   4   Grass south of San Fierro
+ 15  -2100.0  -700.0   32.9     0  12 00   1   The same place at noon

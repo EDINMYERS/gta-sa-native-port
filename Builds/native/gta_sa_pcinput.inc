@@ -26,12 +26,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include "runtime/ee_checkpoint_hold.h"
 
 #if __has_include("runtime/pc_keymap.h")
 #include "runtime/pc_keymap.h"
 #define GTA_PCINPUT_HAVE_KEYMAP 1
 #endif
 #include "gta_sa_hints.inc" // on-screen hints follow the device in use (turned on in apply() below)
+#include "gta_sa_cheats.inc" // cheat words typed on the keyboard, as on the PC (turned on in apply() below)
 #include "gta_sa_mouselook.inc" // the mouse turns the camera directly (turned on in apply() below)
 #include "gta_sa_tour.inc" // PS2X_GTA_TOUR=<stop list>: unattended world tour (ticked in updatePadsWrap)
 
@@ -383,7 +385,10 @@ namespace detail
     void skipPressedWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const gta_sa_frontend::CallFrame frame(ctx);
-        s_origSkipPressed(rdram, ctx, rt);
+        {
+            const ps2x_checkpoint::Hold hold;
+            s_origSkipPressed(rdram, ctx, rt);
+        }
         if (frame.returned(ctx) && getRegU32(ctx, 2) == 0u && ps2x::input::skipKeyJustPressed())
         {
             gta_sa_frontend::setReg32(ctx, 2, 1u);
@@ -528,6 +533,7 @@ inline void apply(PS2Runtime &runtime)
     {
         ps2x::input::setPcKeysEnabled(true); // only with a context source: otherwise keep the generic map
         gta_sa_hints::apply(runtime);
+        gta_sa_cheats::apply(runtime);
         gta_sa_mouselook::apply(runtime);
 #if defined(PS2X_PC_KEYMAP_HAS_SKIP_KEY)
         s_origSkipPressed = runtime.hasFunction(kSkipPressed) ? runtime.lookupFunction(kSkipPressed) : nullptr;

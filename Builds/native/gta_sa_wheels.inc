@@ -51,6 +51,7 @@
 #include <string>
 
 #ifndef GTA_SA_WHEELS_LOGIC_ONLY
+#include "runtime/ee_checkpoint_hold.h"
 #if __has_include("raylib.h")
 #include "raylib.h"
 #define GTA_WHEELS_HAVE_RAYLIB 1
@@ -1216,8 +1217,12 @@ namespace detail
     {
         const uint32_t ra = getRegU32(ctx, 31);
         const uint32_t sp = getRegU32(ctx, 29);
-        s_origUpdatePads(rdram, ctx, rt);
-        // The original may unwind to the scheduler and resume later without coming back through here; only
+        {
+            // Without a tick the game would see the buttons the open wheel hides, for one frame.
+            const ps2x_checkpoint::Hold hold;
+            s_origUpdatePads(rdram, ctx, rt);
+        }
+        // The original may still unwind to the scheduler and resume later without coming back through here; only
         // tick when it really returned to its caller.
         if (ctx->pc != ra || getRegU32(ctx, 29) != sp)
             return;

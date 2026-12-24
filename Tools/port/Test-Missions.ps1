@@ -1,8 +1,9 @@
 # Starts every mission of the game once, unattended (PS2X_GTA_MISSIONS, see game\Builds\native\gta_sa_tour.inc): shows code that no
 # other test reaches. A mission that ends the game or hangs is noted, and the next start goes on with the one after it.
 # -Copies games run side by side, each with its own saves and logs (3 = about 17 minutes for all missions on 8 cores).
+# -Car <model>: the player arrives in this vehicle. Missions 36 and 132 (race, courier) stop the game without one, as on the PS2.
 # Pictures and report.txt: test-shots\missions_<time>. Two-player missions (135-139) get a second controller that moves and shoots.
-param([int]$First = 11, [int]$Last = 150, [double]$Seconds = 22, [int]$Copies = 3, [string]$Out = '', [string]$Exe = '', [int]$Copy = 0)
+param([int]$First = 11, [int]$Last = 150, [double]$Seconds = 22, [int]$Copies = 3, [string]$Out = '', [string]$Exe = '', [int]$Copy = 0, [int]$Car = 0)
 $ErrorActionPreference = 'Stop'
 $native = Join-Path $PSScriptRoot 'game\Builds\native'; $run = Join-Path $PSScriptRoot 'game\Runtime\run_2026-11-28'
 if (-not $Exe) { $Exe = Join-Path $native 'build\Release\gta_sa_native.exe' }
@@ -14,7 +15,7 @@ if ($Copy -eq 0) { # the supervisor: deals the missions out, waits, puts the rep
     $count = $Last - $First + 1; $Copies = [Math]::Max(1, [Math]::Min($Copies, $count)); $from = $First
     $jobs = foreach ($c in 1..$Copies) {
         $to = $First + [int][Math]::Floor($count * $c / $Copies) - 1
-        Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -First {1} -Last {2} -Seconds {3} -Out "{4}" -Exe "{5}" -Copy {6}' -f $PSCommandPath, $from, $to, $Seconds.ToString([Globalization.CultureInfo]::InvariantCulture), $shots, $Exe, $c)
+        Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -First {1} -Last {2} -Seconds {3} -Out "{4}" -Exe "{5}" -Copy {6} -Car {7}' -f $PSCommandPath, $from, $to, $Seconds.ToString([Globalization.CultureInfo]::InvariantCulture), $shots, $Exe, $c, $Car)
         $from = $to + 1
     }
     $jobs | ForEach-Object { $_.WaitForExit() }
@@ -33,6 +34,7 @@ $pad = Join-Path $shots "pad1_$Copy.txt"; $pad2 = Join-Path $shots "pad2_$Copy.t
 0..2200 | ForEach-Object { '{0} 0.15 CROSS' -f (4 + 4 * $_) } | Set-Content $pad -Encoding ascii # skips cutscenes
 0..2200 | ForEach-Object { '{0} 1.5 LY=0' -f (4 + 4 * $_); '{0} 0.3 CIRCLE' -f (6 + 4 * $_) } | Set-Content $pad2 -Encoding ascii
 $env:PS2X_MC0_DIR = $saves; $env:PS2X_PAD_SCRIPT_ONLY = '1'; $env:PS2X_GTA_PLAY_MOVIES = '0'; $env:PS2X_PAD_SCRIPT = $pad; $env:PS2X_PAD2_SCRIPT = $pad2
+if ($Car -gt 0) { $env:PS2X_GTA_MISSIONS_CAR = "$Car" } else { Remove-Item Env:PS2X_GTA_MISSIONS_CAR -ErrorAction SilentlyContinue }
 $limit = [Math]::Max(150, 5 * $Seconds) # nothing new for this long = it hangs
 $n = $First
 while ($n -le $Last) {

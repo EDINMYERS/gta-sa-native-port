@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <vector>
+#include "runtime/ee_checkpoint_hold.h"
 
 extern const PS2Runtime::OverlayFunctionEntry g_ovl_MC[];
 extern const std::size_t g_ovl_MC_count;
@@ -211,7 +212,10 @@ namespace gta_sa_frontend
         const bool select = getRegU32(ctx, 7) != 0u;
         const int8_t pageBefore = static_cast<int8_t>(ram(rdram, fem + kFemPage)[0]);
         const CallFrame frame(ctx);
-        s_processInput(rdram, ctx, rt);
+        {
+            const ps2x_checkpoint::Hold hold; // or "Yes" on Exit Game could be missed
+            s_processInput(rdram, ctx, rt);
+        }
         if (!select || fem != kFem || !frame.returned(ctx) || !s_exitDone)
             return;
         const int8_t page = static_cast<int8_t>(ram(rdram, fem + kFemPage)[0]);
@@ -232,7 +236,8 @@ namespace gta_sa_frontend
         s_frontendOpen(rdram, ctx, rt);
     }
 
-    // 0x512950(dx, dy): always centre the picture (offset 0,0 on top of the game's base gp+0x167C/0x1680).
+    // 0x2412E0(menu, dx, dy), the only way to 0x512950(dx, dy): always centre the picture (offset 0,0 on top of the game's base
+    // gp+0x167C/0x1680). It ends in a tail jump, which the generated code makes a direct C++ call, so a wrapper on 0x512950 never ran.
     // The stored FEM X/Y are zeroed too (they are saved in save games); -9999 is the "never set" sentinel
     // tested by 0x3C7140 and is kept.
     void setDisplayPosWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
@@ -243,8 +248,8 @@ namespace gta_sa_frontend
             if (v != 0 && v != -9999)
                 wr32(rdram, a, 0u);
         }
-        setReg32(ctx, 4, 0u);
         setReg32(ctx, 5, 0u);
+        setReg32(ctx, 6, 0u);
         s_setDisplayPos(rdram, ctx, rt);
     }
 
@@ -263,7 +268,10 @@ namespace gta_sa_frontend
     {
         const uint32_t mc = getRegU32(ctx, 4), slot = getRegU32(ctx, 5);
         const CallFrame frame(ctx);
-        s_mcPoll(rdram, ctx, rt);
+        {
+            const ps2x_checkpoint::Hold hold;
+            s_mcPoll(rdram, ctx, rt);
+        }
         if (!frame.returned(ctx) || mc != kMcObject)
             return;
         const int32_t result = static_cast<int8_t>(getRegU32(ctx, 2) & 0xFFu);
@@ -292,7 +300,7 @@ namespace gta_sa_frontend
         const Wrap wraps[] = {
             {0x0023A0B0u, &s_processInput, &processInputWrap, "ProcessUserInput 0x23a0b0"},
             {0x00233620u, &s_frontendOpen, &frontendOpenWrap, "frontend open 0x233620"},
-            {0x00512950u, &s_setDisplayPos, &setDisplayPosWrap, "SetDisplayPosition 0x512950"},
+            {0x002412E0u, &s_setDisplayPos, &setDisplayPosWrap, "SetDisplayPosition 0x2412e0"},
         };
         for (const Wrap &w : wraps)
         {

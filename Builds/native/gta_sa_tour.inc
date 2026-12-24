@@ -12,6 +12,7 @@
 //                           numbers as in MAIN.SCM: 11 INTRO1 ... 150), watches it (22 s unless given), takes a picture,
 //                           ends it by the player's death and goes on when the player is back. Finds code that no test
 //                           reaches otherwise. Give it a pad script that presses Cross now and then: it skips cutscenes.
+//   PS2X_GTA_MISSIONS_CAR=<model>   the player arrives in this vehicle (missions 36 and 132 cannot start without one).
 // It starts once the player is on foot with controls (skip the opening cutscene with padscripts\tour_play.txt). Each stop
 // prints "going to" before anything is loaded and "stop" after the stay, so an error in between belongs to that stop, and
 // saves shot_tour_<nn>_<name>.png in the run folder.
@@ -63,7 +64,7 @@ namespace detail
 {
     constexpr uint32_t kActiveScripts = 0x0066BC88u, kFreeScripts = 0x0066BC8Cu;
     constexpr uint32_t kSlots = 0x006AD370u, kSlotSize = 0xE0u, kSlotCount = 0x60u;
-    constexpr uint32_t kName = 0x08u, kBaseIp = 0x10u, kIp = 0x14u, kLocals = 0x3Cu, kActive = 0xC4u, kExternal = 0xC9u,
+    constexpr uint32_t kName = 0x08u, kBaseIp = 0x10u, kIp = 0x14u, kLocals = 0x3Cu, kActive = 0xC4u, kMission = 0xC6u, kExternal = 0xC9u,
                        kWake = 0xCCu, kDeathCheck = 0xD3u;
     constexpr uint32_t kCode = kLocals + 4u * 4u, kCodeEnd = 0xBCu; // locals 4..31; 32 and 33 are the game's timers
     constexpr uint32_t kPlayerPed = 0x0070A160u, kPlayerState = 0x0070A268u, kPedPool = 0x0066C098u, kPedSize = 0x810u;
@@ -515,6 +516,16 @@ namespace detail
         }
         return names;
     }
+    // True while a mission's script runs. The next one is loaded to the same place, so starting it then makes the old script
+    // run on in the new one's code (seen with 113, the shooting range).
+    inline bool missionRuns(const uint8_t *m)
+    {
+        uint32_t s = rd<uint32_t>(m, kActiveScripts);
+        for (uint32_t n = 0; n < kSlotCount && isSlot(s); ++n, s = rd<uint32_t>(m, s))
+            if (rd<uint8_t>(m, s + kMission) != 0)
+                return true;
+        return false;
+    }
     inline void missionsTick(uint8_t *m, PS2Runtime *rt, bool onFoot)
     {
         using Step = Missions::Step;
@@ -529,13 +540,14 @@ namespace detail
             x.sawBars = x.sawBars || bars;
             if (x.since == 0)
                 x.since = now;
-            if (!playing || x.ready == 0)
+            if (!playing || x.ready == 0 || (x.introChecked && missionRuns(m)))
                 x.ready = now;
             if (now - x.ready < (x.sawBars ? 3.0 : 15.0))
             {
                 if (now - x.since > 75.0)
                 {
-                    std::fprintf(stderr, "[missions] the player did not come back before mission %d: stopped\n", x.at);
+                    std::fprintf(stderr, "[missions] %s before mission %d: stopped\n",
+                                 missionRuns(m) ? "the last mission did not end" : "the player did not come back", x.at);
                     x.step = Step::Off;
                     rt->requestStop();
                 }
@@ -578,6 +590,17 @@ namespace detail
             Code c;
             c.op(0x01F0).i8(6);
             c.op(0x0223).i32(playerHandle(m)).i32(100);
+            static const char *const model = std::getenv("PS2X_GTA_MISSIONS_CAR");
+            if (model != nullptr && std::atoi(model) > 0)
+            {
+                // Some missions take the vehicle the player arrives in (36 a race, 132 the bike courier). On foot they get the
+                // number of "no car", and the game itself then calls address 0.
+                const long id = std::atol(model);
+                c.op(0x00A0).i32(playerHandle(m)).local(5).local(6).local(7);
+                c.op(0x0247).shortest(id).op(0x038B);
+                c.op(0x00A5).shortest(id).local(5).local(6).local(7).local(2);
+                c.op(0x036A).i32(playerHandle(m)).local(2);
+            }
             c.op(0x0417).i32(static_cast<uint32_t>(x.at));
             run(m, t, c);
             x.step = Step::Watch;

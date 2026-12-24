@@ -22,6 +22,7 @@ namespace ps2vif1async { void setVBlankLagOverride(int value); } // runtime: 1 l
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
+#include "runtime/ee_checkpoint_hold.h"
 #include "runtime/ee_scheduler.h"
 #if __has_include("runtime/ee_catchup_gate.h") // the runtime can hold back the VSync catch-up (gta_sa_movies)
 #include "runtime/ee_catchup_gate.h"
@@ -863,14 +864,13 @@ namespace gta_sa_movies
                     break;
                 name.push_back(c);
             }
-            s_open(rdram, ctx, rt);
+            // All of it before the original: that one can wait for the disc or leave at a checkpoint, and is then finished
+            // without this wrapper. The last movie's file, still open, would be read again.
             if (s_file != nullptr)
             {
                 std::fclose(s_file);
                 s_file = nullptr;
             }
-            if (getRegU32(ctx, 2) == 0u)
-                return;
             const std::filesystem::path host = hostPathFor(name);
             if (!host.empty())
                 s_file = _wfopen(host.wstring().c_str(), L"rb");
@@ -879,6 +879,7 @@ namespace gta_sa_movies
             s_reader = reader;
             std::cout << "[gta_sa] movie stream " << name << " -> " << (s_file != nullptr ? host.string() : std::string("(CdStream, not on host)"))
                       << " size=" << s_size << std::endl;
+            s_open(rdram, ctx, rt);
         }
 
         // read(reader a0, buffer a1, bytes a2): reads whole sectors at the cursor, advances it, returns bytes.
@@ -1003,7 +1004,10 @@ namespace gta_sa_movies
 
     void updatePads(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
-        s_updatePads(rdram, ctx, rt);
+        {
+            const ps2x_checkpoint::Hold hold; // or Start could be missed below
+            s_updatePads(rdram, ctx, rt);
+        }
         if (!s_playing)
             return;
         if (diag::s_on)

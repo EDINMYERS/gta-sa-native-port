@@ -15,6 +15,7 @@
 //   it puts the pad state back, so gameplay does not see any of it. The game's own code does the rest.
 // Safety: at the first call every row is checked against the game's hash table; a row that does not match (other
 //   game version) is switched off. PS2X_GTA_TYPED_CHEATS=0 turns the whole feature off.
+#include "runtime/ee_checkpoint_hold.h"
 #include "runtime/input_manager.h"
 #include <chrono>
 #include <cstring>
@@ -88,6 +89,18 @@ namespace detail
     char s_typed[32] = {}; // newest letter last, NUL-terminated
     size_t s_typedLen = 0;
     int s_pending = -1;    // row waiting to be run (cutscene)
+    int s_handedOver = -1; // row given to the game in the last call; logged by the next one
+
+    // Puts the pad state back, also when the cheat waits for the disc (that leaves by a C++ exception).
+    struct PadRestore
+    {
+        uint8_t *pad;
+        uint8_t saved[0x28 * 2];
+        explicit PadRestore(uint8_t *p) : pad(p) { std::memcpy(saved, pad, sizeof(saved)); }
+        ~PadRestore() { std::memcpy(pad, saved, sizeof(saved)); }
+        PadRestore(const PadRestore &) = delete;
+        PadRestore &operator=(const PadRestore &) = delete;
+    };
     std::chrono::steady_clock::time_point s_lastCall{};
 
     inline void checkRows(uint8_t *rdram)
@@ -128,8 +141,8 @@ namespace detail
         return -1;
     }
 
-    // Runs row r through the game's own cheat check (see the top of this file). Returns true if the game took it.
-    inline bool runCheat(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const PcCheatWord &w)
+    // Runs row r through the game's own cheat check (see the top of this file).
+    inline void runCheat(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const PcCheatWord &w)
     {
         uint8_t *str = ram(rdram, kCheatString);
         for (uint8_t k = 0; k + 1 < w.len; ++k) // all presses but the last, newest first
@@ -138,8 +151,7 @@ namespace detail
 
         // This call only: the code's last button goes down, every other cheat button reads as up.
         uint8_t *pad = ram(rdram, kPad0);
-        uint8_t saved[0x28 * 2];
-        std::memcpy(saved, pad, sizeof(saved));
+        const PadRestore restore(pad);
         const Button *last = buttonOf(w.buttons[w.len - 1]);
         const int16_t down = 0xFF, up = 0;
         for (const Button &b : kButtons)
@@ -147,9 +159,8 @@ namespace detail
             std::memcpy(pad + b.field, (&b == last) ? &down : &up, 2);
             std::memcpy(pad + kOldState + b.field, &up, 2);
         }
+        const ps2x_checkpoint::Hold hold; // the game must test the last button before we go
         s_orig(rdram, ctx, runtime);
-        std::memcpy(pad, saved, sizeof(saved));
-        return str[0] == 0; // the game empties the string when a cheat runs
     }
 
     void doCheatsWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -169,6 +180,13 @@ namespace detail
             s_typed[0] = '\0';
         }
         s_lastCall = now;
+        if (s_handedOver >= 0)
+        {
+            // Only now is the last call surely over: a cheat that loads a model waits for the disc.
+            const PcCheatWord &w = kPcCheatWords[s_handedOver];
+            s_handedOver = -1;
+            std::cerr << "[gta_sa:cheats] " << w.word << " -> cheat " << static_cast<int>(w.index) << std::endl;
+        }
         for (char c = ps2x::input::popTypedLetter(); c != 0; c = ps2x::input::popTypedLetter())
         {
             const int row = addLetter(c);
@@ -182,11 +200,9 @@ namespace detail
 
         if (s_pending >= 0 && ram(rdram, kCutscene)[0] == 0)
         {
-            const PcCheatWord &w = kPcCheatWords[s_pending];
+            s_handedOver = s_pending;
             s_pending = -1;
-            const bool took = runCheat(rdram, ctx, runtime, w);
-            std::cerr << "[gta_sa:cheats] " << w.word << " -> cheat " << static_cast<int>(w.index)
-                      << (took ? "" : " (the game did not take it)") << std::endl;
+            runCheat(rdram, ctx, runtime, kPcCheatWords[s_handedOver]);
             return;
         }
         s_orig(rdram, ctx, runtime);

@@ -11,8 +11,8 @@ New-Item -ItemType Directory -Force $out, $saves | Out-Null
 $ic = [Globalization.CultureInfo]::InvariantCulture; $total = 90.0
 $stops = foreach ($r in 1..$Rounds) { foreach ($l in ($Lists -split ',')) { foreach ($line in Get-Content (Join-Path $native "padscripts\$l.txt")) {
     if ($line -notmatch '^\s*([\d.]+)(\s.+)$') { continue }
-    $sec = [double]::Parse($Matches[1], $ic); if ($Stay -gt 0 -and $line -notmatch '\|') { $sec = $Stay }
-    $total += $sec + 9; $sec.ToString($ic) + $Matches[2]
+    $sec = [double]::Parse($Matches[1], $ic); $rest = $Matches[2]; if ($Stay -gt 0 -and -not $line.Contains('|')) { $sec = $Stay }
+    $total += $sec + 9; $sec.ToString($ic) + $rest
 } } }
 $stops | Set-Content "$out\list.txt" -Encoding ascii
 $set = @{ PS2X_GTA_TOUR = "$out\list.txt"; PS2X_GTA_TOUR_QUIT = '1'; PS2X_MC0_DIR = $saves; PS2X_PAD_SCRIPT_ONLY = '1'; PS2X_GTA_PLAY_MOVIES = '0'; PS2X_PAD_SCRIPT = "$native\padscripts\$Pad" }

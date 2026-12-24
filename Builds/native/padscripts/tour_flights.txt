@@ -1,0 +1,10 @@
+# Flights across the whole map, for the loading of the world on the move. The game's own script commands (the part behind '|'):
+# 0247 request models, 038B load them, 00A5 helicopter (model x y z -> v2), 0825 rotor at full speed, 0129 pilot
+# (type model -> v3), 0430 CJ as passenger, 00AD speed, 04A2 fly to (x y z, lowest and highest above the ground). "MOVED" in the
+# report is right here. Look at "worst" and at the pictures (-More @{ PS2X_SCREENSHOT_EVERY = '15' }).
+# secs     x       y       z   head  hh mm  weather  name | commands
+ 90   1500.0 -1500.0   13.5     0  10 00   1   Los Santos to Las Venturas | 0247 i487 0247 i7 038B 00A5 i487 f1500 f-1500 f90 v2 0825 v2 0129 v2 i4 i7 v3 0430 ped v2 i0 00AD v2 f45 04A2 v2 f2000 f1500 f60 f45 f60
+110   2000.0  1500.0   10.8    90  17 00   1   Las Venturas to San Fierro | 0247 i487 0247 i7 038B 00A5 i487 f2000 f1500 f90 v2 0825 v2 0129 v2 i4 i7 v3 0430 ped v2 i0 00AD v2 f45 04A2 v2 f-2000 f300 f60 f45 f60
+110  -2000.0   300.0   35.0   240  12 00   5   San Fierro to Los Santos | 0247 i487 0247 i7 038B 00A5 i487 f-2000 f300 f110 v2 0825 v2 0129 v2 i4 i7 v3 0430 ped v2 i0 00AD v2 f45 04A2 v2 f1500 f-1500 f60 f45 f60
+120  -2400.0  2300.0    5.0   270  15 00  10   Over the desert | 0247 i487 0247 i7 038B 00A5 i487 f-2400 f2300 f80 v2 0825 v2 0129 v2 i4 i7 v3 0430 ped v2 i0 00AD v2 f45 04A2 v2 f2400 f2600 f60 f45 f60
+110   2700.0 -2400.0   13.5    90  06 30   0   Along the south coast over Mount Chiliad | 0247 i487 0247 i7 038B 00A5 i487 f2700 f-2400 f80 v2 0825 v2 0129 v2 i4 i7 v3 0430 ped v2 i0 00AD v2 f45 04A2 v2 f-1700 f-2300 f60 f45 f60
