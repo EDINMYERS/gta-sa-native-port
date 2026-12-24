@@ -566,6 +566,65 @@ namespace
                       "the thread that suspended interrupts goes on with them off");
     }
 
+    bool testExitDeleteThreadFreesTheThread()
+    {
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+        const int id = startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
+        IopThread *running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == id && kernel.threadCount() == 1u, "the thread should run"))
+            return false;
+        const uint32_t stack = running->stackBase;
+        (void)kernel.dispatchThreadImport(9u, running->cpu, 0u); // ExitDeleteThread
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+        if (!expect(kernel.threadCount() == 0u, "ExitDeleteThread must remove the thread"))
+            return false;
+        (void)startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
+        running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->stackBase == stack, "its stack must be free again"))
+            return false;
+        (void)kernel.dispatchThreadImport(8u, running->cpu, 0u); // ExitThread
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+        return expect(kernel.threadCount() == 1u, "ExitThread keeps the thread for the next StartThread");
+    }
+
+    bool testDeleteSemaReleasesItsWaiters()
+    {
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+        IopCpuState cpu{};
+        memory.write32(0x3100u, 0u);
+        memory.write32(0x3104u, 0u);
+        memory.write32(0x3108u, 0u); // count 0
+        memory.write32(0x310Cu, 1u);
+        cpu.gpr[4] = 0x3100u;
+        (void)kernel.dispatchSemaphoreImport(4u, cpu); // CreateSema
+        const uint32_t semaphore = cpu.gpr[2];
+
+        const int waiter = startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
+        const int deleter = startTestThread(kernel, memory, 0x3040u, 0x20000u, 40u);
+        IopThread *running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == waiter, "the waiter should run first"))
+            return false;
+        running->cpu.gpr[4] = semaphore;
+        (void)kernel.dispatchSemaphoreImport(8u, running->cpu); // WaitSema
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+
+        running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == deleter, "the waiter should sleep"))
+            return false;
+        running->cpu.gpr[4] = semaphore;
+        (void)kernel.dispatchSemaphoreImport(5u, running->cpu); // DeleteSema
+        if (!expect(running->cpu.gpr[2] == 0u && running->cpu.yielded, "DeleteSema should succeed and give way to the waiter"))
+            return false;
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+        running = kernel.beginNextReady(0u);
+        return expect(running != nullptr && running->id == waiter, "the waiter must go on") &&
+               expect(static_cast<int32_t>(running->cpu.gpr[2]) == -425, "WaitSema should return KE_WAIT_DELETE");
+    }
+
     bool testRpcServerKeepsItsThreadPriority()
     {
         // An RPC handler stands in for its server thread, so the emulator must know that thread's
@@ -1284,6 +1343,7 @@ int main()
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testStreamLockDeadlockFix() || !testSignalSemaSwitchesToTheMoreUrgentThreadAtOnce() ||
         !testWakingAThreadOnlyPreemptsWhenItIsMoreUrgent() || !testInterruptSwitchBelongsToTheThread() ||
+        !testExitDeleteThreadFreesTheThread() || !testDeleteSemaReleasesItsWaiters() ||
         !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testKprintfAndFormatterEdgeCases() ||
         !testLookCtypeTableClassifiesCharacters() || !testPlainRunsMatchSingleSteps())

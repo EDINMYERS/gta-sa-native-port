@@ -384,9 +384,27 @@ namespace ps2x::iop::detail
             setV0(semaphore.id);
             return true;
         }
-        case 5:
-            setV0(m_semaphores.erase(static_cast<int>(cpu.gpr[4])) != 0u ? 0 : -1);
+        case 5: // DeleteSema: its waiters go on with KE_WAIT_DELETE
+        {
+            const int id = static_cast<int>(cpu.gpr[4]);
+            if (m_semaphores.erase(id) == 0u)
+            {
+                setV0(-1);
+                return true;
+            }
+            for (auto &[threadId, thread] : m_threads)
+            {
+                if (thread.state == IopThreadState::Semaphore && thread.waitId == id)
+                {
+                    thread.state = IopThreadState::Ready;
+                    thread.waitId = 0;
+                    thread.cpu.gpr[2] = static_cast<uint32_t>(-425);
+                }
+            }
+            setV0(0);
+            giveWayToMoreUrgent(cpu);
             return true;
+        }
         case 6:
         case 7:
         {
@@ -789,7 +807,10 @@ namespace ps2x::iop::detail
         thread.sliceEnded = false;
         thread.sliceEndedWithInterruptsOff = false;
         if (thread.cpu.pc == returnSentinel || thread.cpu.stopped)
-            thread.state = IopThreadState::Dormant;
+        {
+            if (thread.state != IopThreadState::Dead) // ExitDeleteThread: cleaned up below
+                thread.state = IopThreadState::Dormant;
+        }
         else if (thread.state == IopThreadState::Running)
         {
             thread.state = IopThreadState::Ready;
