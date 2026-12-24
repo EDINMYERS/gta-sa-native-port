@@ -376,23 +376,30 @@ namespace detail
     Ctx s_lastLogged = static_cast<Ctx>(0);
     bool s_log = false;
 
-    // CSprite::CalcScreenCoors (0x11D0E0) gives lamp glows, the sun and drifting fog their size in pixels of the 640 x 448
-    // picture. The 16:9 patch shows that picture 4/3 wider, and these sprites with it; the PS2's own 16:9 mode (bars above
-    // and below) keeps them in shape. So: 3/4 of the width. The moon has a patch of its own (0x2ECAF0), and the other
-    // callers only want the place. PS2X_GTA_WIDESCREEN_SPRITES=0: as before.
-    PS2Runtime::RecompiledFunction s_origCalcScreen = nullptr;
-    void calcScreenWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    // The sniper scope in 16:9: four quarters of 105 x 105 around 320,224 (0x2AB2B0 ff.) between black bars that end at 110
+    // and start at 530 (0x247204, 0x24722C). The patch leaves them alone, so the scope was an oval. Here 3/4 of the width, and
+    // the bars reach up to it. PS2X_GTA_WIDESCREEN_SCOPE=0: as before.
+    PS2Runtime::RecompiledFunction s_origScopeQuarter = nullptr, s_origScopeBar = nullptr;
+    void scopeQuarterWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
-        const uint32_t from = getRegU32(ctx, 31), width = getRegU32(ctx, 6);
-        s_origCalcScreen(rdram, ctx, rt);
-        if ((from != 0x2982E8u && from != 0x2F0194u && from != 0x2F8E28u) || ctx->pc != from || getRegU32(ctx, 2) == 0u)
-            return;
-        if ((g_ps2xCondPatchMask & 1u) == 0u || width >= PS2_RAM_SIZE - 4u)
-            return;
-        float w;
-        std::memcpy(&w, rdram + width, sizeof(w));
-        w *= 0.75f;
-        std::memcpy(rdram + width, &w, sizeof(w));
+        const uint32_t from = getRegU32(ctx, 31);
+        if ((from == 0x2AB2B8u || from == 0x2AB304u || from == 0x2AB350u || from == 0x2AB38Cu) && (g_ps2xCondPatchMask & 1u) != 0u &&
+            ctx->f[15] == 105.0f && ctx->f[16] == 105.0f)
+        {
+            ctx->f[12] = 320.0f + (ctx->f[12] - 320.0f) * 0.75f;
+            ctx->f[15] *= 0.75f;
+        }
+        s_origScopeQuarter(rdram, ctx, rt);
+    }
+    void scopeBarWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const uint32_t from = getRegU32(ctx, 31), rect = getRegU32(ctx, 4); // left, bottom, right, top
+        if ((from == 0x24720Cu || from == 0x247234u) && (g_ps2xCondPatchMask & 1u) != 0u && rect < PS2_RAM_SIZE - 16u)
+        {
+            const float edge = from == 0x24720Cu ? 320.0f - 210.0f * 0.75f : 320.0f + 210.0f * 0.75f;
+            std::memcpy(rdram + rect + (from == 0x24720Cu ? 8u : 0u), &edge, sizeof(edge));
+        }
+        s_origScopeBar(rdram, ctx, rt);
     }
 
 #if defined(PS2X_PC_KEYMAP_HAS_SKIP_KEY)
@@ -558,11 +565,13 @@ inline void apply(PS2Runtime &runtime)
         gta_sa_hints::apply(runtime);
         gta_sa_cheats::apply(runtime);
         gta_sa_mouselook::apply(runtime);
-        if (const char *e = std::getenv("PS2X_GTA_WIDESCREEN_SPRITES"); e == nullptr || *e != '0')
+        if (const char *e = std::getenv("PS2X_GTA_WIDESCREEN_SCOPE"); e == nullptr || *e != '0')
         {
-            s_origCalcScreen = runtime.lookupFunction(0x0011D0E0u);
-            if (s_origCalcScreen == nullptr || !runtime.replaceFunction(0x0011D0E0u, &calcScreenWrap))
-                std::cerr << "[gta_sa:pcinput] could not wrap 0x11D0E0: lamp glows stay too wide in 16:9" << std::endl;
+            s_origScopeQuarter = runtime.lookupFunction(0x0011DA20u);
+            s_origScopeBar = runtime.lookupFunction(0x002B21A0u);
+            if (s_origScopeQuarter == nullptr || s_origScopeBar == nullptr || !runtime.replaceFunction(0x0011DA20u, &scopeQuarterWrap) ||
+                !runtime.replaceFunction(0x002B21A0u, &scopeBarWrap))
+                std::cerr << "[gta_sa:pcinput] could not wrap 0x11DA20 or 0x2B21A0: the sniper scope stays oval in 16:9" << std::endl;
         }
 #if defined(PS2X_PC_KEYMAP_HAS_SKIP_KEY)
         s_origSkipPressed = runtime.hasFunction(kSkipPressed) ? runtime.lookupFunction(kSkipPressed) : nullptr;
