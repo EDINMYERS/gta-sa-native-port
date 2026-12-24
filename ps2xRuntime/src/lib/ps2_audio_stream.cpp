@@ -365,6 +365,10 @@ namespace
         return shaping;
     }
 
+    // raylib pans every stream; at the centre its pan law (0.5 * pan * (3 - pan * pan), pan = 0.5) plays both
+    // sides at 0.6875, 3.25 dB below the samples it is given. This undoes it: full scale in, full scale out.
+    constexpr float kStreamGain = 1.0f / 0.6875f;
+
     // raylib audio callbacks carry no user pointer.
     std::atomic<Spu2FrameRing *> g_activeRing{nullptr};
 
@@ -429,6 +433,7 @@ struct Spu2AudioOutput::Impl
         }
         g_activeRing.store(&ring, std::memory_order_release);
         SetAudioStreamCallback(stream, &fillHostAudio);
+        SetAudioStreamVolume(stream, kStreamGain);
         PlayAudioStream(stream);
         started = true;
 #endif
