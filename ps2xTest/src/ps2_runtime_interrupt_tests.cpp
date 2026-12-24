@@ -1,6 +1,7 @@
 #include "MiniTest.h"
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
+#include "runtime/ee_catchup_gate.h"
 #include "runtime/ee_scheduler.h"
 
 #include <atomic>
@@ -72,6 +73,10 @@ namespace
     constexpr uint32_t kInvocationQueuePc = 0x00160530u;
     constexpr uint32_t kInvocationQueueResumePc = 0x00160540u;
     constexpr uint32_t kInvocationQueueHandlerPc = 0x00160550u;
+    constexpr uint32_t kCatchupSpinPc = 0x00160560u;
+    constexpr uint32_t kHostCallPc = 0x00160570u;
+    constexpr uint32_t kHostCallReturnPc = 0x00160580u;
+    constexpr uint32_t kHostFunctionPc = 0x00160590u;
 
     constexpr uint32_t kTimer2Count = 0x10001000u;
     constexpr uint32_t kTimer2Mode = 0x10001010u;
@@ -84,6 +89,7 @@ namespace
     constexpr uint32_t kVSyncFlagAddr = 0x1800u;
     constexpr uint32_t kVSyncTickAddr = 0x1810u;
     constexpr uint32_t kEventResultAddr = 0x1820u;
+    constexpr uint32_t kCatchupGateAddr = 0x1830u;
 
     std::vector<int> g_dispatchTrace;
     int g_testSemaphoreId = 0;
@@ -97,6 +103,20 @@ namespace
     uint32_t g_invocationQueueRuns = 0u;
     uint32_t g_invocationQueueSp = 0u;
     bool g_invocationQueueSpChanged = false;
+
+    // Loop passes in each half of schedulerCatchupSpin: 32 cycles each, so both halves together are a tenth of a VBlank
+    // period, and at least 8 looks at the host clock in each. A VBlank can only come from catch-up.
+    constexpr uint32_t kCatchupSpins = 8192u;
+    uint32_t g_catchupSpins = 0u;
+    uint32_t g_catchupEntries = 0u;
+    uint32_t g_catchupGateCalls = 0u;
+    uint32_t g_catchupHalfEntries = 0u;
+    uint64_t g_catchupHalfTick = 0u;
+    uint64_t g_catchupEndTick = 0u;
+
+    uint32_t g_hostFunctionCalls = 0u;
+    bool g_hostCallPaused = false;
+    bool g_hostCallReturned = false;
 
     void setRegU32(R5900Context &ctx, int reg, uint32_t value)
     {
@@ -373,6 +393,92 @@ namespace
         ctx->pc = 0u;
         runtime->requestStop();
     }
+
+    // Guest code that calls a host function just when a checkpoint is due, so the thread pauses on the call itself.
+    void callHostFunctionAtCheckpoint(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        setRegU32(*ctx, 31, kHostCallReturnPc);
+        runtime->eeScheduler().postEvent({EeEventType::Dmac, 0u, 0u}); // asks for a checkpoint, does nothing else
+        g_hostCallPaused = !runtime->dispatchGuestBranch(rdram, ctx, kHostFunctionPc, kHostCallPc, kHostCallReturnPc,
+                                                         PS2Runtime::GuestBranchKind::DirectCall, "test call") &&
+                           g_hostFunctionCalls == 0u;
+    }
+
+    // Like the handlers bound at run time: it does not touch pc.
+    void hostFunctionWithoutPc(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        setRegU32(*ctx, 2, 0x1234u);
+        if (++g_hostFunctionCalls == 100u)
+        {
+            runtime->requestStop(); // called over and over: give up
+        }
+    }
+
+    void hostCallReturned(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_hostCallReturned = ::getRegU32(ctx, 2) == 0x1234u;
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    bool catchupGateFromGuestWord(const uint8_t *rdram) noexcept
+    {
+        ++g_catchupGateCalls;
+        return readGuestU32(rdram, kCatchupGateAddr) != 0u;
+    }
+
+    // A guest that is late: it uses 40 ms of host time (the first VBlank is due after 16.7) and almost no EE cycles, then
+    // spins. Half-way through it notes the VBlank count and writes 1 to the word the gate reads.
+    void schedulerCatchupSpin(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        if (g_catchupEntries++ == 0u)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            setRegU32(*ctx, 31, kCatchupSpinPc);
+            return; // back to the start, by way of the scheduler, which looks for due events first
+        }
+        while (g_catchupSpins < 2u * kCatchupSpins)
+        {
+            if (g_catchupSpins++ == kCatchupSpins)
+            {
+                g_catchupHalfTick = scheduler.currentVSyncTick();
+                g_catchupHalfEntries = g_catchupEntries;
+                writeGuestU32(rdram, kCatchupGateAddr, 1u);
+            }
+            if (scheduler.checkpointDue(EeScheduler::kGeneratedCheckpointCycles))
+            {
+                return;
+            }
+        }
+        g_catchupEndTick = scheduler.currentVSyncTick();
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    // Catch-up and its gate are global to the process: put them back for the other tests.
+    struct CatchupScope
+    {
+        EeScheduler &scheduler;
+        const bool before;
+
+        explicit CatchupScope(EeScheduler &target) : scheduler(target), before(target.vsyncCatchup())
+        {
+            scheduler.setVsyncCatchup(true); // before reset(), which schedules the first VBlank
+            g_catchupSpins = 0u;
+            g_catchupEntries = 0u;
+            g_catchupGateCalls = 0u;
+            g_catchupHalfEntries = 0u;
+            g_catchupHalfTick = 0u;
+            g_catchupEndTick = 0u;
+        }
+
+        ~CatchupScope()
+        {
+            ps2x_catchup::setGate(nullptr);
+            scheduler.setVsyncCatchup(before);
+        }
+    };
 }
 
 void register_ps2_runtime_interrupt_tests()
@@ -716,6 +822,66 @@ void register_ps2_runtime_interrupt_tests()
                      "Timer2 flow should run wait, interrupt handler, then the resumed thread");
             t.Equals(g_resumedResult, g_testSemaphoreId,
                      "the Timer2 handler should hand the semaphore directly to the waiter");
+        });
+
+        tc.Run("a host function returns to its caller when a checkpoint falls on the call", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kHostCallPc, callHostFunctionAtCheckpoint);
+            env.runtime.registerFunction(kHostCallReturnPc, hostCallReturned);
+            env.runtime.registerFunction(kHostFunctionPc, hostFunctionWithoutPc);
+            g_hostFunctionCalls = 0u;
+            g_hostCallPaused = false;
+            g_hostCallReturned = false;
+
+            EeScheduler &scheduler = env.runtime.eeScheduler();
+            R5900Context mainContext{};
+            mainContext.pc = kHostCallPc;
+            scheduler.reset(env.rdram.data(), mainContext);
+            scheduler.run();
+
+            t.IsTrue(g_hostCallPaused, "the checkpoint should fall on the call, before the host function runs");
+            t.Equals(g_hostFunctionCalls, 1u, "the host function should run once, not for ever");
+            t.IsTrue(g_hostCallReturned, "the caller should go on with the result");
+        });
+
+        tc.Run("VSync catch-up waits for its gate and follows it when it opens", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kCatchupSpinPc, schedulerCatchupSpin);
+            EeScheduler &scheduler = env.runtime.eeScheduler();
+            const CatchupScope scope(scheduler);
+
+            R5900Context mainContext{};
+            mainContext.pc = kCatchupSpinPc;
+            scheduler.reset(env.rdram.data(), mainContext);
+            ps2x_catchup::setGate(&catchupGateFromGuestWord); // the guest word is 0: closed
+            scheduler.run();
+
+            t.IsTrue(g_catchupGateCalls != 0u, "an overdue VBlank should ask the gate");
+            t.Equals(g_catchupHalfTick, 0ull, "a closed gate must keep the EE clock from jumping to the overdue VBlank");
+            t.Equals(g_catchupHalfEntries, 2u, "a closed gate should not cost the guest any checkpoint");
+            t.IsTrue(g_catchupEndTick != 0u, "the overdue VBlank should come as soon as the gate opens");
+        });
+
+        tc.Run("scheduler reset removes the VSync catch-up gate", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kCatchupSpinPc, schedulerCatchupSpin);
+            EeScheduler &scheduler = env.runtime.eeScheduler();
+            const CatchupScope scope(scheduler);
+
+            R5900Context mainContext{};
+            mainContext.pc = kCatchupSpinPc;
+            ps2x_catchup::setGate(&catchupGateFromGuestWord);
+            scheduler.reset(env.rdram.data(), mainContext);
+            scheduler.run();
+
+            t.Equals(g_catchupGateCalls, 0u, "a gate from before the reset must not be asked");
+            t.IsTrue(g_catchupHalfTick != 0u, "without a gate the EE clock should jump to the overdue VBlank");
         });
 
         tc.Run("scheduler stop wakes an idle VSync wait without a timeout", [](TestCase &t)

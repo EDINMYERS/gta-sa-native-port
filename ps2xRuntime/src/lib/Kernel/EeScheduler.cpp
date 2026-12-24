@@ -1,4 +1,5 @@
 #include "runtime/ee_scheduler.h"
+#include "runtime/ee_catchup_gate.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -32,6 +33,7 @@ namespace ps2x_unwind
 {
     void clear() noexcept;
     void request() noexcept;
+    bool active() noexcept;
 }
 
 // EE-thread profiler (PS2X_EE_PROFILE=1). Every 5 s of host time the EE executor prints where its
@@ -79,6 +81,8 @@ namespace ps2x_eeprof
         // guest clock that never runs slower than real time.
         // EeScheduler::setVsyncCatchup flips it at run time (GTA SA turns it on for its movies).
         std::atomic<bool> g_vsyncCatchup{readFlag("PS2X_VSYNC_CATCHUP")};
+        // ps2x_catchup::setGate. Set and read on the EE thread; atomic like the switch above, in case a setter is not.
+        std::atomic<ps2x_catchup::Gate> g_catchupGate{nullptr};
         const bool g_noTimeSlice = readFlag("PS2X_EE_NO_TIMESLICE");
         std::atomic<int64_t> g_catchupHostDeadlineNs{std::numeric_limits<int64_t>::max()};
 
@@ -167,6 +171,13 @@ namespace ps2x_eeprof
         g_vsyncCatchup.store(on, std::memory_order_relaxed);
         // Re-armed by the next VBlankStart scheduleEvent; until then nothing is overdue.
         g_catchupHostDeadlineNs.store(std::numeric_limits<int64_t>::max(), std::memory_order_relaxed);
+    }
+
+    // May the EE clock jump to an overdue VBlank now?
+    bool catchupAllowed(const uint8_t *rdram) noexcept
+    {
+        const ps2x_catchup::Gate gate = g_catchupGate.load(std::memory_order_acquire);
+        return gate == nullptr || gate(rdram);
     }
 
     uint64_t nowNs() noexcept
@@ -388,6 +399,11 @@ namespace ps2x_eeprof
     };
 }
 
+void ps2x_catchup::setGate(Gate gate) noexcept
+{
+    ps2x_eeprof::g_catchupGate.store(gate, std::memory_order_release);
+}
+
 namespace
 {
     // checkpointDue runs at every guest loop back-edge. A function-local static pays MSVC's thread-safe-init check
@@ -495,6 +511,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 {
     m_executorThread = std::this_thread::get_id();
     m_rdram = rdram;
+    ps2x_catchup::setGate(nullptr); // it was set for guest code that no longer runs
     m_readyQueues = {};
     m_threads.clear();
     m_semaphores.clear();
@@ -728,8 +745,15 @@ void EeScheduler::run()
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
             ps2x_unwind::clear(); // fresh entry from the scheduler: no unwind in progress
+            const uint32_t entryPc = context.pc;
             function(m_rdram, &context, &m_runtime);
             m_guestExecuting.store(false, std::memory_order_release);
+            // A host function that never sets pc has returned to its caller, as in dispatchGuestBranch. It gets here when
+            // the checkpoint fell exactly on the call to it: without this the thread would call it for ever.
+            if (context.pc == entryPc && !ps2x_unwind::active())
+            {
+                context.pc = getRegU32(&context, 31);
+            }
             m_insideInterrupt = false;
         }
         catch (const EeDispatcherTransfer &)
@@ -834,13 +858,14 @@ bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
 
     // PS2X_VSYNC_CATCHUP: look at the host clock every 1024 checks (64 when they are batched; some 10 µs of guest work) and
     // take a checkpoint once a VBlank is overdue (kCatchupSlack); processDueDeadlines then
-    // advances the EE clock to it.
+    // advances the EE clock to it. Not while the gate holds the clock: the checkpoint would do nothing.
     if (ps2x_eeprof::g_vsyncCatchup)
     {
         static uint32_t s_catchupPoll = 0u;
         if ((++s_catchupPoll & (m_batchLimit != 0u ? 0x3Fu : 0x3FFu)) == 0u &&
             static_cast<int64_t>(ps2x_eeprof::nowNs()) >=
-                ps2x_eeprof::g_catchupHostDeadlineNs.load(std::memory_order_relaxed))
+                ps2x_eeprof::g_catchupHostDeadlineNs.load(std::memory_order_relaxed) &&
+            ps2x_eeprof::catchupAllowed(m_rdram))
         {
             if (ps2x_eeprof::g_enabled)
                 ++ps2x_eeprof::g_checkpointsTaken;
@@ -2363,7 +2388,7 @@ void EeScheduler::processPendingEvents()
 void EeScheduler::processDueDeadlines()
 {
     std::chrono::steady_clock::time_point knownNow{}; // read a moment ago: good enough for the first look below
-    if (ps2x_eeprof::g_vsyncCatchup)
+    if (ps2x_eeprof::g_vsyncCatchup && ps2x_eeprof::catchupAllowed(m_rdram))
     {
         // A VBlank overdue in host time while the guest has not yet run its cycles: move the
         // EE clock (timers, IOP) to it, as waitForEvent does when idle.

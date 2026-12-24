@@ -193,7 +193,8 @@ namespace
 
     // Times one memory-mapped access for [perf:ee]: io_w/io_r for registers and VU memory, kick
     // (with EE-thread CPU share, so blocking on the GS thread shows as cpu < 100%) for DMAC CHCR
-    // stores, spr (1 in 16 timed) for the scratchpad.
+    // stores, spr (1 in 16 timed) for the scratchpad. Generated code reaches the scratchpad without a call here, except
+    // for 32-bit stores, so spr counts only those (and what the runtime's own code asks for).
     class EeMemProfileScope
     {
     public:
@@ -1896,6 +1897,7 @@ namespace ps2x_unwind
     thread_local bool g_guestUnwinding = false;
     void clear() noexcept { g_guestUnwinding = false; }
     void request() noexcept { g_guestUnwinding = true; }
+    bool active() noexcept { return g_guestUnwinding; }
 }
 
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
@@ -2630,8 +2632,9 @@ void PS2Runtime::excludeAsyncCallbackStackRange(uint32_t base, uint32_t end)
 
 namespace
 {
-    // The scratchpad at its usual address, 0x70000000 (16 KB): plain memory, but above main RAM, so every access to it comes
-    // through Load / Store. GTA SA works in it all the time. Null: anything else, for the general way below.
+    // The scratchpad at its usual address, 0x70000000 (16 KB): plain memory, but above main RAM. Generated code goes there
+    // directly (Ps2ScratchpadAt in ps2_runtime_macros.h); only its 32-bit stores and the runtime's own code still come
+    // through Load / Store. Null: anything else, for the general way below, and everything while the EE profile is on.
     inline uint8_t *scratchpadAt(PS2Memory &memory, uint32_t vaddr, uint32_t bytes)
     {
         static_assert(PS2_SCRATCHPAD_BASE == 0x70000000u && PS2_SCRATCHPAD_SIZE == 0x4000u);
