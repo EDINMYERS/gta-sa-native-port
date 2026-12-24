@@ -410,8 +410,7 @@ namespace detail
         // 0x66804C (gp-0x3824): 2 caps the game at 30 fps, 1 at 60.
         // Like the pnach, only the stock value 2 is changed, every frame (the game rewrites it), cutscenes included.
         // Frame Limiter ON again: a 1 written here goes back to 2 (only our own write is undone).
-        // TODO keep cutscenes at 30: kCutsceneRunning (0x66C7F8) cannot tell them apart, it stays set in gameplay
-        // after the intro (12-10, see the board), so it would keep gameplay at 30. Needs a reliable cutscene flag.
+        // Cutscenes run by time, not by frames: the opening scenes last the same at 30 and at 60 (12-24).
         static bool s_fps60Set = false;
         if (gta_sa_pcmenu::g_frameLimiter.load(std::memory_order_relaxed) == 0)
         {
