@@ -549,6 +549,11 @@ namespace GSMem
     // TextureFetcher for the 2x2 texels of a bilinear sample.
     TextureQuadFetchFn TextureQuadFetcher(u32 psm);
 
+    // Writes `count` pixels of a row from packed transfer data (4-bit formats: low half of a byte first), the same as one
+    // Write call per pixel. Null for formats that are not transferred.
+    using RowWriteFn = void (*)(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, const u8* source);
+    RowWriteFn RowWriter(u32 psm);
+
     // Byte offset of a colour or depth pixel, so a read-modify-write addresses it once.
     // Null for formats that are not drawable targets.
     using PixelOffsetFn = u32 (*)(u32 bp, u32 bw, u32 x, u32 y);

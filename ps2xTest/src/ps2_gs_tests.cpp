@@ -3452,6 +3452,59 @@ void register_ps2_gs_tests()
             t.IsTrue(matches, "the byte offset of every drawable format must be where the generic writer stores the pixel");
         });
 
+        tc.Run("GS rows of packed transfer data land where single pixel writes put them", [](TestCase &t)
+        {
+            GSMem::InitLookupTables();
+            struct Format
+            {
+                uint32_t psm;
+                void (*write)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+                uint32_t bits;
+            };
+            const Format formats[] = {
+                {GS_PSM_CT32, GSMem::WriteCT32, 32u}, {GS_PSM_CT24, GSMem::WriteCT24, 24u}, {GS_PSM_CT16, GSMem::WriteCT16, 16u},
+                {GS_PSM_CT16S, GSMem::WriteCT16S, 16u}, {GS_PSM_Z32, GSMem::WriteZ32, 32u}, {GS_PSM_Z24, GSMem::WriteZ24, 24u},
+                {GS_PSM_Z16, GSMem::WriteZ16, 16u}, {GS_PSM_Z16S, GSMem::WriteZ16S, 16u}, {GS_PSM_T8, GSMem::WriteP8, 8u},
+                {GS_PSM_T8H, GSMem::WriteP8H, 8u}, {GS_PSM_T4, GSMem::WriteP4, 4u}, {GS_PSM_T4HL, GSMem::WriteP4HL, 4u},
+                {GS_PSM_T4HH, GSMem::WriteP4HH, 4u},
+            };
+            uint32_t seed = 4711u;
+            auto next = [&seed]()
+            {
+                seed = seed * 1664525u + 1013904223u;
+                return seed >> 8u;
+            };
+            std::vector<uint8_t> single(PS2_GS_VRAM_SIZE), rows;
+            for (uint8_t &byte : single)
+                byte = static_cast<uint8_t>(next());
+            rows = single;
+            std::vector<uint8_t> source(1100u * 4u);
+            for (uint8_t &byte : source)
+                byte = static_cast<uint8_t>(next());
+            for (const Format &format : formats)
+            {
+                const GSMem::RowWriteFn write = GSMem::RowWriter(format.psm);
+                bool same = write != nullptr;
+                for (int i = 0; same && i < 200; ++i)
+                {
+                    const uint32_t bp = next() % 16384u, bw = 1u + next() % 16u, x = next() % 1024u, y = next() % 1024u;
+                    const uint32_t count = 1u + next() % 1024u;
+                    write(rows.data(), bp, bw, x, y, count, source.data());
+                    for (uint32_t p = 0; p < count; ++p)
+                    {
+                        uint32_t value = 0u;
+                        if (format.bits == 4u)
+                            value = (source[p / 2u] >> ((p & 1u) * 4u)) & 0xFu;
+                        else
+                            std::memcpy(&value, source.data() + p * (format.bits / 8u), format.bits / 8u);
+                        format.write(single.data(), bp, bw, x + p, y, value);
+                    }
+                }
+                same = same && rows == single;
+                t.IsTrue(same, "a row written at once must leave the bytes that single pixel writes leave");
+            }
+        });
+
         tc.Run("GS primitives sampling the top byte of their own RGB24 target draw the same in parallel", [](TestCase &t)
         {
             // T8H/T4HL/T4HH textures stored in the unused byte of the RGB24 frame they draw into, each followed

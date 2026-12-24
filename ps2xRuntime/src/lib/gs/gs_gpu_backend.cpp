@@ -538,6 +538,7 @@ namespace
         GLenum mode = GL_TRIANGLES;
         GLuint readTex = 0; // exact pixel pipeline: the frame is read back through a texture barrier
         GLuint directTex = 0; // scale > 1: a render target sampled at its own resolution (unit 2)
+        bool operator==(const GlState &) const = default;
     };
 
     struct Rect
@@ -635,7 +636,7 @@ struct GSGpuBackend::Impl
             Upload,
             RtFlush,
             RtLoad,
-            ClutLoad,
+            ClutLoads, // `count` entries of `cluts` from `first` on
             RtCopy, // scale > 1: args = rectangle (GS pixels) of `rt` to copy to its copyTex
         };
         Kind kind = Kind::Draw;
@@ -786,6 +787,13 @@ struct GSGpuBackend::Impl
 
     uint32_t clutSlot = 0;
     uint32_t clutSlotsThisKick = 0;
+    // Palette loads read local memory, which draws do not write (they write the targets' textures), and each has a slot of
+    // its own. So a load joins the first loads since local memory last changed, ahead of the draws between, and draws that
+    // differ in texture only become one. PS2X_GS_GPU_MERGE=0: in the order of the game.
+    static constexpr size_t kNoClutOp = ~size_t(0);
+    std::vector<std::array<uint32_t, 8>> cluts;
+    size_t clutOp = kNoClutOp;
+    const bool mergeDraws = []() { const char *e = std::getenv("PS2X_GS_GPU_MERGE"); return !(e && e[0] == '0'); }();
     uint32_t clutCbp[2]{0u, 0u};
     PageSet transferPages;
 
@@ -1436,6 +1444,7 @@ struct GSGpuBackend::Impl
         }
         cpuDirty.reset();
         ops.push_back(std::move(op));
+        clutOp = kNoClutOp;
     }
 
     void recordFlush(RenderTarget *rt)
@@ -1460,6 +1469,7 @@ struct GSGpuBackend::Impl
         op.args[2] = static_cast<uint32_t>(r.x1 + 1);
         op.args[3] = static_cast<uint32_t>(r.y1 + 1);
         ops.push_back(std::move(op));
+        clutOp = kNoClutOp;
         addRectPages(gpuDirty, rt->psm, rt->fbp * 32u, rt->fbw, static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0),
                      static_cast<uint32_t>(r.x1), static_cast<uint32_t>(r.y1));
         statRtFlush.fetch_add(1, std::memory_order_relaxed);
@@ -2603,6 +2613,14 @@ struct GSGpuBackend::Impl
             for (uint32_t i = 0; i < batchOpCount; ++i)
                 ops[batchOpFirst + i].count += count;
         }
+        else if (mergeDraws && batchStateCount == 1u && !barrier && !ops.empty() && ops.back().kind == Op::Kind::Draw &&
+                 ops.back().first + ops.back().count == first && ops.back().gl == batchStates[0])
+        {
+            // Another texture only: its parameters come with the vertices.
+            ops.back().count += count;
+            batchOpFirst = ops.size() - 1u;
+            batchOpCount = 1u;
+        }
         else
         {
             batchOpFirst = ops.size();
@@ -2677,17 +2695,17 @@ struct GSGpuBackend::Impl
         const uint32_t prev = clutSlot;
         clutSlot = (clutSlot + 1u) % kClutSlots;
         ++clutSlotsThisKick;
-        Op op;
-        op.kind = Op::Kind::ClutLoad;
-        op.args[0] = clutSlot;
-        op.args[1] = prev;
-        op.args[2] = tex0.cbp;
-        op.args[3] = tex0.cpsm;
-        op.args[4] = tex0.csm;
-        op.args[5] = tex0.csa;
-        op.args[6] = tex0.psm;
-        op.args[7] = (texclut.cbw & 0xFFu) | ((texclut.cou & 0xFFu) << 8u) | (static_cast<uint32_t>(texclut.cov) << 16u);
-        ops.push_back(std::move(op));
+        if (!mergeDraws || clutOp == kNoClutOp)
+        {
+            Op op;
+            op.kind = Op::Kind::ClutLoads;
+            op.first = static_cast<uint32_t>(cluts.size());
+            clutOp = ops.size();
+            ops.push_back(std::move(op));
+        }
+        ++ops[clutOp].count;
+        cluts.push_back({clutSlot, prev, tex0.cbp, tex0.cpsm, tex0.csm, tex0.csa, tex0.psm,
+                         (texclut.cbw & 0xFFu) | ((texclut.cou & 0xFFu) << 8u) | (static_cast<uint32_t>(texclut.cov) << 16u)});
         statClut.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -3143,12 +3161,14 @@ struct GSGpuBackend::Impl
                                      static_cast<GLsizei>((op.args[2] - op.args[0]) * scale), static_cast<GLsizei>((op.args[3] - op.args[1]) * scale), 1);
                 break;
             }
-            case Op::Kind::ClutLoad:
+            case Op::Kind::ClutLoads:
                 useProgram(progClut);
-                p_glUniform4ui(uClutA, op.args[0], op.args[1], op.args[2], op.args[3]);
-                p_glUniform4ui(uClutB, op.args[4], op.args[5], op.args[6], op.args[7]);
-                p_glDispatchCompute(1u, 1u, 1u);
+                for (uint32_t i = op.first; i < op.first + op.count; ++i)
                 {
+                    const std::array<uint32_t, 8> &a = cluts[i];
+                    p_glUniform4ui(uClutA, a[0], a[1], a[2], a[3]);
+                    p_glUniform4ui(uClutB, a[4], a[5], a[6], a[7]);
+                    p_glDispatchCompute(1u, 1u, 1u);
                     // The CLUT buffer is only ever read by shaders through storage-buffer access (draws, later CLUT
                     // loads), never by the CPU, so the storage barrier is the one the spec requires. The full barrier
                     // also flushed every other cache ~20k times a second. PS2X_GS_GPU_CLUT_FULL_BARRIER=1: old one.
@@ -3162,6 +3182,8 @@ struct GSGpuBackend::Impl
         ops.clear();
         verts.clear();
         params.clear();
+        cluts.clear();
+        clutOp = kNoClutOp;
         clutSlotsThisKick = 0;
         batchValid = false;
         freeGraveyard();

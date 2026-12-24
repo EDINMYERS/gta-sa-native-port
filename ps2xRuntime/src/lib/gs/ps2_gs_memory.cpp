@@ -508,6 +508,59 @@ namespace GSMem
         PixelStorageTraits<P4HH>::Write(PageTableC32, data, bp, bw, x, y, value);
     }
 
+    // The page and the table row are looked up once per page crossed; Write does both for each pixel.
+    template<PixelStorageMode psm, const auto& table>
+    static void WriteRow(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, const u8* source)
+    {
+        using Traits = PixelStorageTraits<psm>;
+        using PackedT = typename Traits::PackedT;
+        constexpr auto page_extent = Traits::PageExtent();
+        constexpr usz packed_bits = BitsPerPixel(psm);
+        const u16* const offsets = table[bp % Traits::BlocksPerPage()][y % page_extent.y].data();
+
+        for (u32 i = 0; i < count;)
+        {
+            const u32 page_pixels = static_cast<u32>(Traits::PageId(bp, bw, x + i, y) * Traits::PixelsPerPage());
+            const u32 column = (x + i) % page_extent.x;
+            const u32 end = i + std::min<u32>(count - i, static_cast<u32>(page_extent.x) - column);
+            const u16* const row = offsets + column - i;
+            for (; i < end; ++i)
+            {
+                const u32 bits = (page_pixels + row[i]) * static_cast<u32>(UnpackedBitWidth(psm)) + static_cast<u32>(Traits::BitOffset());
+                u8* const ptr = data + ((bits / 8) & (MEMORY_SIZE - sizeof(PackedT)));
+                if constexpr (packed_bits == 4)
+                {
+                    const u32 shift = bits % 8;
+                    const u32 value = (source[i >> 1] >> ((i & 1) * 4)) & 0x0Fu;
+                    *ptr = static_cast<u8>((*ptr & ~(0x0Fu << shift)) | (value << shift));
+                }
+                else // 24-bit formats: the byte above the colour stays
+                    std::memcpy(ptr, source + i * (packed_bits / 8), packed_bits / 8);
+            }
+        }
+    }
+
+    RowWriteFn RowWriter(u32 psm)
+    {
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32: return WriteRow<C32, PageTableC32>;
+        case C24: return WriteRow<C24, PageTableC32>;
+        case Z32: return WriteRow<Z32, PageTableZ32>;
+        case Z24: return WriteRow<Z24, PageTableZ32>;
+        case C16: return WriteRow<C16, PageTableC16>;
+        case C16S: return WriteRow<C16S, PageTableC16S>;
+        case Z16: return WriteRow<Z16, PageTableZ16>;
+        case Z16S: return WriteRow<Z16S, PageTableZ16S>;
+        case P8: return WriteRow<P8, PageTableP8>;
+        case P8H: return WriteRow<P8H, PageTableC32>;
+        case P4: return WriteRow<P4, PageTableP4>;
+        case P4HL: return WriteRow<P4HL, PageTableC32>;
+        case P4HH: return WriteRow<P4HH, PageTableC32>;
+        default: return nullptr;
+        }
+    }
+
     void WriteNull(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value)
     {
     }

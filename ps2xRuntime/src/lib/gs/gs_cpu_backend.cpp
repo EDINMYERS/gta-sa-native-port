@@ -4596,6 +4596,19 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         m_transferState.y = m_transfer.trxpos.dsay + row;
     };
 
+    // The part of a row that is there in whole pixels, at once; the same bytes as WriteVramUnlocked for each pixel.
+    const GSMem::RowWriteFn writeRow = GSMem::RowWriter(dpsm);
+    auto writePixels = [&](const uint8_t *bytes, uint32_t count)
+    {
+        const uint32_t x = dsax + column, y = m_transfer.trxpos.dsay + row;
+        uint32_t livePage = 0u;
+        if (m_texturePageCache.LivePage(livePage) &&
+            spanHasPage(pageSpan(dbp, dbw, dpsm, x, y, x + count - 1u, y), livePage / GSMem::TexturePageCache::kPageSize))
+            m_texturePageCache.Snapshot(m_vram);
+        writeRow(m_vram, dbp, dbw, x, y, count, bytes);
+        advancePixel(count);
+    };
+
     uint32_t bytesPerPixel = 0u;
     switch (dpsm)
     {
@@ -4641,8 +4654,10 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
 
         while (m_transferState.direction == 0u && sizeBytes - offset >= bytesPerPixel)
         {
-            writeDirectPixel(data + offset);
-            offset += bytesPerPixel;
+            const uint32_t count = std::min({rrw - column, (sizeBytes - offset) / bytesPerPixel,
+                                             m_transferState.totalPixels - m_transferState.copiedPixels});
+            writePixels(data + offset, count);
+            offset += count * bytesPerPixel;
         }
 
         if (m_transferState.direction == 0u && offset < sizeBytes)
@@ -4659,13 +4674,25 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
         case GS_PSM_T8:
         case GS_PSM_T8H:
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);
-            advancePixel(1u);
+        {
+            const uint32_t count = std::min({rrw - column, sizeBytes - offset, m_transferState.totalPixels - m_transferState.copiedPixels});
+            writePixels(data + offset, count);
+            offset += count;
             break;
+        }
         case GS_PSM_T4:
         case GS_PSM_T4HL:
         case GS_PSM_T4HH:
         {
+            // Whole bytes within the row; a byte whose halves lie in two rows, or end the transfer, goes on below.
+            const uint32_t count = std::min({rrw - column, (sizeBytes - offset) * 2u,
+                                             m_transferState.totalPixels - m_transferState.copiedPixels}) & ~1u;
+            if (count != 0u)
+            {
+                writePixels(data + offset, count);
+                offset += count / 2u;
+                break;
+            }
             const uint8_t packed = data[offset++];
             const uint32_t firstPixel = m_transferState.copiedPixels;
             WriteVramUnlocked(dpsm, dbp, dbw,
