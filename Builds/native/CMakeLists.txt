@@ -35,7 +35,7 @@ option(GTA_CALL_TRACE "Compile the PS2X_TRACE_CALLS call tracer into generated c
 if(MSVC AND GTA_AVX2)
     add_compile_options(/arch:AVX2)
 endif()
-option(GTA_NO_STACK_CHECKS "Compile without MSVC stack-cookie checks (/GS-); changing it recompiles everything" OFF)
+option(GTA_NO_STACK_CHECKS "Compile without MSVC stack-cookie checks (/GS-); changing it recompiles everything" ON)
 if(MSVC AND GTA_NO_STACK_CHECKS)
     # No stack-cookie checks: they were 5.8% of the runtime samples, and MSVC adds them to generated functions with
     # local arrays. PS2Recomp's own release build uses /GS- too (ReleaseMode.cmake), but that is not used here.

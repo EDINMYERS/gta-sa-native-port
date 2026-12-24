@@ -44,6 +44,8 @@ $ErrorActionPreference = 'Stop'
 # the files on the disc) next to the script marks it. There the exe lies next to the script, and the player's disc files,
 # settings.ini and Logs one folder up. Problems are said in a window: the console closes before a player can read it.
 $portable = Test-Path -LiteralPath (Join-Path $here 'game-files.txt') -PathType Leaf
+# Problems are said in a window there, and also where the setup (Tools\builder\Install.ps1) built the game.
+$player = $portable -or (Test-Path -LiteralPath (Join-Path $here '..\..\Logs\builder\finished-steps.txt') -PathType Leaf)
 if ($portable) {
     $root = Split-Path -Parent $here
     if (-not $PSBoundParameters.ContainsKey('Exe'))    { $Exe    = Join-Path $here 'gta_sa_native.exe' }
@@ -64,7 +66,7 @@ function Show-Player {
     $front.Dispose()
 }
 trap {
-    if (-not $portable) { break } # as without a trap: the error goes to the console
+    if (-not $player) { break } # as without a trap: the error goes to the console
     Show-Player ("The game could not be started.`n`n" + $_.Exception.Message)
     exit 0 # said already: the .cmd file only stops for problems this script could not say
 }
@@ -152,7 +154,6 @@ $envPlan = [ordered]@{
     'PS2X_GS_STATS'      = $null
     'PS2X_TRACE_CALLS'   = $null
     'PS2X_GS_THREADS'    = $null
-    'PS2X_AUDIO_CAPTURE' = $null
 }
 if ($GsSync)     { $envPlan['PS2X_GS_ASYNC']    = '0' }
 if ($GsStats)    { $envPlan['PS2X_GS_STATS']    = '1' }
@@ -323,7 +324,7 @@ try {
 
     # Without OpenGL 4.5 the runtime goes on with its CPU renderer and says so only in the log.
     $watchSec = if ($TimeoutSec -gt 0) { [Math]::Min(20, $TimeoutSec) } else { 20 }
-    while ($portable -and $envPlan['PS2X_GS_BACKEND'] -eq 'gpu' -and $sw.Elapsed.TotalSeconds -lt $watchSec -and -not $proc.WaitForExit(1000)) {
+    while ($player -and $envPlan['PS2X_GS_BACKEND'] -eq 'gpu' -and $sw.Elapsed.TotalSeconds -lt $watchSec -and -not $proc.WaitForExit(1000)) {
         if (-not (Select-String -LiteralPath $errLog -Pattern 'using the CPU backend' -SimpleMatch -Quiet)) { continue }
         Show-Player ("This PC's graphics card or its driver has no OpenGL 4.5. The game runs, but the processor has to draw the picture, which is much slower.`n`n" +
             'Install the newest driver from the maker of the graphics card (NVIDIA, AMD or Intel).') 'Warning'
@@ -418,7 +419,7 @@ if ($pcs.Count -gt 0) {
 }
 Write-Host '============================================='
 
-if ($portable) {
+if ($player) {
     if (-not $killed -and $exitCode -ne 0) {
         $why = if ($exitCode -eq 0xC000001D) { 'The processor of this PC is too old: it lacks SSE4.1 instructions.' }
                elseif ($exitCode -eq 0xC0000135) { "A DLL is missing next to gta_sa_native.exe. Copy the folder again." }

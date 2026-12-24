@@ -23,11 +23,20 @@ if ($HeavyJobs -le 0) { $HeavyJobs = [Math]::Max(1, [Math]::Min([Math]::Floor(($
 if ($Jobs -le 0) { $Jobs = [Math]::Max(1, [Math]::Min([Math]::Floor(($memory - 3) / 1.3), $threads)) }
 New-Item -ItemType Directory -Force $LogDir | Out-Null
 
-# The compiler's environment, for this process only.
+# The compiler's environment, for this process only. Only what vcvars64.bat changes: letters that the text window does not know
+# (a user name in another alphabet, for example in TEMP) come back as "?" through cmd.
+$before = @{}
+cmd /c set | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { $before[$Matches[1]] = $Matches[2] } }
 cmd /c "`"$Vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && set" | ForEach-Object {
-    if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process') }
+    if ($_ -notmatch '^([^=]+)=(.*)$' -or $before[$Matches[1]] -ceq $Matches[2]) { return }
+    $name, $value = $Matches[1], $Matches[2]
+    if ($before[$name]) { $value = $value.Replace($before[$name], [Environment]::GetEnvironmentVariable($name, 'Process')) } # PATH: longer now
+    [Environment]::SetEnvironmentVariable($name, $value, 'Process')
 }
 Remove-Item Env:CL -ErrorAction SilentlyContinue
+if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    throw "The C++ compiler of Visual Studio does not start. Open `"Visual Studio Installer`", choose Repair, then start this again.`n$Vs"
+}
 
 # Returns whether everything was built.
 function Invoke-Ninja([int]$parallel, [string]$targets, [string]$log, [string]$what) {
@@ -35,6 +44,7 @@ function Invoke-Ninja([int]$parallel, [string]$targets, [string]$log, [string]$w
     $p = Start-Process $ninja -ArgumentList "-C `"$build`" -f build-Release.ninja -j $parallel -k 20 $targets" -NoNewWindow -PassThru `
         -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $null = $p.Handle
+    try { $p.PriorityClass = 'BelowNormal' } catch { } # the compilers take it over: the PC stays usable
     while (-not $p.WaitForExit(3000)) {
         $last = Get-Content -LiteralPath $log -Tail 1 -ErrorAction SilentlyContinue
         if ($last -match '^\[(\d+)/(\d+)\]') { Write-Progress $what "$($Matches[1]) of $($Matches[2])" -PercentComplete (100 * [int]$Matches[1] / [int]$Matches[2]) }
@@ -43,15 +53,43 @@ function Invoke-Ninja([int]$parallel, [string]$targets, [string]$log, [string]$w
     if ($p.ExitCode) { Select-String -LiteralPath $log -Pattern 'error|FAILED' | Select-Object -First 5 | ForEach-Object { Write-Host $_.Line } }
     return $p.ExitCode -eq 0
 }
+# Says in plain words why compiling failed, if the log shows it.
+function Stop-WithReason([string]$log) {
+    $text = [IO.File]::ReadAllText($log)
+    $why = if ($text -match '\b(C1060|C1002|C1076|C3859|LNK1102)\b') {
+        "The memory of this PC ran out ($memory GB). Close other programs, above all the browser, and start this again: what is finished is kept."
+    } elseif ($text -match '\b(C1085|D8037|LNK1180)\b|No space left') { 'The drive is full. Make room, then start this again: what is finished is kept.' }
+    elseif ($text -match 'LNK1104.*gta_sa_native\.exe') { 'The finished program cannot be written. Close the game if it is open, then start this again.' }
+    else { 'Compiling failed.' }
+    throw "$why`nLog file: $log"
+}
+
+# A new version from a ZIP has the date of its publication. That can be before the last build here, and Ninja would then keep the
+# old result: files with new contents get the date of today.
+[void][IO.Directory]::CreateDirectory($build)
+$sources = Join-Path $build 'sources.txt'
+$known = @(if (Test-Path -LiteralPath $sources) { [IO.File]::ReadAllLines($sources) })
+$now = @(foreach ($file in Get-ChildItem -LiteralPath $Native -File) {
+    $line = '{0} {1}' -f (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA1).Hash, $file.Name
+    if ($line -notin $known) { $file.LastWriteTime = Get-Date }
+    $line
+})
+[IO.File]::WriteAllLines($sources, [string[]]$now)
 
 $configureLog = Join-Path $LogDir 'configure.log'
 $options = @('-S', $Native, '-B', $build, '-G', 'Ninja Multi-Config', "-DCMAKE_MAKE_PROGRAM=$ninja", "-DPS2RECOMP_ROOT=$Runtime",
-    '-DGTA_TEST_HOOKS=OFF', '-DGTA_AVX2=OFF', "-DPS2X_VU1_AOT_DIR=$($Vu1Aot -replace '\\', '/')")
+    '-DGTA_TEST_HOOKS=OFF', '-DGTA_AVX2=OFF', '-DGTA_NO_STACK_CHECKS=ON', "-DPS2X_VU1_AOT_DIR=$($Vu1Aot -replace '\\', '/')")
 $ErrorActionPreference = 'Continue' # Windows PowerShell takes every stderr line of a program for an error
 & cmake @options *> $configureLog
 $failed = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
-if ($failed) { Get-Content $configureLog -Tail 15 | Write-Host; throw "cmake failed, see $configureLog" }
+if ($failed) {
+    Get-Content $configureLog -Tail 15 | Write-Host
+    if (Select-String -LiteralPath $configureLog -Pattern 'Could not resolve host|unable to access|Failed to connect|Failed to clone|early EOF' -Quiet) {
+        throw 'The download of open-source libraries from GitHub did not work. Check the internet connection and start this again.'
+    }
+    throw "Preparing the build failed (cmake).`nLog file: $configureLog"
+}
 
 # The big batches: more than -HeavyKB of generated source, and the pre-compiled 3D code.
 $heavy = @(Select-String -LiteralPath "$build\CMakeFiles\impl-Release.ninja" -Pattern '^build (\S+vu1aot_\d+\.cpp\.obj):' |
@@ -77,8 +115,16 @@ for ($i = 0; $i -lt $heavy.Count; $i += 250) {
         $log = Join-Path $LogDir "compile-big$i-again.log"
         $ok = Invoke-Ninja 1 $part $log 'Compiling the big parts, one at a time (1 of 2)'
     }
-    if (-not $ok) { throw "compiling failed, see $log" }
+    if (-not $ok) { Stop-WithReason $log }
 }
 Write-Host ('{0:HH:mm} compiling the rest, {1} at a time' -f (Get-Date), $Jobs)
-if (-not (Invoke-Ninja $Jobs 'gta_sa_native' (Join-Path $LogDir 'compile.log') 'Compiling the rest (2 of 2)')) { throw "compiling failed, see $LogDir\compile.log" }
+$log = Join-Path $LogDir 'compile.log'
+$ok = Invoke-Ninja $Jobs 'gta_sa_native' $log 'Compiling the rest (2 of 2)'
+if (-not $ok -and $Jobs -gt 2) {
+    $Jobs = [Math]::Max(1, [Math]::Floor($Jobs / 3))
+    Write-Host ('{0:HH:mm} that did not work; going on with {1} at a time' -f (Get-Date), $Jobs)
+    $log = Join-Path $LogDir 'compile-again.log'
+    $ok = Invoke-Ninja $Jobs 'gta_sa_native' $log 'Compiling the rest (2 of 2)'
+}
+if (-not $ok) { Stop-WithReason $log }
 Write-Host ('{0:HH:mm} compiled' -f (Get-Date))

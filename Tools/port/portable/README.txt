@@ -24,7 +24,7 @@ WHAT THE PC NEEDS
 - A graphics card with OpenGL 4.5 and the newest driver from its maker. Intel: HD Graphics 520/530 or newer.
   Without it the processor draws the picture, which is much slower; a window tells you so.
 - A processor with SSE4.1 (nearly every one since 2011). The speed of a single core counts most: on the PC the port was
-  made on, a Ryzen 7 3700X, it runs at about 30 fps in quiet places and 21 to 26 in busy traffic.
+  made on, a Ryzen 7 3700X, it runs at 30 fps almost everywhere and at 27 in the busiest places.
 - About 5 GB of disk space.
 
 
@@ -54,6 +54,7 @@ In a car  W / S gas, brake        A / D steer             Space handbrake       
 Menus     Arrow keys              Enter select            Backspace back        Esc pause, go on
 Port      F11 full screen         F2 let go of the mouse (click to catch it again)
           F3 turn mouse up/down around
+          F4 two players on / off (see CONTROLLER)
 
 F3 and F11 are remembered.
 
@@ -62,6 +63,9 @@ CONTROLLER
 ----------
 Xbox and PlayStation 4 controllers work, also together with the keyboard. The buttons are the ones of the PS2 version.
 PS4: Share is Select, Options is Start. There is no vibration on a PS4 controller.
+
+Two players (new, not played yet): F4 switches it on and off. With one controller, that is player 2, and keyboard and mouse
+stay player 1. With two controllers, each player has one.
 
 The hints on the screen name PS2 buttons. They name PC keys if the 2005 PC version is installed in its usual folder.
 

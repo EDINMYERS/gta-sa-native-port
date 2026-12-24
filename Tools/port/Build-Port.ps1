@@ -39,7 +39,7 @@ $null = $cache
     $aot = Join-Path $native 'vu1aot'
     $aot = if (Test-Path "$aot\vu1aot_table.cpp") { $aot -replace '\\', '/' } else { '' }
     Say "configure (AVX2 off, 3D code: $(if ($aot) { 'yes' } else { 'none' }))"
-    cmd /c "cmake -S `"$native`" -B `"$build`" -G `"Ninja Multi-Config`" `"-DCMAKE_MAKE_PROGRAM=$ninja`" `"-DPS2RECOMP_ROOT=$PSScriptRoot\runtime`" -DGTA_TEST_HOOKS=OFF -DGTA_AVX2=OFF `"-DPS2X_VU1_AOT_DIR=$aot`" > `"$logDir\configure.log`" 2>&1"
+    cmd /c "cmake -S `"$native`" -B `"$build`" -G `"Ninja Multi-Config`" `"-DCMAKE_MAKE_PROGRAM=$ninja`" `"-DPS2RECOMP_ROOT=$PSScriptRoot\runtime`" -DGTA_TEST_HOOKS=OFF -DGTA_AVX2=OFF -DGTA_NO_STACK_CHECKS=ON `"-DPS2X_VU1_AOT_DIR=$aot`" > `"$logDir\configure.log`" 2>&1"
     if ($LASTEXITCODE) { throw "configure failed, see $logDir\configure.log" }
 }
 
