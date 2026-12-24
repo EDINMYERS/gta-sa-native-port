@@ -34,7 +34,7 @@ The setup asks before it installs anything. If you stop it, open the file again:
   they are installed with winget, the package manager of Windows, or install them yourself; it tells you where. Windows asks for
   the administrator password of the PC for that.
 - **The memory ran out while building:** close other programs, above all the browser, and open the file again.
-- **The first start stands still:** the graphics driver prepares itself, for up to a minute. Please wait.
+- **The first start stands still:** the graphics driver prepares itself. Usually a second or two, on some graphics cards up to a minute. Please wait.
 - **A new version:** download the ZIP again, unpack it over the old folder and drop your `.iso` on the `.cmd` file. What did
   not change is not built again; after a big change it takes as long as the first time.
 - **On another PC of yours:** a script makes a folder that runs there without building. It is for your own PCs only, because it

@@ -177,7 +177,7 @@ try {
     if ($To -lt 12) { exit 0 }
     Set-Content -LiteralPath (Join-Path $logDir 'ready.txt') -Value (Get-Date -Format s) -Encoding ASCII
     Say 'From now on, "Play GTA San Andreas.cmd" starts the game directly.' Green
-    Say 'The first start takes longer: the window can stand still for up to a minute while the graphics driver prepares itself.'
+    Say 'The first start can take a little longer while the graphics driver prepares itself (on some graphics cards up to a minute).'
     exit 0
 }
 catch {

@@ -1,0 +1,98 @@
+# Every page of the pause menu once. Tabs: Game Brief Map Stats / Controller Audio Gallery Display; the menu opens on Map.
+# Use with -ShotEvery 1 -Seconds 165. A photo for the Gallery: run the tour list tour_extras with the same saves first.
+# start dur  buttons
+5.0    0.3  CROSS    # skip the opening cutscene
+8.0    0.3  CROSS
+22.0   0.15 START    # Map
+24.0   0.15 CROSS    # into the map
+26.0   1.0  LX=230   # move it
+27.6   1.0  LY=30    
+29.2   0.15 R1       # zoom
+30.4   0.15 L1       
+31.6   0.15 SELECT   # legend
+33.1   0.15 TRIANGLE 
+34.6   0.15 LEFT     # Brief
+35.8   0.15 CROSS    
+37.3   0.15 DOWN     
+38.3   0.15 UP       
+39.3   0.15 TRIANGLE 
+40.5   0.15 LEFT     # Game
+41.7   0.15 CROSS    
+42.9   0.15 CROSS    # Load Game: list of saves
+45.4   0.15 TRIANGLE 
+46.9   0.15 DOWN     # New Game
+47.7   0.15 CROSS    # Are you sure? stays on No
+49.7   0.15 CROSS    
+51.2   0.15 TRIANGLE 
+52.7   0.15 RIGHT    
+53.3   0.15 RIGHT    
+53.9   0.15 RIGHT    # Stats
+55.1   0.15 CROSS    
+56.3   0.15 CROSS    # each of the 8 lists
+57.9   0.15 TRIANGLE 
+58.7   0.15 DOWN     
+59.3   0.15 CROSS    
+60.9   0.15 TRIANGLE 
+61.7   0.15 DOWN     
+62.3   0.15 CROSS    
+63.9   0.15 TRIANGLE 
+64.7   0.15 DOWN     
+65.3   0.15 CROSS    
+66.9   0.15 TRIANGLE 
+67.7   0.15 DOWN     
+68.3   0.15 CROSS    
+69.9   0.15 TRIANGLE 
+70.7   0.15 DOWN     
+71.3   0.15 CROSS    
+72.9   0.15 TRIANGLE 
+73.7   0.15 DOWN     
+74.3   0.15 CROSS    
+75.9   0.15 TRIANGLE 
+76.7   0.15 DOWN     
+77.3   0.15 CROSS    
+78.9   0.15 TRIANGLE 
+79.7   0.15 DOWN     
+80.3   0.15 TRIANGLE 
+81.5   0.15 DOWN     # Display
+82.7   0.15 CROSS    
+83.9   0.15 DOWN     
+84.5   0.15 DOWN     # Radar Mode
+85.3   0.15 RIGHT    
+86.1   0.15 RIGHT    
+86.9   0.15 RIGHT    
+87.7   0.15 TRIANGLE 
+88.9   0.15 LEFT     # Gallery
+90.1   0.15 CROSS    # the photos on the memory card
+93.1   0.15 RIGHT    
+94.6   0.15 LEFT     
+96.1   0.15 TRIANGLE 
+97.6   0.15 LEFT     # Audio
+98.8   0.15 CROSS    
+100.0  0.15 LEFT     # Output
+100.8  0.15 RIGHT    
+101.6  0.15 DOWN     
+102.2  0.15 LEFT     # Radio volume
+102.8  0.15 RIGHT    
+103.4  0.15 DOWN     
+104.0  0.15 DOWN     
+104.6  0.15 DOWN     
+105.2  0.15 DOWN     # Radio station
+106.0  0.15 RIGHT    
+109.0  0.15 RIGHT    
+112.0  0.15 RIGHT    
+115.0  0.15 RIGHT    
+118.0  0.15 RIGHT    
+121.0  0.15 RIGHT    
+124.0  0.15 TRIANGLE 
+125.2  0.15 LEFT     # Controller
+126.4  0.15 CROSS    
+127.6  0.15 CROSS    # Controller Type
+129.6  0.15 RIGHT    
+130.8  0.15 LEFT     
+132.0  0.15 TRIANGLE 
+133.5  0.15 DOWN     # Vibration
+134.3  0.15 DOWN     # Invert Look
+135.1  0.15 CROSS    
+135.9  0.15 CROSS    
+136.7  0.15 TRIANGLE 
+137.9  0.15 TRIANGLE # back in the game

@@ -1,0 +1,10 @@
+# Every kind of vehicle once, with CJ at the wheel, made with the game's own script commands (the part behind '|'):
+# 0247 request model, 038B load it, 00A5 create the vehicle (model x y z -> v2), 0175 its heading, 036A put CJ in it, 041E radio
+# station. Shows vehicle models, their sounds, the radio, water and flying. Give it a pad script that holds Cross (accelerate).
+# secs     x       y       z   head  hh mm  weather  name | commands
+ 45   2416.0 -1651.4   12.5   270  12 00   1   Car with radio | 0247 i411 038B 00A5 i411 f2420.0 f-1657.5 f13.4 v2 0175 v2 f90 036A ped v2 041E i7
+ 20   2416.0 -1651.4   12.5   270  20 30   1   Motorcycle at dusk | 0247 i522 038B 00A5 i522 f2420.0 f-1657.5 f13.4 v2 0175 v2 f90 036A ped v2 041E i4
+ 20    720.0 -1700.0    0.0   180  10 00   1   Boat in Marina | 0247 i446 038B 00A5 i446 f721.0 f-1720.0 f0.5 v2 0175 v2 f180 036A ped v2
+ 25   1980.0 -2494.0   13.5    90  14 00   1   Plane at the airport | 0247 i593 038B 00A5 i593 f1970.0 f-2494.0 f14.5 v2 0175 v2 f90 036A ped v2
+ 25   1765.0 -2286.0   26.0     0  17 00   0   Helicopter | 0247 i487 038B 00A5 i487 f1770.0 f-2280.0 f27.5 v2 0175 v2 f0 036A ped v2
+ 20   -290.0  1530.0   75.5   180  12 00   1   Monster truck in the hills | 0247 i444 038B 00A5 i444 f-295.0 f1525.0 f76.5 v2 0175 v2 f180 036A ped v2

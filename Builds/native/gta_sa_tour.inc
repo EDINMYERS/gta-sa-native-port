@@ -4,7 +4,14 @@
 //   PS2X_GTA_TOUR=<file>    list of stops; unset = this file does nothing. The default list is padscripts\tour_stops.txt:
 //                           <seconds> <x> <y> <z> <heading> <hour> <minute> <weather> [area=<n>] [name]   # comment
 //                           z = the ground there (a few metres off is fine), heading 0 = north, 90 = west, area = interior.
+//                           After the name, optional: | <script commands>, run when the stay begins. A command is its number
+//                           in hex (4 digits) and its parameters: ped = the player, i<n> integer, f<x> float, w<ms> = wait, v2 / v3 = a variable.
+//                           Example, the credits: 60 2416 -1651 12.5 270 12 0 1 Credits | 0434
 //   PS2X_GTA_TOUR_QUIT=1    closes the game after the last stop.
+//   PS2X_GTA_MISSIONS=<first>-<last>[:<seconds>]   instead of a tour: starts every mission of the game in turn (command 0417,
+//                           numbers as in MAIN.SCM: 11 INTRO1 ... 150), watches it (22 s unless given), takes a picture,
+//                           ends it by the player's death and goes on when the player is back. Finds code that no test
+//                           reaches otherwise. Give it a pad script that presses Cross now and then: it skips cutscenes.
 // It starts once the player is on foot with controls (skip the opening cutscene with padscripts\tour_play.txt). Each stop
 // prints "going to" before anything is loaded and "stop" after the stay, so an error in between belongs to that stop, and
 // saves shot_tour_<nn>_<name>.png in the run folder.
@@ -31,6 +38,7 @@
 //   Models still to load gp+0xD18 = 0x66C588 (+1 in RequestModel 0x2C1530, LoadAllRequestedModels 0x2C3E40 reads it).
 //   Clock 0x66BF2C / 0x66BF30 (0x22CD60), weather 0x66C4A8 (0x2BDF60).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -80,6 +88,7 @@ namespace detail
         float seconds = 0, x = 0, y = 0, z = 0, heading = 0;
         int hour = 0, minute = 0, weather = 0, area = 0;
         std::string name;
+        std::string commands; // see the top; empty = none
     };
 
     // One piece of script code. finish() ends it with a wait of 24 days, so the game never runs past it.
@@ -101,6 +110,11 @@ namespace detail
         Code &op(uint16_t v) { return raw(&v, 2); }
         Code &i8(int v) { const int8_t b = static_cast<int8_t>(v); return type(4).raw(&b, 1); }
         Code &i32(uint32_t v) { return type(1).raw(&v, 4); }
+        Code &shortest(long v) // room is scarce, see kCodeEnd
+        {
+            const int16_t s = static_cast<int16_t>(v);
+            return v >= -128 && v <= 127 ? i8(static_cast<int>(v)) : v == s ? type(5).raw(&s, 2) : i32(static_cast<uint32_t>(v));
+        }
         Code &f(float v) { return type(6).raw(&v, 4); }
         Code &local(uint16_t v) { return type(3).raw(&v, 2); }
         Code &wait(uint32_t ms) { return op(0x0001).i32(ms); }
@@ -183,6 +197,11 @@ namespace detail
                 std::fprintf(stderr, "[tour] line %d skipped: want seconds x y z heading hour minute weather [area=n] [name]\n",
                              number);
                 continue;
+            }
+            if (char *bar = std::strchr(line, '|'))
+            {
+                s.commands = bar + 1;
+                *bar = '\0';
             }
             const char *rest = line + used;
             if (std::sscanf(rest, " area=%d%n", &s.area, &usedArea) == 1)
@@ -405,6 +424,37 @@ namespace detail
         run(m, t, c);
     }
 
+    // The commands behind the '|' of a stop. False: one of them cannot be read.
+    inline bool readCommands(const std::string &text, uint32_t ped, Code &c)
+    {
+        char buffer[256];
+        std::snprintf(buffer, sizeof(buffer), "%s", text.c_str());
+        for (char *next = buffer; *(next += std::strspn(next, " \t")) != '\0';)
+        {
+            const size_t length = std::strcspn(next, " \t");
+            const std::string word(next, length);
+            next += length;
+            char *end = nullptr;
+            if (word == "ped")
+                c.i32(ped);
+            else if (word[0] == 'i')
+                c.shortest(std::strtol(word.c_str() + 1, &end, 10));
+            else if (word[0] == 'f')
+                c.f(std::strtof(word.c_str() + 1, &end));
+            else if (word == "v2" || word == "v3") // the script's locals 2 and 3: what one command returns, the next one takes
+                c.local(static_cast<uint16_t>(word[1] - '0'));
+            else if (word[0] == 'w')
+                c.wait(static_cast<uint32_t>(std::strtoul(word.c_str() + 1, &end, 10)));
+            else if (word.size() == 4u)
+                c.op(static_cast<uint16_t>(std::strtoul(word.c_str(), &end, 16)));
+            else
+                return false;
+            if (end != nullptr && *end != '\0')
+                return false;
+        }
+        return c.fits;
+    }
+
     inline void report(const uint8_t *m, Tour &t, double now)
     {
         const Stop &s = t.stops[t.at];
@@ -428,12 +478,188 @@ namespace detail
                      rd<int16_t>(m, kWeather), s.area, stay > 0 ? t.frames / stay : 0.0, t.worst * 1000.0,
                      t.stayStart - t.stopStart, t.seenFrom.c_str(), wallClock().c_str(), t.note.c_str());
     }
+    // ---- every mission in turn ----
+    struct Missions
+    {
+        enum class Step { Off, Wait, Watch, Shot, End } step = Step::Off;
+        int at = 0, last = -1, frames = 0, deaths = 0;
+        double seconds = 22.0, ready = 0, since = 0, lastFrame = 0, worst = 0;
+        bool sawBars = false, cutscene = false, introChecked = false;
+        std::vector<std::string> before; // names of the scripts that run already
+        std::string names;               // those the mission started
+    };
+    inline Missions &missions()
+    {
+        static Missions m = [] {
+            Missions x;
+            const char *e = std::getenv("PS2X_GTA_MISSIONS");
+            double seconds = 0.0;
+            const int got = e != nullptr ? std::sscanf(e, "%d-%d:%lf", &x.at, &x.last, &seconds) : 0;
+            if (got >= 2 && x.at >= 0 && x.last >= x.at)
+                x.step = Missions::Step::Wait;
+            if (got == 3 && seconds > 0.0)
+                x.seconds = seconds;
+            return x;
+        }();
+        return m;
+    }
+    inline std::vector<std::string> scriptNames(const uint8_t *m)
+    {
+        std::vector<std::string> names;
+        uint32_t s = rd<uint32_t>(m, kActiveScripts);
+        for (uint32_t n = 0; n < kSlotCount && isSlot(s); ++n, s = rd<uint32_t>(m, s))
+        {
+            char name[9] = {};
+            std::memcpy(name, m + s + kName, 8);
+            names.emplace_back(name);
+        }
+        return names;
+    }
+    inline void missionsTick(uint8_t *m, PS2Runtime *rt, bool onFoot)
+    {
+        using Step = Missions::Step;
+        Missions &x = missions();
+        Tour &t = tour(); // its script slot
+        const double now = seconds();
+        const bool bars = rd<uint8_t>(m, kBars) != 0;
+        const bool playing = onFoot && !bars && rd<uint16_t>(m, kControlsOff) == 0 && rd<uint8_t>(m, kPlayerState) == 0 &&
+                             playerHandle(m) != 0;
+        if (x.step == Step::Wait)
+        {
+            x.sawBars = x.sawBars || bars;
+            if (x.since == 0)
+                x.since = now;
+            if (!playing || x.ready == 0)
+                x.ready = now;
+            if (now - x.ready < (x.sawBars ? 3.0 : 15.0))
+            {
+                if (now - x.since > 75.0)
+                {
+                    std::fprintf(stderr, "[missions] the player did not come back before mission %d: stopped\n", x.at);
+                    x.step = Step::Off;
+                    rt->requestStop();
+                }
+                return;
+            }
+            if (!x.introChecked)
+            {
+                // A new game begins inside a mission ("intro", the way to Grove Street). Another one loaded over it would
+                // leave it running in the new one's code, so end it first, as if it were the mission before the first.
+                x.introChecked = true;
+                const std::vector<std::string> running = scriptNames(m);
+                if (std::find(running.begin(), running.end(), "intro") != running.end())
+                {
+                    std::fprintf(stderr, "[missions] ending the opening mission first\n");
+                    --x.at;
+                    x.step = Step::End;
+                    x.since = now;
+                    x.lastFrame = 0;
+                    return;
+                }
+            }
+            if (t.script == 0 || !scriptAlive(m, t.script))
+                t.script = startScript(m);
+            if (t.script == 0)
+            {
+                std::fprintf(stderr, "[missions] no free script slot: stopped\n");
+                x.step = Step::Off;
+                rt->requestStop();
+                return;
+            }
+            startShots();
+            x.before = scriptNames(m);
+            x.names.clear();
+            x.sawBars = true;
+            x.cutscene = false;
+            x.frames = x.deaths = 0;
+            x.worst = 0;
+            x.since = x.lastFrame = now;
+            std::fprintf(stderr, "[missions] start %d at %s\n", x.at, wallClock().c_str());
+            Code c;
+            c.op(0x01F0).i8(6);
+            c.op(0x0223).i32(playerHandle(m)).i32(100);
+            c.op(0x0417).i32(static_cast<uint32_t>(x.at));
+            run(m, t, c);
+            x.step = Step::Watch;
+            return;
+        }
+        if (x.step == Step::Watch)
+        {
+            ++x.frames;
+            x.worst = std::fmax(x.worst, now - x.lastFrame);
+            x.lastFrame = now;
+            x.cutscene = x.cutscene || bars;
+            for (const std::string &name : scriptNames(m))
+                if (name != "tour" && std::find(x.before.begin(), x.before.end(), name) == x.before.end() &&
+                    (x.names + ' ').find(' ' + name + ' ') == std::string::npos)
+                    x.names += ' ' + name;
+            if (now - x.since < x.seconds)
+                return;
+            std::snprintf(s_shotName, sizeof(s_shotName), "shot_mission_%03d.png", x.at);
+#if defined(GTA_TOUR_SHOTS)
+            s_shot.store(1, std::memory_order_release);
+#else
+            s_shot.store(2, std::memory_order_release);
+#endif
+            std::fprintf(stderr, "[missions] seen %d%s: fps=%.1f worst=%.0fms%s%s\n", x.at, x.names.empty() ? " (no script of its own)" : x.names.c_str(),
+                         x.frames / (now - x.since), x.worst * 1000.0, x.cutscene ? " cutscene" : "", playing ? " playing" : "");
+            x.step = Step::Shot;
+            x.since = now;
+            return;
+        }
+        if (x.step == Step::Shot)
+        {
+            if (s_shot.load(std::memory_order_acquire) != 2 && now - x.since < 3.0)
+                return;
+            x.step = Step::End;
+            x.since = now;
+            x.lastFrame = 0;
+        }
+        if (x.step == Step::End)
+        {
+            // Dead: the game ends the mission and puts the player in front of a hospital. During a cutscene it takes a while.
+            const bool dead = rd<uint8_t>(m, kPlayerState) != 0;
+            if (!dead && now - x.lastFrame > 2.0 && playerHandle(m) != 0)
+            {
+                x.lastFrame = now;
+                ++x.deaths;
+                if (t.script == 0 || !scriptAlive(m, t.script))
+                    t.script = startScript(m);
+                if (t.script != 0)
+                {
+                    const uint32_t ped = playerHandle(m);
+                    Code c;
+                    c.op(0x02AB).i32(ped).i8(0).i8(0).i8(0).i8(0).i8(0);
+                    c.op(0x0223).i32(ped).i32(0);
+                    run(m, t, c);
+                }
+            }
+            if (!dead && now - x.since < 60.0)
+                return;
+            if (!dead)
+                std::fprintf(stderr, "[missions] mission %d could not be ended\n", x.at);
+            x.since = x.ready = 0;
+            if (++x.at > x.last || !dead)
+            {
+                std::fprintf(stderr, "[missions] %s\n", dead ? "done" : "stopped");
+                x.step = Step::Off;
+                rt->requestStop();
+                return;
+            }
+            x.step = Step::Wait;
+        }
+    }
 } // namespace detail
 
 // Once per game frame, before the game's scripts run.
 inline void tick(uint8_t *m, PS2Runtime *rt, bool onFoot)
 {
     using namespace detail;
+    if (missions().step != Missions::Step::Off)
+    {
+        missionsTick(m, rt, onFoot);
+        return;
+    }
     Tour &t = tour();
     if (t.step == Step::Off)
         return;
@@ -528,6 +754,18 @@ inline void tick(uint8_t *m, PS2Runtime *rt, bool onFoot)
         t.frames = 0;
         t.seenFrom = wallClock();
         s_shot.store(0, std::memory_order_release);
+        if (const std::string &commands = t.stops[t.at].commands; !commands.empty())
+        {
+            Code c;
+            if (readCommands(commands, playerHandle(m), c))
+            {
+                std::fprintf(stderr, "[tour] script commands:%s\n", commands.c_str());
+                run(m, t, c);
+                t.codeSize = 0; // the next step gives the script new code in any case
+            }
+            else
+                std::fprintf(stderr, "[tour] cannot read the script commands:%s\n", commands.c_str());
+        }
         enter(t, Step::Stay);
         break;
 

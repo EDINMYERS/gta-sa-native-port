@@ -23,6 +23,10 @@ namespace ps2vif1async { void setVBlankLagOverride(int value); } // runtime: 1 l
 #include <cstdio>
 #include <filesystem>
 #include "runtime/ee_scheduler.h"
+#if __has_include("runtime/ee_catchup_gate.h") // the runtime can hold back the VSync catch-up (gta_sa_movies)
+#include "runtime/ee_catchup_gate.h"
+#define GTA_SA_CATCHUP_GATE 1
+#endif
 #include "gta_sa_txdguard.inc" // texture dictionaries: user count of the parents (turned on in apply() below)
 
 // Same convention as setReturnU32 in ps2_runtime.h: 32-bit values are sign-extended into the GPR.
@@ -930,12 +934,40 @@ namespace gta_sa_movies
         }
     }
 
+#ifdef GTA_SA_CATCHUP_GATE
+    // Catch-up gate while the movies play: may the clock jump to an overdue VBlank? Not while the decoder is late.
+    // The movie's sound plays from a looping ring of 128 ms on the IOP (0x6000 bytes, 0x89AFF0) that only the player's main
+    // loop refills (0x899C20). When the clock ran on while a picture was being decoded, the ring ran out: the old 128 ms
+    // were heard again and the sound stayed 128 ms late, as the player never lines it up with the picture. Held back, a PC
+    // that is too slow plays picture and sound slower together, and the time-stretch of the sound output fills the gap.
+    // Offsets from the player's state P: decoder object 0x672F80, its input ring 0x672FC8, picture queue 0x673094.
+    bool pictureWaits(const uint8_t *rdram) noexcept
+    {
+        const uint32_t p = rd32(rdram, 0x0066D2D4u); // gp + 0x1A64
+        if (p == 0u || rd32(rdram, p + 0x800u) == 0u)
+            return true; // nothing on show: before the first picture (0x89A970) and after the last (0x89A9D0)
+        const uint32_t state = rd32(rdram, p + 0x673028u);
+        if (state == 1u || state == 3u)
+            return true; // skipped (0x89ACD4) or all decoded (0x89CF58): no more pictures to wait for
+        if (rd32(rdram, p + 0x672FD8u) == 0u && rd32(rdram, p + 0x672FDCu) < 0x800u)
+            return true; // no 2 KB block left for the decoder: only sound is left in the file, or the file is late
+        const uint32_t leaving = rd32(rdram, p + 0x808u) != 0u ? 1u : 0u; // shown; 0x89A920 frees it at the VBlank's end
+        return rd32(rdram, p + 0x6730A0u) > leaving;
+    }
+#endif
+
     void play(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)    {
         // Entry only: a resumed (checkpointed) call re-enters the original by pc, not through here.
         if (!s_playing)
         {
             s_playing = true;
-            setCatchup(rt->eeScheduler(), true);
+            const char *catchup = std::getenv("PS2X_GTA_MOVIE_CATCHUP"); // 0: a PC that is too slow plays the movie slower instead
+            setCatchup(rt->eeScheduler(), !(catchup != nullptr && catchup[0] == '0'));
+#ifdef GTA_SA_CATCHUP_GATE
+            const char *gate = std::getenv("PS2X_GTA_MOVIE_GATE"); // 0: catch up although the decoder is late, as before
+            if (!(gate != nullptr && gate[0] == '0'))
+                ps2x_catchup::setGate(&pictureWaits);
+#endif
             ps2vif1async::setVBlankLagOverride(0); // VU1 lag (PS2X_VU1_ASYNC_VBLANK=lag) shows movies pink: drain while they play
             static bool s_tableDone = false;
             if (!s_tableDone)
@@ -960,6 +992,9 @@ namespace gta_sa_movies
         {
             s_playing = false;
             ps2vif1async::setVBlankLagOverride(-1); // back to the launcher's PS2X_VU1_ASYNC_VBLANK
+#ifdef GTA_SA_CATCHUP_GATE
+            ps2x_catchup::setGate(nullptr);
+#endif
             setCatchup(rt->eeScheduler(), std::getenv("PS2X_VSYNC_CATCHUP") != nullptr && std::getenv("PS2X_VSYNC_CATCHUP")[0] == '1');
             std::cout << "[gta_sa] boot movies: done" << std::endl;
         }

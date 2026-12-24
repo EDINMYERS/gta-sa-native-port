@@ -1,0 +1,6 @@
+# Around the whole map by train, for the loading of the world on the move: Los Santos, countryside, San Fierro, desert, Las
+# Venturas and back, about 13 km of track. The game's own script commands (the part behind '|'): 0247 request models, 038B load
+# them, 06D8 train (kind x y z direction -> v2), 036A CJ in it, 06DC speed, 06DD speed to keep. "MOVED" in the report is right
+# here. Look at "worst" and at the pictures (-More @{ PS2X_SCREENSHOT_EVERY = '20' }).
+# secs     x       y       z   head  hh mm  weather  name | commands
+420   1727.0 -1948.0   13.6     0  10 00   1   Train around the map | 0247 i537 0247 i538 0247 i569 0247 i570 0247 i590 038B 06D8 i11 f1725.55 f-1953.28 f12.5 i0 v2 036A ped v2 06DC v2 f34 06DD v2 f34

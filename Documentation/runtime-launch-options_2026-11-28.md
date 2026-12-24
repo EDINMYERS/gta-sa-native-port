@@ -75,9 +75,11 @@ game thread print `Error during program execution: ...`; uncaught ones print `[t
 ```
 PS2X_PERF_LOG=1
 PS2X_GS_ASYNC=1
-(unset) PS2X_GS_STATS, PS2X_TRACE_CALLS, PS2X_GS_THREADS, PS2X_AUDIO_CAPTURE
+(unset) PS2X_GS_STATS, PS2X_TRACE_CALLS, PS2X_GS_THREADS
 MissingFunctionPolicy = ContinueToTarget (build default, nothing to set)
 ```
+
+The launcher no longer clears `PS2X_AUDIO_CAPTURE` (12-23): if it is set, the sound is recorded.
 
 ## Launch script
 

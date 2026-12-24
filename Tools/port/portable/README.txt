@@ -11,8 +11,8 @@ START
 2. Fill the "game" folder, if it is still empty: see GAME FILES.
 3. Double-click "Play GTA San Andreas.cmd". A text window opens first; leave it open while you play.
 
-The first start on a PC takes longer, because the graphics driver prepares itself: the game window can stand still for up
-to a minute, or say "Not responding". Wait and do not close it, or it starts over the next time.
+The first start on a PC can take a little longer, because the graphics driver prepares itself: usually a second or two, on
+some graphics cards up to a minute, and the window may say "Not responding". Wait and do not close it, or it starts over.
 
 If Windows warns about an unknown program (it does for files that came from the internet or by mail) and you made this
 folder yourself: "More info", then "Run anyway".

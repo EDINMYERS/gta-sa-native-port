@@ -1,0 +1,8 @@
+# Parts of the game that only run at certain moments, started with its own script commands (the part behind '|').
+#   Credits (0434 start, 0435 stop): CREDITS.NM, otherwise only after the last mission.
+#   Photo (0A1E): JPEG.NM, as after a photo with the camera. Last, because the game then waits at "Do you wish to save this
+#   photograph?"; nothing answers it, so no photo is saved.
+# secs     x       y       z   head  hh mm  weather  name | commands
+ 75   1388.6  -928.8   33.2     0  17 00   0   Credits in Vinewood | 0434
+  6   2416.0 -1651.4   12.5   270  12 00   1   After the credits | 0435
+ 12   2416.0 -1651.4   12.5   270  12 00   1   Photo in Grove Street | 0A1E i1
