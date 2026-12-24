@@ -2,6 +2,7 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "runtime/ee_catchup_gate.h"
+#include "runtime/ee_checkpoint_hold.h"
 #include "runtime/ee_scheduler.h"
 
 #include <atomic>
@@ -117,6 +118,7 @@ namespace
     uint32_t g_hostFunctionCalls = 0u;
     bool g_hostCallPaused = false;
     bool g_hostCallReturned = false;
+    bool g_dueAfterHold = false;
 
     void setRegU32(R5900Context &ctx, int reg, uint32_t value)
     {
@@ -402,6 +404,19 @@ namespace
         g_hostCallPaused = !runtime->dispatchGuestBranch(rdram, ctx, kHostFunctionPc, kHostCallPc, kHostCallReturnPc,
                                                          PS2Runtime::GuestBranchKind::DirectCall, "test call") &&
                            g_hostFunctionCalls == 0u;
+    }
+
+    // A host wrapper around a guest call: the checkpoint waits for the end of the hold.
+    void callHostFunctionWithHold(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        setRegU32(*ctx, 31, kHostCallReturnPc);
+        runtime->eeScheduler().postEvent({EeEventType::Dmac, 0u, 0u});
+        {
+            const ps2x_checkpoint::Hold hold;
+            g_hostCallPaused = !runtime->dispatchGuestBranch(rdram, ctx, kHostFunctionPc, kHostCallPc, kHostCallReturnPc,
+                                                             PS2Runtime::GuestBranchKind::DirectCall, "held call");
+        }
+        g_dueAfterHold = runtime->eeCheckpointDue(); // returns to the scheduler, which goes on at pc = kHostCallReturnPc
     }
 
     // Like the handlers bound at run time: it does not touch pc.
@@ -844,6 +859,30 @@ void register_ps2_runtime_interrupt_tests()
             t.IsTrue(g_hostCallPaused, "the checkpoint should fall on the call, before the host function runs");
             t.Equals(g_hostFunctionCalls, 1u, "the host function should run once, not for ever");
             t.IsTrue(g_hostCallReturned, "the caller should go on with the result");
+        });
+
+        tc.Run("a held checkpoint waits for the end of the wrapped call", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kHostCallPc, callHostFunctionWithHold);
+            env.runtime.registerFunction(kHostCallReturnPc, hostCallReturned);
+            env.runtime.registerFunction(kHostFunctionPc, hostFunctionWithoutPc);
+            g_hostFunctionCalls = 0u;
+            g_hostCallPaused = false;
+            g_hostCallReturned = false;
+            g_dueAfterHold = false;
+
+            EeScheduler &scheduler = env.runtime.eeScheduler();
+            R5900Context mainContext{};
+            mainContext.pc = kHostCallPc;
+            scheduler.reset(env.rdram.data(), mainContext);
+            scheduler.run();
+
+            t.IsFalse(g_hostCallPaused, "the call should not leave at the checkpoint");
+            t.IsTrue(g_dueAfterHold, "the checkpoint should still be due after the hold");
+            t.Equals(g_hostFunctionCalls, 1u, "the function should run once");
+            t.IsTrue(g_hostCallReturned, "the caller should go on");
         });
 
         tc.Run("VSync catch-up waits for its gate and follows it when it opens", [](TestCase &t)

@@ -1,5 +1,6 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/ee_catchup_gate.h"
+#include "runtime/ee_checkpoint_hold.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -406,6 +407,23 @@ void ps2x_catchup::setGate(Gate gate) noexcept
 
 namespace
 {
+    // ps2x_checkpoint::Hold: how many more checks of the long way (checkpointDueSlow) answer "not due". EE thread only.
+    constexpr uint32_t kMaxHeldChecks = 512u;
+    uint32_t g_heldChecks = 0u;
+}
+
+ps2x_checkpoint::Hold::Hold() noexcept : m_before(g_heldChecks)
+{
+    g_heldChecks = kMaxHeldChecks;
+}
+
+ps2x_checkpoint::Hold::~Hold()
+{
+    g_heldChecks = m_before;
+}
+
+namespace
+{
     // checkpointDue runs at every guest loop back-edge. A function-local static pays MSVC's thread-safe-init check
     // (a TLS read) on each call, so the switches it reads are file-level constants set once at startup.
     // PS2X_CHECKPOINT_STATS=1: every 2^22 checks, print why checkpoints were due.
@@ -512,6 +530,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_executorThread = std::this_thread::get_id();
     m_rdram = rdram;
     ps2x_catchup::setGate(nullptr); // it was set for guest code that no longer runs
+    g_heldChecks = 0u;
     m_readyQueues = {};
     m_threads.clear();
     m_semaphores.clear();
@@ -830,6 +849,12 @@ bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
     {
         flushIopCycles();
+    }
+
+    if (g_heldChecks != 0u) // ps2x_checkpoint::Hold: what is due stays due and is taken at the first check after it
+    {
+        --g_heldChecks;
+        return false;
     }
 
     if (m_checkpointPending.load(std::memory_order_acquire) ||
