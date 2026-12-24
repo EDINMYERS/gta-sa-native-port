@@ -1926,8 +1926,24 @@ struct GSGpuBackend::Impl
         return near1(du, b.x - a.x) && near1(dv, b.y - a.y);
     }
 
-    // Texel coordinate at the edge `edge` of a filtered UV sprite read from a direct source. The GS reads texel position
-    // u0 at the first pixel and steps du/dx per pixel; the pixel's centre is half a pixel on. At scale 1 the renderer cuts
+    // scale > 1: a filtered UV sprite that shrinks or enlarges its texture (the glow, see spriteKeepsSize) keeps its exact
+    // UV. Cut to whole texels, GTA SA's (0.5, 0.5 at the first pixel, a quarter texel per pixel) began above and left of the
+    // picture it enlarges: the first two rows and columns of the screen got what local memory holds there.
+    // PS2X_GS_GPU_EXACT_SPRITES=0: cut, as at scale 1.
+    bool exactResizedSprite(const GSDrawState &s) const
+    {
+        static const bool on = []() { const char *e = std::getenv("PS2X_GS_GPU_EXACT_SPRITES"); return !(e && e[0] == '0'); }();
+        return on && scale > 1u && !batchAllowsDirect && s.prim.fst && s.linearFilter;
+    }
+
+    // Texel position of a UV sprite at the edge `edge`. The GS reads u0 at the first pixel and steps du/dx per pixel; the
+    // pixel's centre is half a pixel on.
+    static float spriteEdge(float edge, float x0, float x1, float u0, float u1)
+    {
+        return x1 == x0 ? u0 : u0 + (u1 - u0) / (x1 - x0) * (edge - 0.5f - x0);
+    }
+
+    // Texel coordinate at the edge `edge` of a filtered UV sprite read from a direct source. At scale 1 the renderer cuts
     // UV to whole texels, which turns the half texel of GTA SA's colour filter (0x51A670, second pass: the frame again,
     // filtered, half a texel off, for a slight softening) into a whole one; at a larger scale that is a visible second
     // outline. So here the position is exact, and an offset of exactly half a texel becomes half a pixel of the source, the
@@ -1937,9 +1953,8 @@ struct GSGpuBackend::Impl
         const float span = x1 - x0;
         if (span == 0.0f)
             return u0;
-        const float step = (u1 - u0) / span;
-        const float at = u0 + step * (edge - 0.5f - x0);
-        if (step == 1.0f)
+        const float at = spriteEdge(edge, x0, x1, u0, u1);
+        if ((u1 - u0) / span == 1.0f)
         {
             const float offset = at - edge, whole = std::ceil(offset - 0.5f);
             if (offset - whole == 0.5f)
@@ -2144,6 +2159,8 @@ struct GSGpuBackend::Impl
             flags |= 1u << 8u;
             const uint32_t mode = prim == PrimClass::Sprite ? (s.prim.fst ? 2u : 3u) : (s.prim.fst ? 1u : 0u);
             flags |= mode << 9u;
+            if (prim == PrimClass::Sprite && exactResizedSprite(s))
+                flags |= 1u << 13u;
             p.p[0] = t.tbp0;
             p.p[1] = t.tbw;
             p.p[2] = t.psm;
@@ -2467,15 +2484,18 @@ struct GSGpuBackend::Impl
                     v0 = static_cast<float>(v[0].v >> 4);
                     u1 = static_cast<float>(v[1].u >> 4);
                     v1 = static_cast<float>(v[1].v >> 4);
-                    if (batchDirect && s.linearFilter && v[0].x < v[1].x && v[0].y < v[1].y)
+                    const bool exact = exactResizedSprite(s);
+                    if ((batchDirect || exact) && s.linearFilter && v[0].x < v[1].x && v[0].y < v[1].y)
                     {
+                        auto edgeOf = [&](float edge, float a, float b, float ta, float tb)
+                        { return exact ? spriteEdge(edge, a, b, ta, tb) : directSpriteEdge(edge, a, b, ta, tb); };
                         const float ax = v[0].x - ofx, bx = v[1].x - ofx, ay = v[0].y - ofy, by = v[1].y - ofy;
                         const float au = static_cast<float>(v[0].u) / 16.0f, bu = static_cast<float>(v[1].u) / 16.0f;
                         const float av = static_cast<float>(v[0].v) / 16.0f, bv = static_cast<float>(v[1].v) / 16.0f;
-                        u0 = directSpriteEdge(float(x0), ax, bx, au, bu);
-                        u1 = directSpriteEdge(float(x1), ax, bx, au, bu);
-                        v0 = directSpriteEdge(float(y0), ay, by, av, bv);
-                        v1 = directSpriteEdge(float(y1), ay, by, av, bv);
+                        u0 = edgeOf(float(x0), ax, bx, au, bu);
+                        u1 = edgeOf(float(x1), ax, bx, au, bu);
+                        v0 = edgeOf(float(y0), ay, by, av, bv);
+                        v1 = edgeOf(float(y1), ay, by, av, bv);
                     }
                 }
                 else

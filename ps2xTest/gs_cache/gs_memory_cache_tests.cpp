@@ -47,6 +47,16 @@ namespace
         std::cout << checked << " cached/direct comparisons\n";
     }
 
+    // A cached page is read in place until a writer is about to change it: the writer copies it first, as
+    // GSCpuBackend does for its own cache (this cache is the test's, so the backend does not know it).
+    void write(BackendFixture& f, GSMem::TexturePageCache& cache, uint32_t psm, uint32_t base, uint32_t x, uint32_t value)
+    {
+        uint32_t page = 0;
+        if (cache.LivePage(page))
+            cache.Snapshot(f.vram.data());
+        f.backend.WriteVram(psm, base, 2, x, 0, value);
+    }
+
     void aliasLanes()
     {
         BackendFixture f;
@@ -56,13 +66,13 @@ namespace
         {
             return GSMem::ReadTexture(cache, f.vram.data(), psm, base, 2, 8, 0);
         };
-        f.backend.WriteVram(GS_PSM_CT32, base, 2, 8, 0, 0xAB123456);
+        write(f, cache, GS_PSM_CT32, base, 8, 0xAB123456);
         expectEqual(read(GS_PSM_T8H), 0xAB, "8H lane on a crossing page");
-        f.backend.WriteVram(GS_PSM_CT24, base, 2, 8, 0, 0x654321);
+        write(f, cache, GS_PSM_CT24, base, 8, 0x654321);
         expectEqual(read(GS_PSM_CT32), 0xAB123456, "changing PSM does not refresh the physical page");
         cache.Invalidate();
         expectEqual(read(GS_PSM_CT32), 0xAB654321, "CT24 upload preserves alpha");
-        f.backend.WriteVram(GS_PSM_T4HL, base, 2, 8, 0, 5);
+        write(f, cache, GS_PSM_T4HL, base, 8, 5);
         expectEqual(read(GS_PSM_T4HL), 11, "low nibble remains cached before flush");
         cache.Invalidate();
         expectEqual(read(GS_PSM_T4HL), 5, "low nibble after flush");
@@ -74,9 +84,9 @@ namespace
     {
         BackendFixture f;
         GSMem::TexturePageCache cache;
-        f.backend.WriteVram(GS_PSM_CT32, 32, 2, 0, 0, kRed);
+        write(f, cache, GS_PSM_CT32, 32, 0, kRed);
         expectEqual(GSMem::ReadTexture(cache, f.vram.data(), GS_PSM_CT32, 32, 2, 0, 0), kRed, "prime aligned view");
-        f.backend.WriteVram(GS_PSM_CT32, 32, 2, 0, 0, kGreen);
+        write(f, cache, GS_PSM_CT32, 32, 0, kGreen);
         // Both descriptors resolve to the very same physical byte, so this is a hit.
         expectEqual(GSMem::ReadTexture(cache, f.vram.data(), GS_PSM_CT32, 31, 2, 8, 0), kRed, "alias descriptor keeps the same cached bytes");
         cache.Invalidate();

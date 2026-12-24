@@ -120,6 +120,8 @@ void main()
 // from16() (what a 16-bit target's pixel holds, 5 bits per colour) in front of the text.
 // RES > 1 and p1.x bit 12: the texture is a render target, sampled at its own resolution (uDirect); then
 //  p2.y: its rows in GS pixels | its width / 64 << 12 | 16-bit target << 31
+// RES > 1 and p1.x bit 13: a resized UV sprite; the drawn pixels left of and above its first GS pixel's centre hold the
+//  texture's first texel, where the position is just below 0 and would wrap.
 static const char *kDrawFsBody = R"GLSL(
 layout(std430, binding = 2) readonly buffer ClutBuf { uint clut[]; };
 struct Params { uvec4 p0; uvec4 p1; uvec4 p2; uvec4 p3; uvec4 p4; uvec4 p5; };
@@ -255,6 +257,8 @@ uvec4 sampleScaled(vec2 tc, float q, Params P)
         uint minU = (P.p1.y & 0xFFFFu) >> l, maxU = (P.p1.y >> 16u) >> l;
         uint minV = (P.p1.z & 0xFFFFu) >> l, maxV = (P.p1.z >> 16u) >> l;
         vec2 at = tc * (direct ? float(RES) : 1.0 / float(1u << l)) - (linear ? 0.5 : 0.0);
+        if (((f >> 13u) & 1u) != 0u)
+            at = max(at, vec2(0.0));
         vec2 c0 = floor(at);
         vec2 fr = at - c0;
         vec4 sum = vec4(0.0);
@@ -418,8 +422,8 @@ void main()
         else
             tc = vTex.xy;
 #if RES > 1
-        // A direct source has finer pixels than the 1/16 texel steps of UV: keep the exact position.
-        if (((f >> 12u) & 1u) != 0u && (mode == 1u || mode == 2u))
+        // A direct source has finer pixels than the 1/16 texel steps of UV, and so has a resized sprite: keep the exact position.
+        if (((f >> 12u) & 3u) != 0u && (mode == 1u || mode == 2u))
             tc = mode == 1u ? vTex.xy / 16.0 : vTex.xy;
 #endif
         // vTex.z carries the vertex Q in every mode (STQ divides by it; UV and sprite modes keep it for LOD).
