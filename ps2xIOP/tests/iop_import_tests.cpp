@@ -20,6 +20,7 @@
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <iterator>
 #include <fstream>
 #include <filesystem>
 #include <string>
@@ -867,6 +868,95 @@ namespace
         return expect(cpu.gpr[7] == 0x44332211u, "an lwl/lwr pair should load the unaligned word");
     }
 
+    // Random programs: IopCpuCore::runPlain must leave the state, the RAM and the pc that executeInstruction leaves.
+    bool testPlainRunsMatchSingleSteps()
+    {
+        uint64_t seed = 0x9E3779B97F4A7C15ull;
+        const auto random = [&seed]()
+        {
+            seed ^= seed << 13u;
+            seed ^= seed >> 7u;
+            seed ^= seed << 17u;
+            return static_cast<uint32_t>(seed >> 16u);
+        };
+        constexpr uint32_t kCode = 0x1000u, kWords = 0x400u;
+        constexpr uint32_t kFunct[] = {0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x09, 0x10, 0x11, 0x12, 0x13, 0x18, 0x19, 0x1A, 0x1B,
+                                       0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B, 0x21, 0x25, 0x0C};
+        constexpr uint32_t kOpcode[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+                                        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x28, 0x29, 0x2A, 0x2B, 0x2E, 0x09, 0x23, 0x2B, 0x3F};
+        IopMemory memory;
+        IopCpuCore core(memory);
+        uint64_t plain = 0u, single = 0u;
+        for (uint32_t program = 0u; program < 400u; ++program)
+        {
+            // Registers 8-15 point into RAM (some of them odd, some into the code), 16 at a hardware register, the others are data.
+            const auto reg = [&]() { return random() % 32u; };
+            for (uint32_t i = 0u; i < kWords; ++i)
+            {
+                uint32_t word;
+                if (random() % 5u < 2u)
+                    word = (reg() << 21u) | (reg() << 16u) | (reg() << 11u) | ((random() & 31u) << 6u) | kFunct[random() % std::size(kFunct)];
+                else
+                {
+                    const uint32_t opcode = kOpcode[random() % std::size(kOpcode)];
+                    const bool memoryAccess = opcode >= 0x20u && opcode < 0x30u;
+                    const uint32_t rs = memoryAccess && random() % 16u != 0u ? 8u + random() % 9u : reg();
+                    uint32_t rt = reg();
+                    uint32_t immediate = random() & 0xFFFFu;
+                    if (memoryAccess)
+                    {
+                        immediate &= random() % 4u == 0u ? 0x3Fu : 0x3Cu;
+                        if (rt >= 8u && rt <= 16u && opcode < 0x28u && random() % 8u != 0u)
+                            rt = 1u + rt % 7u; // keep most of the pointers
+                    }
+                    else if (opcode < 8u && opcode != 2u && opcode != 3u)
+                        immediate = (random() % 64u - 32u) & 0xFFFFu;
+                    word = (opcode << 26u) | (rs << 21u) | (rt << 16u) | immediate;
+                    if (opcode == 1u && random() % 4u != 0u)
+                        word = (word & ~(31u << 16u)) | ((random() & 1u) << 16u);
+                    if (opcode == 2u || opcode == 3u)
+                        word = (opcode << 26u) | ((kCode + (random() % kWords) * 4u) >> 2u);
+                }
+                memory.write32(kCode + i * 4u, word);
+            }
+            IopCpuState cpu{};
+            const auto refresh = [&]()
+            {
+                for (uint32_t i = 1u; i < 32u; ++i)
+                    cpu.gpr[i] = random() % 3u == 0u ? random() % 64u : (random() << 16u) ^ random();
+                for (uint32_t i = 8u; i < 16u; ++i)
+                    cpu.gpr[i] = 0x4000u + (random() % 0x4000u & (random() % 4u == 0u ? ~0u : ~3u));
+                cpu.gpr[15] = random() % 2u ? kCode + (random() % kWords) * 4u : 0x80000000u + IopMemory::RamSize - 8u;
+                cpu.gpr[16] = 0x1F801078u;
+                cpu.pc = kCode + (random() % kWords) * 4u;
+                cpu.branchPending = false;
+            };
+            refresh();
+            for (uint32_t run = 0u; run < 2000u; ++run)
+            {
+                uint32_t executed = 0u;
+                const uint32_t pc = cpu.pc;
+                if (!core.runPlainChecked(cpu, 1u + random() % 64u, executed))
+                {
+                    std::cerr << "plain run differs: program " << program << " pc 0x" << std::hex << pc << std::dec << " count " << executed
+                              << '\n';
+                    return expect(false, "a plain run should leave the state that single steps leave");
+                }
+                plain += executed;
+                if (executed == 0u)
+                {
+                    ++single;
+                    (void)core.executeInstruction(cpu); // what runPlain leaves to the caller
+                    if (cpu.exception || random() % 8u == 0u)
+                        refresh();
+                }
+                if (cpu.pc < kCode || cpu.pc >= kCode + kWords * 4u)
+                    refresh();
+            }
+        }
+        return expect(plain > 1000000u && single > 1000u, "the random programs should mostly run as plain instructions");
+    }
+
     // The drive lock of GTA San Andreas' CDSTREAM.IRX (our own words, same shape): the sound loader (channel 2) must get the
     // lock while the music (channel 3) holds it, because the music waits for the loader. Nobody else may take it over.
     bool testStreamLockDeadlockFix()
@@ -1196,7 +1286,7 @@ int main()
         !testWakingAThreadOnlyPreemptsWhenItIsMoreUrgent() || !testInterruptSwitchBelongsToTheThread() ||
         !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testKprintfAndFormatterEdgeCases() ||
-        !testLookCtypeTableClassifiesCharacters())
+        !testLookCtypeTableClassifiesCharacters() || !testPlainRunsMatchSingleSteps())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
     return 0;

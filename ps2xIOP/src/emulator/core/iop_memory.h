@@ -144,6 +144,9 @@ namespace ps2x::iop::detail
         // Attaches a raw memory card image to a SIO2 port; a missing file is created blank on first access.
         bool attachMemoryCard(size_t port, const std::string &path);
         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
+        // For IopCpuCore::runPlain: a store sets the bytes in both.
+        [[nodiscard]] uint8_t *ramForCpu() noexcept { return m_ram.data(); }
+        [[nodiscard]] uint8_t *ownedForCpu() noexcept { return m_owned.data(); }
 
         [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
 

@@ -269,15 +269,19 @@ namespace ps2x::iop::detail
             host.log(level, text);
         }
 
-        bool checkInterrupt(CpuState &cpu)
+        bool interruptPending(const CpuState &cpu) const
         {
             const uint32_t status = cpu.cop0[12];
             if ((status & 1u) == 0u)
                 return false;
             if ((status & 0x2u) != 0u)
                 return false;
-            const bool pending = memory.interruptControl() != 0u && (memory.interruptStatus() & memory.interruptMask()) != 0u;
-            if (!pending)
+            return memory.interruptControl() != 0u && (memory.interruptStatus() & memory.interruptMask()) != 0u;
+        }
+
+        bool checkInterrupt(CpuState &cpu)
+        {
+            if (!interruptPending(cpu))
                 return false;
             cpu.cop0[13] |= 0x400u;
             cpuCore.raiseException(cpu, 0u, cpu.pc, false);
@@ -485,26 +489,85 @@ namespace ps2x::iop::detail
             return running;
         }
 
-        uint32_t runCpu(CpuState &cpu, uint32_t instructionBudget)
+        // untilInterruptsOn: also stop as soon as the code has interrupts on again (the end of a CpuSuspendIntr section).
+        uint32_t runCpu(CpuState &cpu, uint32_t instructionBudget, bool untilInterruptsOn = false)
         {
             CpuState *previous = activeCpu;
             activeCpu = &cpu;
             const uint64_t start = totalInstructions;
             while (!cpu.stopped && !cpu.yielded && totalInstructions - start < instructionBudget)
             {
+                if (plainMode != 0u)
+                {
+                    // Instructions that only touch registers and RAM run in one go, up to the first moment at which the checks
+                    // behind step() would find something due. What runPlain stops at is step()'s.
+                    const uint64_t budget = instructionBudget - (totalInstructions - start);
+                    const uint64_t room = std::min(budget, cyclesUntilService());
+                    if (room != 0u && !memory.hasDmaStart() && !interruptPending(cpu))
+                    {
+                        const uint32_t ran = runPlain(cpu, static_cast<uint32_t>(room));
+                        totalInstructions += ran;
+                        totalCycles += ran;
+                        if (ran == room)
+                        {
+                            serviceBetweenInstructions();
+                            continue;
+                        }
+                    }
+                }
                 if (!step(cpu))
                     break;
                 // CpuSuspendIntr holds every interrupt back until CpuResumeIntr. LIBSD relies on it: it changes the SPU2
                 // ATTR register with load/change/store there, and its DMA handler clears two bits of the same register.
-                if (memory.interruptControl() == 0u)
-                    continue;
-                if (!servicingDmaInterrupts && totalCycles >= earliestDmaInterrupt)
-                    servicePendingDmaInterrupts();
-                if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
-                    servicePendingGuestCallbacks();
+                serviceBetweenInstructions();
+                if (untilInterruptsOn && memory.interruptControl() != 0u)
+                    break;
             }
             activeCpu = previous;
             return static_cast<uint32_t>(totalInstructions - start);
+        }
+
+        void serviceBetweenInstructions()
+        {
+            if (memory.interruptControl() == 0u)
+                return;
+            if (!servicingDmaInterrupts && totalCycles >= earliestDmaInterrupt)
+                servicePendingDmaInterrupts();
+            if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
+                servicePendingGuestCallbacks();
+        }
+
+        // How many cycles from now serviceBetweenInstructions() first has something to do (0: at once).
+        uint64_t cyclesUntilService() const
+        {
+            uint64_t due = UINT64_MAX;
+            if (memory.interruptControl() != 0u)
+            {
+                if (!servicingDmaInterrupts)
+                    due = earliestDmaInterrupt;
+                if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
+                    due = std::min(due, pendingGuestCallbacks.begin()->first);
+            }
+            return due == UINT64_MAX ? due : due - std::min(due, totalCycles);
+        }
+
+        uint32_t runPlain(CpuState &cpu, uint32_t instructions)
+        {
+            if (plainMode == 1u)
+                return cpuCore.runPlain(cpu, instructions);
+            uint32_t ran = 0u;
+            const uint32_t pc = cpu.pc;
+            const bool same = cpuCore.runPlainChecked(cpu, instructions, ran);
+            plainChecked += ran;
+            if (!same && ++plainDiffers <= 20u)
+                std::fprintf(stderr, "[IOP:plain] differs: %u instructions from pc 0x%x\n", ran, pc);
+            if (plainChecked >= plainReportAt)
+            {
+                plainReportAt = plainChecked + 100'000'000u;
+                std::fprintf(stderr, "[IOP:plain] %llu instructions checked, %llu runs differ\n",
+                             static_cast<unsigned long long>(plainChecked), static_cast<unsigned long long>(plainDiffers));
+            }
+            return ran;
         }
 
         uint32_t callFunction(uint32_t address,
@@ -649,10 +712,30 @@ namespace ps2x::iop::detail
 
         void runCycles(uint64_t cycles) noexcept
         {
+            runCyclesUntil(cycles, []()
+                           { return false; });
+        }
+
+        // The EE stands still while the IOP runs for one of its waits, and all of that is extra IOP time. So a wait ends at the
+        // moment its condition is met (a thread blocked, a section with interrupts off ended), not at the end of a slice.
+        template <typename Done>
+        void runWaitSlice(uint64_t cycles, const Done &done) noexcept
+        {
+            if (exactWaits)
+                runCyclesUntil(cycles, done, true);
+            else
+                runCycles(cycles);
+        }
+
+        // Up to `cycles`, or until done() is true: asked between threads and, with stopAfterSection, also where a thread that
+        // was stopped inside CpuSuspendIntr has interrupts on again.
+        template <typename Done>
+        void runCyclesUntil(uint64_t cycles, const Done &done, bool stopAfterSection = false) noexcept
+        {
             try
             {
                 const uint64_t target = totalCycles + cycles;
-                while (totalCycles < target)
+                while (totalCycles < target && !done())
                 {
                     advanceSpu2();
                     if (!kernel.hasCriticalSectionInProgress()) // a slice that ended inside CpuSuspendIntr goes on first
@@ -660,6 +743,8 @@ namespace ps2x::iop::detail
                         servicePendingDmaInterrupts();
                         servicePendingGuestCallbacks();
                         timrman.serviceDue(totalCycles, *this);
+                        if (done())
+                            break;
                     }
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
@@ -676,7 +761,8 @@ namespace ps2x::iop::detail
                         continue;
                     }
                     const uint64_t before = totalCycles;
-                    runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                    runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)),
+                           stopAfterSection && memory.interruptControl() == 0u);
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
@@ -723,8 +809,12 @@ namespace ps2x::iop::detail
             // As in handleRpc, a thread stopped inside CpuSuspendIntr finishes that section first, also when the wait is
             // over (a delay then runs past wakeCycle). The handler has interrupts on: a DMA that completed meanwhile would
             // run its interrupt handler in the middle of the section.
-            while ((!ready() || kernel.hasCriticalSectionInProgress()) && totalCycles < giveUp)
-                runCycles(wakeCycle > totalCycles ? std::min(kSliceCycles, wakeCycle - totalCycles) : kSliceCycles);
+            const auto over = [&]()
+            { return ready() && !kernel.hasCriticalSectionInProgress(); };
+            const uint64_t cyclesBefore = totalCycles;
+            while (!over() && totalCycles < giveUp)
+                runWaitSlice(wakeCycle > totalCycles ? std::min(kSliceCycles, wakeCycle - totalCycles) : kSliceCycles, over);
+            timing.windowInnerWait += totalCycles - cyclesBefore;
             totalInstructions = instructionsBefore;
             memory.setInterruptControl(interruptsBefore);
         }
@@ -737,12 +827,20 @@ namespace ps2x::iop::detail
             const int priority = rpc.serverPriority(request.sid);
             // The request arrives as a SIF interrupt, so a thread stopped inside CpuSuspendIntr also keeps the
             // server out until it re-enables interrupts, whatever its priority.
-            const auto mustWait = [&]()
-            { return kernel.hasCriticalSectionInProgress() || (priority >= 0 && kernel.hasReadyAtOrAbove(priority)); };
+            const auto outranked = [&]()
+            { return priority >= 0 && kernel.hasReadyAtOrAbove(priority); };
+            const auto mayRun = [&]()
+            { return !kernel.hasCriticalSectionInProgress() && !outranked(); };
             constexpr uint64_t kSliceCycles = 2048u;
             const uint64_t giveUp = totalCycles + kIopClockHz; // a busy-looping thread must not hang the EE
-            while (mustWait() && totalCycles < giveUp)
-                runCycles(kSliceCycles);
+            ++timing.windowRpcs;
+            while (!mayRun() && totalCycles < giveUp)
+            {
+                uint64_t &waited = outranked() ? timing.windowRankWait : timing.windowSectionWait;
+                const uint64_t cyclesBefore = totalCycles;
+                runWaitSlice(kSliceCycles, mayRun);
+                waited += totalCycles - cyclesBefore;
+            }
             return rpc.handleRpc(request, *this);
         }
 
@@ -822,11 +920,15 @@ namespace ps2x::iop::detail
             }
             // On the PS2 both clocks run while the EE waits. Here the EE clock stands still during a wait, so the
             // credited time is IOP time the EE never pays: 3 % in GTA SA (iop_rate_mhz 38.0, sound 49.5 kHz).
-            // PS2X_IOP_WAIT_REPAY=1 takes it back out of later grants, at most 1/16 of each, so the IOP threads
+            // PS2X_IOP_WAIT_REPAY=1 takes it back out of later grants, 1/16 of each (more when it grows), so the IOP threads
             // a poll waits for always keep running (OI-31).
             if (eeWaitSurplus != 0u)
             {
-                const uint64_t repay = std::min(eeWaitSurplus, iopCycles / 16u);
+                // A surplus above 20 ms can be heard (the sound chip runs ahead of the host), so it goes back faster: GTA SA's
+                // movie player polls the IOP 66,000 times a second, 0.18 s of IOP time per second, more on a faster PC. Never
+                // more than half: the IOP threads a poll waits for must go on (OI-31).
+                const uint64_t share = !exactWaits || eeWaitSurplus <= kIopClockHz / 50u ? 16u : eeWaitSurplus <= kIopClockHz / 25u ? 4u : 2u;
+                const uint64_t repay = std::min(eeWaitSurplus, iopCycles / share);
                 eeWaitSurplus -= repay;
                 iopCycles -= repay;
             }
@@ -876,10 +978,11 @@ namespace ps2x::iop::detail
             { return static_cast<double>(cycles) * 1000.0 / static_cast<double>(kIopClockHz); };
             const uint64_t ran = totalCycles - timing.lastCycles;
             const uint64_t freeRan = ran > timing.windowEeWait ? ran - timing.windowEeWait : 0u;
-            char line[360];
+            char line[520];
             std::snprintf(line, sizeof(line),
                           "[iop:timing] mode=%s debt_ms=%.1f max_debt_ms=%.1f absorbed_ms=+%.1f forgiven_ms=+%.1f "
-                          "ee_wait_ms=+%.1f throttled_slices=+%llu iop_vs_ee=%.4f iop_rate_mhz=%.3f cap_ms=%.0f",
+                          "ee_wait_ms=+%.1f throttled_slices=+%llu iop_vs_ee=%.4f iop_rate_mhz=%.3f cap_ms=%.0f "
+                          "rpcs=+%llu wait_section_ms=+%.1f wait_rank_ms=+%.1f wait_inner_ms=+%.1f surplus_ms=%.1f",
                           legacyTiming ? "legacy" : "ee-paced",
                           ms(currentDebt()),
                           ms(timing.windowMaxDebt),
@@ -889,7 +992,12 @@ namespace ps2x::iop::detail
                           static_cast<unsigned long long>(timing.windowThrottled),
                           timing.windowGranted ? static_cast<double>(freeRan) / static_cast<double>(timing.windowGranted) : 0.0,
                           static_cast<double>(ran) / elapsed / 1e6,
-                          ms(debtCapCycles));
+                          ms(debtCapCycles),
+                          static_cast<unsigned long long>(timing.windowRpcs),
+                          ms(timing.windowSectionWait),
+                          ms(timing.windowRankWait),
+                          ms(timing.windowInnerWait),
+                          ms(eeWaitSurplus));
             try
             {
                 log(LogLevel::Info, line);
@@ -995,8 +1103,10 @@ namespace ps2x::iop::detail
             // The start function runs outside any thread, like an RPC handler, so the same rule holds: not while a thread is
             // stopped inside CpuSuspendIntr (see handleRpc, also for the limit).
             const uint64_t giveUp = totalCycles + kIopClockHz;
-            while (kernel.hasCriticalSectionInProgress() && totalCycles < giveUp)
-                runCycles(2048u);
+            const auto noSection = [&]()
+            { return !kernel.hasCriticalSectionInProgress(); };
+            while (!noSection() && totalCycles < giveUp)
+                runWaitSlice(2048u, noSection);
             const uint32_t startResult = callFunction(module.entry, argc, args, 0u, 0u, module.gp);
             if (args)
                 freeAllocation(args);
@@ -1123,11 +1233,23 @@ namespace ps2x::iop::detail
             uint64_t windowEeWait = 0u;
             uint64_t windowThrottled = 0u;
             uint64_t windowMaxDebt = 0u;
+            // Why the IOP ran while the EE waited: a thread inside CpuSuspendIntr, threads that outrank an RPC server, and
+            // blocking calls of the handler itself. The rest of windowEeWait is handler code.
+            uint64_t windowRpcs = 0u, windowSectionWait = 0u, windowRankWait = 0u, windowInnerWait = 0u;
         } timing;
+        // PS2X_IOP_WAIT_SLICES=1: waits of the EE end at the end of a 2048-cycle slice, as before 12-24.
+        const bool exactWaits = !envFlag("PS2X_IOP_WAIT_SLICES");
         CpuState *activeCpu = nullptr;
         std::string lastError;
         bool servicingDmaInterrupts = false;
         bool servicingGuestCallbacks = false;
+        // PS2X_IOP_PLAIN: 1 (default) runs plain instructions in one go (IopCpuCore::runPlain), 0 one by one, 2 both and compares.
+        const uint32_t plainMode = []() -> uint32_t
+        {
+            const char *mode = std::getenv("PS2X_IOP_PLAIN");
+            return mode && mode[0] >= '0' && mode[0] <= '2' ? static_cast<uint32_t>(mode[0] - '0') : 1u;
+        }();
+        uint64_t plainChecked = 0u, plainDiffers = 0u, plainReportAt = 1'000'000u;
         uint32_t callDepth = 0u;
         GuestCallback secrMcCommandHandler;
         GuestCallback secrMcDevIdHandler;
