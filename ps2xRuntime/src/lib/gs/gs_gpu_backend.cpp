@@ -800,7 +800,7 @@ struct GSGpuBackend::Impl
     uint32_t batchFrameBits = 0, batchDepthBits = 0; // the bits of a memory word this batch can change
     std::atomic<uint64_t> statFeedbackFlush{0}, statFeedbackSkip{0};
     RenderTarget *batchDirect = nullptr; // scale > 1: the target the texture is sampled from directly
-    bool batchAllowsDirect = true;       // scale > 1: see spriteKeepsSize
+    bool batchAllowsDirect = true;       // see spriteKeepsSize
     Rect batchCopied, batchDrawn;        // batchDirect == batchFrame: what copyTex holds, what was drawn since
     bool batchExact = false;   // exact pixel pipeline: overlapping primitives need a texture barrier between them
     Rect batchExactRect;       // drawn by the exact batch since its last barrier
@@ -1926,14 +1926,14 @@ struct GSGpuBackend::Impl
         return near1(du, b.x - a.x) && near1(dv, b.y - a.y);
     }
 
-    // scale > 1: a filtered UV sprite that shrinks or enlarges its texture (the glow, see spriteKeepsSize) keeps its exact
-    // UV. Cut to whole texels, GTA SA's (0.5, 0.5 at the first pixel, a quarter texel per pixel) began above and left of the
-    // picture it enlarges: the first two rows and columns of the screen got what local memory holds there.
-    // PS2X_GS_GPU_EXACT_SPRITES=0: cut, as at scale 1.
+    // A filtered UV sprite that shrinks or enlarges its texture (the glow, see spriteKeepsSize) keeps its exact UV, as in
+    // PCSX2 (half a texel off, the fraction kept). Cut to whole texels, GTA SA's (0.5, 0.5 at the first pixel, a quarter texel
+    // per pixel) began above and left of the picture it enlarges: the first two rows and columns of the screen got what local
+    // memory holds there. The CPU renderer still cuts it. PS2X_GS_GPU_EXACT_SPRITES=0: cut.
     bool exactResizedSprite(const GSDrawState &s) const
     {
         static const bool on = []() { const char *e = std::getenv("PS2X_GS_GPU_EXACT_SPRITES"); return !(e && e[0] == '0'); }();
-        return on && scale > 1u && !batchAllowsDirect && s.prim.fst && s.linearFilter;
+        return on && !batchAllowsDirect && s.prim.fst && s.linearFilter;
     }
 
     // Texel position of a UV sprite at the edge `edge`. The GS reads u0 at the first pixel and steps du/dx per pixel; the
@@ -2395,7 +2395,7 @@ struct GSGpuBackend::Impl
     void submit(const GSDrawState &s, const GSVertex *v, uint32_t vertexCount, bool newState)
     {
         const PrimClass prim = primClass(s.prim.type);
-        if (scale > 1u && s.prim.tme)
+        if (s.prim.tme)
         {
             const bool allow = prim != PrimClass::Sprite || spriteKeepsSize(s, v, vertexCount);
             if (allow != batchAllowsDirect)
