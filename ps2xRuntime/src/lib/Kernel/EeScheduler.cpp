@@ -2624,7 +2624,10 @@ void EeScheduler::processDueDeadlines()
                 {
                     // PS2X_VBLANK_BACKLOG: only the part beyond the limit is dropped. The EE clock jumps to each
                     // overdue VBlank (PS2X_VSYNC_CATCHUP), so the debt is repaid at once, not by running faster later.
-                    hostBase = (kVBlankBacklog.count() > 0 && ps2x_eeprof::g_vsyncCatchup)
+                    // Not while a gate is set (movies): that debt comes almost without guest work in between, the movie
+                    // player could not refill its 128 ms of sound in time, and the sound broke up and stayed late.
+                    hostBase = (kVBlankBacklog.count() > 0 && ps2x_eeprof::g_vsyncCatchup &&
+                                ps2x_eeprof::g_catchupGate.load(std::memory_order_relaxed) == nullptr)
                                    ? std::max<std::chrono::steady_clock::time_point>(scheduled.hostDeadline, now - kVBlankBacklog)
                                    : now;
                 }
