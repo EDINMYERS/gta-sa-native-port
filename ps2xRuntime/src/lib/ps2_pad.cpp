@@ -489,24 +489,18 @@ namespace
 
         // The latch only stands for a tap no read has seen: a key the last read reported and that is up now was
         // released, and must not stay down for one more game frame.
-        static std::array<bool, kPcKeyCount + 3u> s_reported{}; // game thread only
+        static std::array<KeyTap, kPcKeyCount + 3u> s_keys{}; // game thread only
+        const uint64_t now = nowMs();
         const LiveKeys live;
         pckeys::KeyState ks;
         for (size_t i = 0; i < kPcKeyCount; ++i)
         {
-            const bool down = live.down(i) || (latched(i) && !s_reported[i]);
-            s_reported[i] = down;
-            if (down)
+            if (s_keys[i].read(live.down(i), latched(i), now))
                 ks.set(kPcKeys[i].pc);
         }
         if (mouseLocked)
         {
-            auto mouse = [&](size_t i, int button)
-            {
-                const bool down = IsMouseButtonDown(button) || (latched(i) && !s_reported[i]);
-                s_reported[i] = down;
-                return down;
-            };
+            auto mouse = [&](size_t i, int button) { return s_keys[i].read(IsMouseButtonDown(button), latched(i), now); };
             ks.set(pckeys::MouseLeft, mouse(kPcKeyCount, MOUSE_BUTTON_LEFT));
             ks.set(pckeys::MouseRight, mouse(kPcKeyCount + 1u, MOUSE_BUTTON_RIGHT));
             ks.set(pckeys::MouseMiddle, mouse(kPcKeyCount + 2u, MOUSE_BUTTON_MIDDLE));

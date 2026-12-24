@@ -149,6 +149,31 @@ namespace ps2x::input
         uint16_t m_reported = 0; // game thread only
     };
 
+    // One key as the game sees it. `down`: held right now, asked at this moment. `tapped`: the window thread saw it down since
+    // the last read; it runs up to a frame behind, so right after a release it can still report the old press. Without the
+    // pause that came back as a second press: a weapon too far, the menu opened and closed.
+    class KeyTap
+    {
+    public:
+        static constexpr uint64_t kPauseMs = 60u; // no finger presses the same key again that fast
+
+        bool read(bool down, bool tapped, uint64_t nowMs)
+        {
+            const bool tap = tapped && !m_reported && (!m_released || nowMs - m_releasedMs >= kPauseMs);
+            const bool report = down || tap;
+            if (m_reported && !report)
+            {
+                m_released = true;
+                m_releasedMs = nowMs;
+            }
+            return m_reported = report;
+        }
+
+    private:
+        bool m_reported = false, m_released = false;
+        uint64_t m_releasedMs = 0u;
+    };
+
     // Two players (F4): which controller belongs to whom, -1 = none. With one controller it is player 2's, and player 1 has
     // the keyboard and mouse; with more, the first is player 1's (next to the keyboard and mouse) and the second player 2's.
     struct PlayerSlots

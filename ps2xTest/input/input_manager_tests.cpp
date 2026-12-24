@@ -258,6 +258,30 @@ namespace
         EXPECT_EQ(s.update(both, sig0), 0);
     }
 
+    void key_tap()
+    {
+        KeyTap key;
+        // Held for 200 ms, the window thread one frame behind: one press, no second one after the release.
+        int presses = 0;
+        bool before = false;
+        for (uint64_t ms = 1000; ms < 1400; ms += 16)
+        {
+            const bool now = key.read(ms < 1200, ms >= 1016 && ms < 1232, ms);
+            presses += now && !before;
+            before = now;
+        }
+        EXPECT_EQ(presses, 1);
+        EXPECT_EQ(before, false);
+        // Pressed and up again between two reads: still one press, for one read.
+        EXPECT_EQ(key.read(false, true, 2000), true);
+        EXPECT_EQ(key.read(false, true, 2016), false);
+        EXPECT_EQ(key.read(false, true, 2032), false);
+        // The next quick tap counts again, and a key held down always does.
+        EXPECT_EQ(key.read(false, true, 2100), true);
+        EXPECT_EQ(key.read(false, false, 2116), false);
+        EXPECT_EQ(key.read(true, false, 2120), true);
+    }
+
     struct TestCase
     {
         const char *name;
@@ -390,6 +414,7 @@ namespace
         {"mouse_to_stick", mouse_to_stick},
         {"mouse_accumulator", mouse_accumulator},
         {"mouse_look", mouse_look},
+        {"key_tap", key_tap},
         {"tracker_switch", tracker_switch},
         {"tracker_hysteresis", tracker_hysteresis},
         {"tracker_no_flap_when_both_active", tracker_no_flap_when_both_active},
