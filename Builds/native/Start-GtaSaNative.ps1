@@ -420,7 +420,8 @@ if ($pcs.Count -gt 0) {
 Write-Host '============================================='
 
 if ($player) {
-    if (-not $killed -and $exitCode -ne 0) {
+    # 3 = the player closed the window of a game that hung, 4 = the game is open already, which it has said itself.
+    if (-not $killed -and $exitCode -notin 0, 3, 4) {
         $why = if ($exitCode -eq 0xC000001D) { 'The processor of this PC is too old: it lacks SSE4.1 instructions.' }
                elseif ($exitCode -eq 0xC0000135) { "A DLL is missing next to gta_sa_native.exe. Copy the folder again." }
                elseif ((Get-MatchCount -Files $logs -Pattern 'Failed to initialize graphic') -gt 0) {
