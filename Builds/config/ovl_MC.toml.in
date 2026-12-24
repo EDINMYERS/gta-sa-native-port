@@ -6,6 +6,10 @@ single_file_output = false
 patch_syscalls = false
 patch_cop0 = true
 patch_cache = true
+# Faster code, same results: see RecompilerConfig in ps2recomp/types.h.
+jalr_entry_fallback = false
+fold_nested_entries = true
+register_cache = true
 stubs = []
 untracked_stubs = []
 skip = []

@@ -1,0 +1,4 @@
+# San Fierro alone, twice: the two stays of one run show how much a measurement varies. Format as in tour_stops.txt.
+# secs     x       y       z   head  hh mm  weather  name
+ 20  -1804.8   882.1   23.9     0  12 00   5   Downtown San Fierro noon
+ 20  -1804.8   882.1   23.9     0  12 00   5   Downtown San Fierro noon
