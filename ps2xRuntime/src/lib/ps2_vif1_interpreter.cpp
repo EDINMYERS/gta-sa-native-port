@@ -2,6 +2,7 @@
 #include "runtime/ps2_memory.h"
 #include "ps2_log.h"
 #include "gs/ps2_gif_path3.h"
+#include "ps2_dma_chain.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -476,19 +477,33 @@ namespace
 
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
+    // A chain that is still being gathered: `need` waits until as many bytes are there, or all there will be.
+    ps2dma::ChainFeed *const feed = std::exchange(ps2dma::t_vif1Feed, nullptr);
+    auto need = [&](uint64_t bytes)
+    {
+        if (bytes > sizeBytes && feed != nullptr)
+            sizeBytes = static_cast<uint32_t>(feed->waitFor(static_cast<size_t>(bytes), data));
+    };
+    need(1u);
     if (sizeBytes == 0u)
         return;
 
     static const bool s_record = std::getenv("PS2X_VIF1_RECORD") != nullptr;
     if (s_record)
+        need(UINT32_MAX);
+    if (s_record)
         recordVif1(data, sizeBytes, m_vu1Data, m_vu1Code, vif1_regs);
 
     uint32_t pos = 0;
 
-    while (pos + 4 <= sizeBytes)
+    for (;;)
     {
+        need(static_cast<uint64_t>(pos) + 4u);
+        if (pos + 4 > sizeBytes)
+            break;
         if (m_vif1PendingPath2ImageQwc != 0u)
         {
+            need(pos + static_cast<uint64_t>(m_vif1PendingPath2ImageQwc) * 16u);
             const uint32_t availableQw = (sizeBytes - pos) / 16u;
             if (availableQw == 0u)
             {
@@ -645,6 +660,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_STMASK)
         {
+            need(static_cast<uint64_t>(pos) + 4u);
             if (pos + 4 > sizeBytes)
                 break;
             uint32_t maskValue = 0;
@@ -655,6 +671,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_STROW)
         {
+            need(static_cast<uint64_t>(pos) + 16u);
             if (pos + 16 > sizeBytes)
                 break;
             std::memcpy(vif1_regs.row, data + pos, 16);
@@ -663,6 +680,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_STCOL)
         {
+            need(static_cast<uint64_t>(pos) + 16u);
             if (pos + 16 > sizeBytes)
                 break;
             std::memcpy(vif1_regs.col, data + pos, 16);
@@ -674,6 +692,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             uint32_t destAddr = (uint32_t)imm * 8u;
             const uint32_t instructionCount = (num == 0u) ? 256u : static_cast<uint32_t>(num);
             const uint32_t mpgBytes = instructionCount * 8u;
+            need(static_cast<uint64_t>(pos) + mpgBytes);
             if (m_vu1Code && destAddr < PS2_VU1_CODE_SIZE && mpgBytes > 0)
             {
                 uint32_t copyBytes = mpgBytes;
@@ -695,6 +714,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             uint32_t qwCount = imm;
             if (qwCount == 0)
                 qwCount = 65536;
+            need(pos + static_cast<uint64_t>(qwCount) * 16u);
             const uint32_t availableQw = (sizeBytes - pos) / 16u;
             const bool truncated = qwCount > availableQw;
             if (qwCount > availableQw)
@@ -770,6 +790,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             uint32_t totalBytes = sourceVectorCount * bytesPerVector;
             totalBytes = (totalBytes + 3) & ~3u;
+            need(static_cast<uint64_t>(pos) + totalBytes);
 
             uint32_t vuAddr = (uint32_t)imm & 0x3FFu;
             if ((imm & 0x8000u) != 0u)

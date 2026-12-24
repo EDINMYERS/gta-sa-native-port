@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include "gs/ps2_gif_path3.h"
+#include "ps2_dma_chain.h"
 #include "ps2_vif1_async.h"
 #include <chrono>
 #include <atomic>
@@ -400,6 +401,26 @@ namespace
         static ChainBufferPool *pool = new ChainBufferPool; // never destroyed: a worker may still give one back at exit
         return *pool;
     }
+
+    ps2dma::ChainFeedPool &chainFeeds()
+    {
+        static ps2dma::ChainFeedPool *pool = new ps2dma::ChainFeedPool; // never destroyed, like the buffers
+        return *pool;
+    }
+
+    // The worker waits for the rest of a chain it has begun, so the walk ends it in any case.
+    struct ChainFeedEnd
+    {
+        ps2dma::ChainFeed *feed;
+        ~ChainFeedEnd()
+        {
+            if (feed != nullptr)
+                feed->finish();
+        }
+    };
+
+    // The VIF1 transfer that processPendingTransfers completes next has gone to the worker already (EE thread only).
+    bool s_vif1ChainFed = false;
 }
 
 static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y, uint32_t fbw)
@@ -1660,7 +1681,49 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // Start at the size of recent chains on this channel: growing from empty reallocated and copied
                     // the payload ~log1.5(n) times per kick (~3.6% of the EE thread in the 12-16 sampler).
                     const size_t chainSlot = channelBase == 0x1000A000u ? 0u : (channelBase == 0x10009000u ? 1u : 2u);
-                    std::vector<uint8_t> chainBuf = chainBuffers().take(std::min(g_recentChainBytes[chainSlot], kMaxChainBytes));
+                    // A VIF1 chain for the worker goes there while it is gathered (ps2_dma_chain.h). Not with the VU1 D/T bits
+                    // on, nor behind transfers that still wait here: processPendingTransfers has its order for those.
+                    static const bool s_feedChains = []()
+                    {
+                        const char *v = std::getenv("PS2X_DMA_FEED");
+                        return !v || v[0] != '0';
+                    }();
+                    ps2dma::ChainFeed *feed = nullptr;
+                    if (s_feedChains && channelBase == 0x10009000u && ps2vif1async::enabled() && m_pendingGifTransfers.empty() &&
+                        m_pendingVif0Transfers.empty() && m_pendingVif1Transfers.empty())
+                    {
+                        const uint32_t fbrst = ps2vif1async::readFbrst(this);
+                        if ((fbrst & 0x0C00u) == 0u)
+                            feed = chainFeeds().take();
+                        if (feed != nullptr)
+                        {
+                            const size_t expected = std::min(g_recentChainBytes[chainSlot], kMaxChainBytes);
+                            feed->open(expected + expected / 4u + (64u << 10));
+                            ps2vif1async::enqueue(this, [this, feed]()
+                                                  {
+                                                      ps2dma::t_vif1Feed = feed;
+                                                      processVIF1Data(nullptr, 0u);
+                                                      const uint8_t *rest = nullptr;
+                                                      feed->waitFor(SIZE_MAX, rest); // never given back while the walk still writes
+                                                      if (m_gifArbiter)
+                                                          m_gifArbiter->drain();
+                                                      chainFeeds().give(feed); },
+                                                  expected, fbrst);
+                        }
+                    }
+                    ChainFeedEnd feedEnd{feed};
+                    std::vector<uint8_t> chainBuf;
+                    if (feed == nullptr)
+                        chainBuf = chainBuffers().take(std::min(g_recentChainBytes[chainSlot], kMaxChainBytes));
+                    auto append = [&](const uint8_t *begin, const uint8_t *end)
+                    {
+                        if (feed != nullptr)
+                            feed->append(begin, static_cast<size_t>(end - begin));
+                        else
+                            chainBuf.insert(chainBuf.end(), begin, end);
+                    };
+                    auto gathered = [&]()
+                    { return feed != nullptr ? feed->size() : chainBuf.size(); };
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1704,7 +1767,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 chunk = maxSz2 - src;
                             if (chunk == 0)
                                 break;
-                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                            append(base2 + src, base2 + src + chunk);
                             bytes -= chunk;
                             src += chunk;
                         }
@@ -1730,7 +1793,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
                         // the tag payload. VIF chains use those bytes for two VIFcodes.
-                        chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
+                        append(localBase + tagPhys + 8u, localBase + tagPhys + 16u);
                     };
 
                     const bool isVifChannel =
@@ -1745,8 +1808,24 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     if (m_stalledDrainChannel == channelBase)
                         m_stalledDrainChannel = 0u;
 
-                    while (tagsProcessed < kMaxChainTags && chainBuf.size() < kMaxChainBytes)
+                    while (tagsProcessed < kMaxChainTags && gathered() < kMaxChainBytes)
                     {
+                        if (feed != nullptr)
+                        {
+                            // Nearly every chain is done in one go here; the rest of the loop takes the tags it leaves.
+                            ps2dma::ChainState state{tagAddr, asr0, asr1, asp, lastTagUpper, madrAfter, tagsProcessed, false};
+                            ps2dma::walkPlain(m_rdram, PS2_RAM_SIZE, transferTagData, tieEnabled, kMaxChainTags, kMaxChainBytes, state, *feed);
+                            tagAddr = state.tagAddr;
+                            asr0 = state.asr0;
+                            asr1 = state.asr1;
+                            asp = state.asp;
+                            lastTagUpper = state.lastTagUpper;
+                            madrAfter = state.madrAfter;
+                            tagsProcessed = state.tags;
+                            chainEnded = state.ended;
+                            if (chainEnded || tagsProcessed >= kMaxChainTags || gathered() >= kMaxChainBytes)
+                                break;
+                        }
                         const uint32_t currentTagAddr = tagAddr;
                         const bool tagInSPR = isScratchpad(tagAddr);
                         uint32_t physTag = 0;
@@ -1908,7 +1987,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     {
                         RUNTIME_ERROR("[dma:chain] ch=0x" << std::hex << channelBase << " stopped at tadr=0x" << tagAddr
                                                           << std::dec << " after " << tagsProcessed << " tags / "
-                                                          << chainBuf.size() << " bytes (loop guard); rest of chain dropped\n");
+                                                          << gathered() << " bytes (loop guard); rest of chain dropped\n");
                     }
 
                     if (stalled)
@@ -1921,7 +2000,22 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                     m_ioRegisters[channelBase + 0x00] = chcr;
 
-                    if (chainBuf.empty() && !stalled)
+                    if (feed != nullptr)
+                    {
+                        // The worker has it; what is left is to end the channel (or not, when it stalled).
+                        const size_t feedBytes = feed->size();
+                        feed->finish(); // from here on it belongs to the worker
+                        feedEnd.feed = nullptr;
+                        size_t &recent = g_recentChainBytes[chainSlot];
+                        recent = std::max(feedBytes, recent - recent / 64u);
+                        PendingTransfer marker;
+                        marker.fromScratchpad = false;
+                        marker.srcAddr = 0;
+                        marker.qwc = 0;
+                        m_pendingVif1Transfers.push_back(std::move(marker));
+                        s_vif1ChainFed = true;
+                    }
+                    else if (chainBuf.empty() && !stalled)
                     {
                         // Nothing to send (zero-length tags, no TTE): the channel still finishes, so queue an
                         // empty transfer to raise D_STAT.CIS and the DMAC handler. RenderWare counts one
@@ -2697,7 +2791,14 @@ void PS2Memory::processPendingTransfers()
         // The channel still completes below, now. VU1 D/T bits (FBRST.DE1/TE1) report back into the EE's
         // VPU_STAT, so with either enabled the transfer runs synchronously instead.
         const uint32_t fbrst = ps2vif1async::readFbrst(this);
-        if ((fbrst & 0x0C00u) == 0u)
+        if (s_vif1ChainFed)
+        {
+            s_vif1ChainFed = false;
+            m_pendingVif1Transfers.clear();
+            vif1Queued = true;
+            s_eePath3Mask.owner = nullptr;
+        }
+        else if ((fbrst & 0x0C00u) == 0u)
         {
             std::vector<std::vector<uint8_t>> pieces;
             uint64_t queuedBytes = 0u;
