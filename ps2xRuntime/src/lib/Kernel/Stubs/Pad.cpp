@@ -214,10 +214,10 @@ namespace ps2_stubs
         }
 
         // ---- Vibration (port 0 only, forwarded to the host pad) ----------------------------------------------
-        // The game's last command is kept so rumble can resume when the window regains focus.
+        // The game's last command is kept so rumble can resume after a mute, see updateVibrationMute.
         std::mutex g_vibStateMutex;
         ps2x::padact::Motors g_vibCommanded{};
-        bool g_vibFocusMuted = false;
+        bool g_vibMuted = false;
         int g_vibLogCount = 0;
 
         bool vibrationDisabled()
@@ -245,11 +245,11 @@ namespace ps2_stubs
             if (g_vibLogCount < 8 && !(motors == g_vibCommanded))
             {
                 std::printf("[pad] vibration small=%u large=0x%02x%s\n", motors.small, motors.large,
-                            g_vibFocusMuted ? " (muted: window unfocused)" : "");
+                            g_vibMuted ? " (muted: window unfocused or two players)" : "");
                 ++g_vibLogCount;
             }
             g_vibCommanded = motors;
-            if (!g_vibFocusMuted)
+            if (!g_vibMuted)
             {
                 ps2x::input::setVibration(0, motors.small, motors.large);
             }
@@ -266,24 +266,25 @@ namespace ps2_stubs
             ps2x::input::stopVibration();
         }
 
-        // Called on every port-0 pad read (game thread, once per game frame): mute while the window is not
-        // focused, and restore the game's last command when focus returns.
-        void updateVibrationFocus()
+        // Called on every port-0 pad read (game thread, once per game frame): mute while the window is not focused and in
+        // two-player mode, and restore the game's last command afterwards. Only port 0 (player 1) is forwarded, but
+        // setVibration reaches every controller, so player 2's would shake for what happens to player 1.
+        void updateVibrationMute()
         {
             if (vibrationDisabled())
             {
                 return;
             }
-            const bool focused = IsWindowReady() && IsWindowFocused();
+            const bool mute = !IsWindowReady() || !IsWindowFocused() || ps2x::input::twoPlayers();
             std::lock_guard<std::mutex> lock(g_vibStateMutex);
-            if (!focused && !g_vibFocusMuted)
+            if (mute && !g_vibMuted)
             {
-                g_vibFocusMuted = true;
+                g_vibMuted = true;
                 ps2x::input::stopVibration();
             }
-            else if (focused && g_vibFocusMuted)
+            else if (!mute && g_vibMuted)
             {
-                g_vibFocusMuted = false;
+                g_vibMuted = false;
                 ps2x::input::setVibration(0, g_vibCommanded.small, g_vibCommanded.large);
             }
         }
@@ -743,7 +744,7 @@ namespace ps2_stubs
 
         if (port == 0)
         {
-            updateVibrationFocus();
+            updateVibrationMute();
         }
 
         ps2TraceGuestRangeWrite(rdram, dataAddr, 32u, "scePadRead", ctx);

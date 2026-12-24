@@ -304,8 +304,9 @@ namespace
     std::mutex g_trackerMutex;
     ActiveDeviceTracker g_tracker{Device::KeyboardMouse};
     PadSelector g_padSelector; // game thread (port 0 reads) only
+    PlayerSplit g_playerSplit; // the same
 
-    // Two players: F4 gives a controller to the game's port 2 (splitControllers). Off, every device is player 1.
+    // Two players: F4 gives a controller to the game's port 2 (PlayerSplit). Off, every device is player 1.
     std::atomic<bool> g_twoPlayers{[]() { const char *e = std::getenv("PS2X_TWO_PLAYERS"); return e && e[0] == '1'; }()};
     VirtualPad g_secondPad; // game thread: read with port 0, handed out with port 1
     PadScript &secondPadScript()
@@ -599,6 +600,11 @@ namespace ps2x::input
         return static_cast<Device>(g_activeDevice.load(std::memory_order_relaxed));
     }
 
+    bool twoPlayers()
+    {
+        return g_twoPlayers.load(std::memory_order_relaxed);
+    }
+
     bool takeMouseLook(float &dx, float &dy)
     {
         const Config &cfg = config();
@@ -815,13 +821,10 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     }
     int slot = g_padSelector.update(connected, significant);
     bool padUsable = g_padSelector.usable(); // connected and seen idle since (a stuck device reads neutral)
-    PlayerSlots players;
-    if (g_twoPlayers.load(std::memory_order_relaxed))
+    const bool two = twoPlayers();
+    const PlayerSlots players = g_playerSplit.update(two, g_padSelector); // also while off: that resets it
+    if (two)
     {
-        bool ready[PadSelector::kSlots] = {};
-        for (int i = 0; i < PadSelector::kSlots; ++i)
-            ready[i] = connected[i] && g_padSelector.ready(i);
-        players = splitControllers(ready);
         padUsable = players.first >= 0;
         slot = padUsable ? players.first : slot;
     }

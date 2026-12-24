@@ -112,11 +112,14 @@ namespace ps2x::input
         bool usable() const { return m_usable; }
         // Connected at the last update and seen idle since.
         bool ready(int slot) const { return m_seenIdle[slot]; }
+        // Ready, and somebody has played on it since it was connected.
+        bool used(int slot) const { return m_used[slot]; }
 
     private:
         int m_current = 0;
         bool m_wasSignificant[kSlots] = {};
         bool m_seenIdle[kSlots] = {};
+        bool m_used[kSlots] = {};
         bool m_usable = false;
     };
 
@@ -127,6 +130,20 @@ namespace ps2x::input
         int first = -1, second = -1;
     };
     PlayerSlots splitControllers(const bool (&ready)[PadSelector::kSlots]);
+
+    // Keeps who has which controller while two-player mode is on. One that is plugged in or drops out changes nothing for
+    // the other player, and one that comes back to its slot is its player's again. Switching the mode off forgets it all.
+    // Only a used controller gets a player: a virtual one (see PadSelector) lies idle next to the real one and would push
+    // it to the other player. If there is just one, it is player 2's at once, but it keeps that place only once used.
+    class PlayerSplit
+    {
+    public:
+        // After every PadSelector::update. No controllers for anybody while the mode is off.
+        PlayerSlots update(bool on, const PadSelector &pads);
+
+    private:
+        PlayerSlots m_held;
+    };
 
     // Accumulates host-frame mouse motion (main thread) until the game's next pad read (game thread).
     class MouseAccumulator
@@ -169,6 +186,7 @@ namespace ps2x::input
 
     const Config &config();               // read once from the environment
     Device activeDevice();                // thread-safe
+    bool twoPlayers();                    // F4 toggles: a controller plays on the game's second port. Thread-safe
     bool mouseLocked();                   // F2 toggles: cursor captured, mouse drives the right stick + buttons
     // Mouse motion since the last call for a camera hook, scaled so that 1.0 = one pixel at the default sensitivity
     // (3.0), vertical inversion applied, dy > 0 = the mouse moved down. False if there was none. Thread-safe.

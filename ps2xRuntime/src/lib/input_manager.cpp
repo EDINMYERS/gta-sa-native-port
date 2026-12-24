@@ -102,6 +102,45 @@ namespace ps2x::input
         return slots;
     }
 
+    PlayerSlots PlayerSplit::update(bool on, const PadSelector &pads)
+    {
+        if (!on)
+            return m_held = PlayerSlots{};
+
+        const auto there = [&pads](int slot) { return slot >= 0 && pads.ready(slot); };
+        bool spare[PadSelector::kSlots] = {}; // used, and nobody's
+        int readyCount = 0, lastReady = -1;
+        for (int i = 0; i < PadSelector::kSlots; ++i)
+        {
+            if (!pads.ready(i))
+                continue;
+            ++readyCount;
+            lastReady = i;
+            spare[i] = pads.used(i) && i != m_held.first && i != m_held.second;
+        }
+        if (m_held.first < 0 && m_held.second < 0)
+            m_held = splitControllers(spare);
+        else
+        {
+            for (int i = 0; i < PadSelector::kSlots; ++i)
+            {
+                if (!spare[i])
+                    continue;
+                if (!there(m_held.second))
+                    m_held.second = i;
+                else if (!there(m_held.first))
+                    m_held.first = i;
+            }
+        }
+
+        PlayerSlots now;
+        now.first = there(m_held.first) ? m_held.first : -1;
+        now.second = there(m_held.second) ? m_held.second : -1;
+        if (readyCount == 1 && now.first < 0 && now.second < 0)
+            now.second = lastReady;
+        return now;
+    }
+
     int PadSelector::update(const bool (&connected)[kSlots], const bool (&significant)[kSlots])
     {
         int started = -1;
@@ -109,9 +148,11 @@ namespace ps2x::input
         for (int i = 0; i < kSlots; ++i)
         {
             if (!connected[i])
-                m_seenIdle[i] = false; // plugged in again later: it must go quiet once more
+                m_seenIdle[i] = m_used[i] = false; // plugged in again later: it must go quiet once more
             else if (!significant[i])
                 m_seenIdle[i] = true;
+            else if (m_seenIdle[i])
+                m_used[i] = true;
             const bool now = connected[i] && significant[i];
             const bool start = now && !m_wasSignificant[i] && m_seenIdle[i];
             m_wasSignificant[i] = now;

@@ -277,8 +277,112 @@ namespace
         EXPECT_EQ(splitControllers(all).second, 1);
     }
 
+    // Two-player mode as ps2_pad.cpp drives it: a read of the four slots, then who has which controller.
+    struct TwoPlayers
+    {
+        PadSelector pads;
+        PlayerSplit split;
+
+        // One character per slot: '-' nothing connected, 'o' idle, 'X' in use.
+        PlayerSlots read(bool on, const char *slots)
+        {
+            bool connected[PadSelector::kSlots] = {}, significant[PadSelector::kSlots] = {};
+            for (int i = 0; i < PadSelector::kSlots; ++i)
+            {
+                connected[i] = slots[i] != '-';
+                significant[i] = slots[i] == 'X';
+            }
+            pads.update(connected, significant);
+            return split.update(on, pads);
+        }
+    };
+#define EXPECT_PLAYERS(slots, player1, player2) \
+    do                                          \
+    {                                           \
+        const PlayerSlots got = (slots);        \
+        EXPECT_EQ(got.first, player1);          \
+        EXPECT_EQ(got.second, player2);         \
+    } while (0)
+
+    void two_player_second_controller_joins()
+    {
+        TwoPlayers t;
+        EXPECT_PLAYERS(t.read(false, "o---"), -1, -1);
+        EXPECT_PLAYERS(t.read(false, "X---"), -1, -1);
+        EXPECT_PLAYERS(t.read(true, "o---"), -1, 0);
+        // Another one is plugged in while playing: player 2 keeps the first, and it is player 1's from its first press on.
+        EXPECT_PLAYERS(t.read(true, "Xo--"), -1, 0);
+        EXPECT_PLAYERS(t.read(true, "XX--"), 1, 0);
+        EXPECT_PLAYERS(t.read(true, "oo--"), 1, 0);
+        // A third one has no player.
+        EXPECT_PLAYERS(t.read(true, "ooo-"), 1, 0);
+        EXPECT_PLAYERS(t.read(true, "ooX-"), 1, 0);
+    }
+
+    void two_player_controller_lost_and_back()
+    {
+        TwoPlayers t;
+        t.read(false, "oo--");
+        t.read(false, "XX--");
+        EXPECT_PLAYERS(t.read(true, "oo--"), 0, 1);
+        // Player 2's drops out: player 1 keeps the own one.
+        EXPECT_PLAYERS(t.read(true, "o---"), 0, -1);
+        EXPECT_PLAYERS(t.read(true, "X---"), 0, -1);
+        // Back: player 2's again as soon as it has been idle, without a press.
+        EXPECT_PLAYERS(t.read(true, "oX--"), 0, -1);
+        EXPECT_PLAYERS(t.read(true, "oo--"), 0, 1);
+        // The same for player 1's, and for both.
+        EXPECT_PLAYERS(t.read(true, "-o--"), -1, 1);
+        EXPECT_PLAYERS(t.read(true, "oo--"), 0, 1);
+        EXPECT_PLAYERS(t.read(true, "----"), -1, -1);
+        EXPECT_PLAYERS(t.read(true, "o---"), 0, -1);
+        // Back in another slot: it takes the free place once used, and the old slot has lost it.
+        EXPECT_PLAYERS(t.read(true, "o-o-"), 0, -1);
+        EXPECT_PLAYERS(t.read(true, "o-X-"), 0, 2);
+        EXPECT_PLAYERS(t.read(true, "ooo-"), 0, 2);
+        EXPECT_PLAYERS(t.read(true, "oXo-"), 0, 2);
+    }
+
+    void two_player_idle_virtual_controller()
+    {
+        // A virtual controller lies idle in the first slot, the real one is in the second.
+        TwoPlayers t;
+        t.read(false, "oo--");
+        t.read(false, "oX--");
+        EXPECT_PLAYERS(t.read(true, "oo--"), -1, 1);
+        EXPECT_PLAYERS(t.read(true, "oX--"), -1, 1);
+        // The mode was on before anything was used: nobody's until the first press.
+        TwoPlayers early;
+        EXPECT_PLAYERS(early.read(true, "oo--"), -1, -1);
+        EXPECT_PLAYERS(early.read(true, "oX--"), -1, 1);
+        // The virtual one was the only one at first: it does not keep the place.
+        TwoPlayers alone;
+        EXPECT_PLAYERS(alone.read(true, "o---"), -1, 0);
+        EXPECT_PLAYERS(alone.read(true, "oo--"), -1, -1);
+        EXPECT_PLAYERS(alone.read(true, "oX--"), -1, 1);
+        // One with a stuck button does not count at all.
+        TwoPlayers stuck;
+        EXPECT_PLAYERS(stuck.read(true, "Xo--"), -1, 1);
+        EXPECT_PLAYERS(stuck.read(true, "XX--"), -1, 1);
+    }
+
+    void two_player_off_and_on()
+    {
+        TwoPlayers t;
+        t.read(true, "oo--");
+        EXPECT_PLAYERS(t.read(true, "Xo--"), -1, 0);
+        EXPECT_PLAYERS(t.read(true, "oX--"), 1, 0);
+        EXPECT_PLAYERS(t.read(false, "oo--"), -1, -1);
+        // Shared out anew, now in the order of the slots: both have been used.
+        EXPECT_PLAYERS(t.read(true, "oo--"), 0, 1);
+    }
+
     const TestCase kTests[] = {
         {"two_player_slots", two_player_slots},
+        {"two_player_second_controller_joins", two_player_second_controller_joins},
+        {"two_player_controller_lost_and_back", two_player_controller_lost_and_back},
+        {"two_player_idle_virtual_controller", two_player_idle_virtual_controller},
+        {"two_player_off_and_on", two_player_off_and_on},
         {"merge_buttons_or", merge_buttons_or},
         {"merge_axis_larger_magnitude", merge_axis_larger_magnitude},
         {"merge_raw_passthrough", merge_raw_passthrough},
