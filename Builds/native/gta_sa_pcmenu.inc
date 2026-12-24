@@ -391,16 +391,18 @@ namespace gta_sa_pcmenu
             return;
         std::error_code ec;
         std::filesystem::create_directories(path.parent_path(), ec);
-        const std::filesystem::path tmp = path.string() + ".tmp";
+        std::filesystem::path tmp = path;
+        tmp += ".tmp";
+        const auto failed = [&]
+        {
+            std::cerr << "[gta_sa:pcmenu] could not write " << tmp << std::endl;
+            s_saved = s; // try again at the next change, not on every menu frame
+            s_unsaved = false;
+        };
         {
             std::ofstream out(tmp, std::ios::trunc);
             if (!out)
-            {
-                std::cerr << "[gta_sa:pcmenu] could not write " << tmp.string() << std::endl;
-                s_saved = s; // try again at the next change, not on every menu frame
-                s_unsaved = false;
-                return;
-            }
+                return failed();
             out << "; GTA San Andreas native port: Display settings, written by the game when they change.\n";
             for (int o = 0; o < kOptCount; ++o)
             {
@@ -420,10 +422,16 @@ namespace gta_sa_pcmenu
             }
             for (size_t i = 0; i < kFemCount; ++i)
                 out << kFemFields[i].ini << '=' << s.fem[i] << '\n';
+            out.close();
+            if (!out) // disk full: the old file is better than half a new one
+            {
+                std::filesystem::remove(tmp, ec);
+                return failed();
+            }
         }
         std::filesystem::rename(tmp, path, ec);
         if (ec)
-            std::cerr << "[gta_sa:pcmenu] could not write " << path.string() << ": " << ec.message() << std::endl;
+            std::cerr << "[gta_sa:pcmenu] could not write " << path << ": " << ec.message() << std::endl;
         else
             s_haveFile = true;
         s_saved = s;
