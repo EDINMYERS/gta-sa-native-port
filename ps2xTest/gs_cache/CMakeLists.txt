@@ -70,6 +70,9 @@ endif()
 add_gs_cache_suite(ps2_gs_colorfx_tests gs_colorfx_tests.cpp colorfx
     frame_mode_line_double clear16_alpha_bit dump_round_trip)
 
+add_gs_cache_suite(ps2_gs_gpu_idle_tests gs_gpu_idle_tests.cpp gpu_idle
+    pause_after_culled pause_after_visible)
+
 # Tool, not a test: replays a PCSX2 GS dump and diffs our displayed frame against the dump's screenshot.
 add_executable(ps2_gs_dump_replay gs_dump_replay.cpp)
 target_link_libraries(ps2_gs_dump_replay PRIVATE ps2_gs_cache_backend_under_test)

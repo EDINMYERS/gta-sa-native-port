@@ -3026,7 +3026,11 @@ struct GSGpuBackend::Impl
         if (ops.empty())
         {
             verts.clear();
+            // A batch may be set up already, with nothing of it inside the picture yet: its parameters go here, so the next
+            // primitive has to set it up again. It kept their index, and drew with the parameters (texture, palette) of
+            // whichever batch came next: GTA SA's grass with a lamp's glow or a bush on it, after a pause of 1.5 ms.
             params.clear();
+            batchValid = false;
             freeGraveyard();
             return;
         }
