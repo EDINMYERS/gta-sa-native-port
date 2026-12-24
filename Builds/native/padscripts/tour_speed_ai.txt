@@ -1,0 +1,8 @@
+# Movement without a player's input, for comparing speeds at different frame rates (PS2X_GTA_STEP_TRACE=1, pad stand_still.txt).
+# 05D3: CJ goes to a point by himself (4 walk, 6 run, 7 sprint), as pedestrians do. Fall: from 60 m up. Driver: a driver of
+# the game's own takes CJ along (0560 driver, 0430 CJ beside, 00AE style, 00AD 20 m/s, 00A7 where to).
+# secs     x       y       z   head  hh mm  weather  name | commands
+ 12    400.0  2502.0   16.5    90  12 00   1   Ped walks | 05D3 ped f300.0 f2502.0 f16.5 i4 i-1
+ 12    400.0  2502.0   16.5    90  12 00   1   Ped runs | 05D3 ped f300.0 f2502.0 f16.5 i6 i-1
+ 10    400.0  2502.0   16.5    90  12 00   1   Fall | 00A1 ped f380.0 f2502.0 f76.5
+ 20   2416.0 -1651.4   12.5   270  12 00   1   Driver | 0247 i411 038B 00A5 i411 f2420.0 f-1657.5 f13.4 v2 0175 v2 f90 0560 v2 v3 0430 ped v2 i0 00AE v2 i5 00AD v2 f20.0 00A7 v2 f1800.0 f-1730.0 f13.0

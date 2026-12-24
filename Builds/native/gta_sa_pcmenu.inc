@@ -10,6 +10,7 @@
 //   Frame Limiter   ON = the game's 30 fps; OFF = the 60 FPS mode (byte 0x66804C, gta_sa_pcinput.inc).
 //   Mip Mapping     GPU renderer mipmaps (runtime g_ps2xGpuMipmap, gs_gpu_backend.cpp).
 //   Fullscreen      borderless fullscreen, same as F11 (runtime g_ps2xFullscreen, ps2_runtime.cpp).
+//   FPS Counter     the frame rate as a small number in the top left corner, same as F5 (gta_sa_fps.inc).
 //   Anti Aliasing   FXAA when the frame is drawn to the window (runtime g_ps2xAntiAlias, ps2_runtime.cpp), or X2 to X16:
 //                   the game is drawn with at least that many pixels for each one of the chosen Resolution, and the
 //                   graphics card shrinks the picture to it (g_ps2xGsOutput). Levels it cannot take are left out.
@@ -22,7 +23,7 @@
 // The Display settings are kept between sessions in <save folder>\..\gta_sa_port_settings.ini, the role of the
 // PC's gta_sa.set (PS2 SaveSettings 0x2412D0 is an empty stub: the PS2 kept them only inside save games).
 // A setting given by the launcher (settings.ini -> PS2X_GTA_60FPS / PS2X_GS_GPU_MIPMAP / PS2X_FULLSCREEN) wins at
-// start; a change in the menu applies at once and is saved. So are F11 and F3 (mouse up/down inverted, not a menu row),
+// start; a change in the menu applies at once and is saved. So are F11, F5 and F3 (mouse up/down inverted, not a menu row),
 // also when they are pressed during play.
 //
 // How the rows draw and toggle (read in the generated code, 12-16):
@@ -47,7 +48,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <string>
+#include "runtime/host_overlay.h"
 #if __has_include("raylib.h")
 #include "raylib.h"
 #define GTA_PCMENU_WINDOW 1
@@ -81,6 +84,8 @@ namespace gta_sa_pcmenu
 
     // Read by gta_sa_pcinput.inc every frame: 1 = 30 fps (the game's own limit), 0 = the 60 FPS mode.
     std::atomic<int> g_frameLimiter{[]() { const char *e = std::getenv("PS2X_GTA_60FPS"); return e && e[0] == '1' ? 0 : 1; }()};
+    // 1 = the frame rate in the corner of the picture (gta_sa_fps.inc; F5).
+    std::atomic<int> g_showFps{[]() { const char *e = std::getenv("PS2X_GTA_SHOW_FPS"); return e && e[0] == '0' ? 0 : 1; }()};
 
     constexpr uint32_t kFem = gta_sa_frontend::kFem;
     constexpr uint32_t kPage = gta_sa_frontend::kPageDisplay; // 4
@@ -98,6 +103,7 @@ namespace gta_sa_pcmenu
 #if GTA_HAVE_GS_SCALE
         kResolution,
 #endif
+        kFpsCounter,
         kRowCount, kMouseInvert = kRowCount, kOptCount
     };
 #if GTA_HAVE_GS_SCALE
@@ -157,16 +163,38 @@ namespace gta_sa_pcmenu
     // to that size with every drawn pixel counted. The window's own filter takes the nearest two rows and passes over the
     // others: 1344 rows on 1080 gave edges and thin lines that alternate between sharp and soft. The levels from X2 on
     // shrink to the chosen resolution (applyPicture). PS2X_GS_OUTPUT is left alone until the player changes something.
+    std::mutex s_pictureMutex; // followWindow runs on two threads, and must not undo what applyPicture has just set
     void followWindow()
     {
         static const bool s_given = std::getenv("PS2X_GS_OUTPUT") != nullptr;
+        const std::lock_guard<std::mutex> lock(s_pictureMutex);
         if (kAaSamples[s_antiAlias] > 1 || (s_given && s_scaleGiven))
             return;
         if (const uint32_t size = shownSize())
             g_ps2xGsOutput.store(size, std::memory_order_relaxed);
     }
+    // The same on every shown frame, on the window's thread. The game loop and the menu do not run during loading screens:
+    // the picture stayed shrunk to the small window of the start and was enlarged again (soft, with dark edges).
+    // PS2X_GTA_FOLLOW_ALWAYS=0: only the game loop and the menu follow the window.
+    inline std::atomic<ps2x::overlay::Fn> s_followNext{nullptr};
+    void followOverlay(PS2Runtime &rt, float x, float y, float w, float h)
+    {
+        followWindow();
+        if (const ps2x::overlay::Fn next = s_followNext.load(std::memory_order_acquire))
+            next(rt, x, y, w, h);
+    }
+    void followAlways() // after everything else that sets the callback without passing on to the one before
+    {
+        const char *e = std::getenv("PS2X_GTA_FOLLOW_ALWAYS");
+        const ps2x::overlay::Fn now = ps2x::overlay::callback();
+        if ((e && e[0] == '0') || now == &followOverlay)
+            return;
+        s_followNext.store(now, std::memory_order_release);
+        ps2x::overlay::setCallback(&followOverlay);
+    }
     void applyPicture()
     {
+        const std::lock_guard<std::mutex> lock(s_pictureMutex);
         const Resolution &r = kResolutions[s_resolution];
         const uint32_t size = static_cast<uint32_t>(r.width) << 16 | static_cast<uint32_t>(r.height);
         g_ps2xAntiAlias.store(s_antiAlias == 1 ? 1 : 0, std::memory_order_relaxed);
@@ -192,6 +220,7 @@ namespace gta_sa_pcmenu
 #if GTA_HAVE_GS_SCALE
         {"PCX_RES", "Resolution", "Resolution", "PS2X_GS_SCALE", 0, kResolutionCount - 1},
 #endif
+        {"PCX_FPS", "FPS Counter", "FpsCounter", "PS2X_GTA_SHOW_FPS"},
         {nullptr, nullptr, "InvertMouseY", "PS2X_MOUSE_INVERT_Y"},
     };
 
@@ -249,6 +278,7 @@ namespace gta_sa_pcmenu
 #if GTA_HAVE_GS_SCALE
         case kResolution: return s_resolution;
 #endif
+        case kFpsCounter: return g_showFps.load(std::memory_order_relaxed) != 0;
         case kMouseInvert: return g_ps2xMouseInvertY.load(std::memory_order_relaxed) != 0;
         default: return 0;
         }
@@ -277,6 +307,7 @@ namespace gta_sa_pcmenu
             break;
         }
 #endif
+        case kFpsCounter: g_showFps.store(v, std::memory_order_relaxed); break;
         case kMouseInvert: g_ps2xMouseInvertY.store(v, std::memory_order_relaxed); break;
         default: break;
         }
@@ -289,7 +320,7 @@ namespace gta_sa_pcmenu
 #if GTA_HAVE_GS_SCALE
         kResolution,
 #endif
-        kFullscreen, kRowBack,
+        kFullscreen, kFpsCounter, kRowBack,
     };
     constexpr uint32_t kAdvancedCount = sizeof(kAdvancedRows) / sizeof(kAdvancedRows[0]);
     static_assert(kAdvancedCount <= 12u, "a menu page has 12 rows");
@@ -516,7 +547,7 @@ namespace gta_sa_pcmenu
         std::cout << "[gta_sa:pcmenu] load game: kept the current Display settings" << std::endl;
     }
 
-    // F3 and F11 during play: no menu frame sees the change, and the player may close the window before the next one.
+    // F3, F5 and F11 during play: no menu frame sees the change, and the player may close the window before the next one.
     // The game's own fields stay as they are in the file.
     void saveKeyChanges()
     {

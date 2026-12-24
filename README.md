@@ -67,7 +67,7 @@ The setup asks before it installs anything. If you stop it, open the file again:
 - **Two players** (new): F4 switches it on and off. With one controller, that is player 2, and keyboard and mouse stay
   player 1. With two controllers, each player has one.
 - Display menu with an **Advanced** page: resolution from 640 x 480 to 3840 x 2160 (4:3 and 16:9), upscaling (FSR 1), anti aliasing
-  (FXAA or X2 to X16), widescreen, 60 fps, mip mapping, fullscreen. F11 switches fullscreen too.
+  (FXAA or X2 to X16), widescreen, 60 fps, mip mapping, fullscreen. F11 switches fullscreen too, F5 the small frame rate number in the top left corner.
 - Cheats typed on the keyboard, as on the PC.
 - Saves in `Documents\GTA San Andreas User Files\PS2`; a replaced save is kept next to it.
 

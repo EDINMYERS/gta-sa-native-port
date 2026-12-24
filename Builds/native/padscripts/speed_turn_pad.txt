@@ -1,0 +1,4 @@
+# For tour_speed_turn.txt: X skips the opening cutscene, then forward with the camera stick to the right for good.
+# start dur  buttons/sticks
+4.0   8     CROSS
+16    1200  LY=0 RX=200

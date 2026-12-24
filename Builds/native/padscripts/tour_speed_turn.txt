@@ -1,0 +1,5 @@
+# Turning, for comparing speeds at different frame rates (PS2X_GTA_STEP_TRACE=1, pad speed_turn_pad.txt): stick forward and the
+# camera stick held to one side, so CJ runs, swims and rides in circles. The circles show how fast camera and CJ turn.
+# secs     x       y       z   head  hh mm  weather  name | commands
+ 14    400.0  2502.0   16.5    90  12 00   1   Run in circles
+ 14    720.0 -2150.0    0.0   180  12 00   1   Swim in circles

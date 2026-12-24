@@ -1,6 +1,8 @@
 // GTA San Andreas (SLUS_209.46) at frame rates that are not a divisor of 59.94 or lie above it.
 //
-//   PS2X_GTA_FPS_CAP=<n>     the game makes up to n frames a second (0 = as many as the PC can); unset = nothing here is on.
+//   PS2X_GTA_FPS_CAP=<n>     with the Frame Limiter off the game makes up to n frames a second (0 = as many as the PC can);
+//                            unset = 60, off = nothing here is on: 60 with the VBlanks, and what the game counts per frame
+//                            (walking, engines, jumps ...) runs up to twice as fast as at its own 30.
 //   PS2X_GTA_STEP_MS=<ms>    test only, with the above: every frame is that much game time, however long it takes.
 //
 // The PS2 game waits for a VBlank with every picture: 59.94, 29.97, 19.98 ... a second. Here a finished picture is shown at the
@@ -53,7 +55,7 @@ namespace detail
     constexpr uint32_t kCutscene = 0x0066C7F8u, kSlowMotion = 0x0066C794u;
     constexpr uint32_t kTimerCause = 0x102u; // a0 of our own calls of the VSync handler
 
-    constexpr double kCyclesPerNs = 0.294912;
+    constexpr double kCyclesPerNs = 0.147456; // the clock counts bus cycles: 0x24000 a ms (set at 0x27B49C)
     constexpr float kLowestStep = 0.1f;
 
     GuestFn s_runQueue = nullptr, s_vsync = nullptr, s_update = nullptr, s_clock = nullptr;
@@ -232,6 +234,8 @@ namespace gta_sa_framerate
 {
 // Whether this frame runs free of the VBlanks (the VSync limit has to be 1 then).
 inline bool active() { return detail::s_on; }
+// The most frames a second the settings allow; without a cap the display's usual 60 is good enough for a goal.
+inline float highestRate() { return gta_sa_pcmenu::g_frameLimiter.load(std::memory_order_relaxed) != 0 ? 30.0f : detail::s_cap > 0 ? static_cast<float>(detail::s_cap) : 60.0f; }
 
 // PS2X_GTA_STEP_TRACE=1: where the player (or the vehicle) is, ten times a game second. For comparing speeds at different caps.
 inline void trace(const uint8_t *rdram)
@@ -291,7 +295,9 @@ inline void apply(PS2Runtime &runtime)
 {
     using namespace detail;
     const char *cap = std::getenv("PS2X_GTA_FPS_CAP");
-    if (cap == nullptr || *cap < '0' || *cap > '9')
+    if (cap == nullptr || *cap == '\0')
+        cap = "60";
+    if (*cap < '0' || *cap > '9')
         return;
     s_cap = std::clamp(std::atoi(cap), 0, 500);
     s_period = s_cap > 0 ? 1'000'000'000 / s_cap : 0;

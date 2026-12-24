@@ -37,6 +37,7 @@
 #include "gta_sa_mouselook.inc" // the mouse turns the camera directly (turned on in apply() below)
 #include "gta_sa_tour.inc" // PS2X_GTA_TOUR=<stop list>: unattended world tour (ticked in updatePadsWrap)
 #include "gta_sa_framerate.inc" // PS2X_GTA_FPS_CAP=<n>: more than 60 frames a second (ticked in updatePadsWrap)
+#include "gta_sa_fps.inc" // the frame rate in the corner of the picture (F5; ticked in updatePadsWrap)
 
 #include <atomic>
 #include <chrono>
@@ -375,6 +376,25 @@ namespace detail
     Ctx s_lastLogged = static_cast<Ctx>(0);
     bool s_log = false;
 
+    // CSprite::CalcScreenCoors (0x11D0E0) gives lamp glows, the sun and drifting fog their size in pixels of the 640 x 448
+    // picture. The 16:9 patch shows that picture 4/3 wider, and these sprites with it; the PS2's own 16:9 mode (bars above
+    // and below) keeps them in shape. So: 3/4 of the width. The moon has a patch of its own (0x2ECAF0), and the other
+    // callers only want the place. PS2X_GTA_WIDESCREEN_SPRITES=0: as before.
+    PS2Runtime::RecompiledFunction s_origCalcScreen = nullptr;
+    void calcScreenWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const uint32_t from = getRegU32(ctx, 31), width = getRegU32(ctx, 6);
+        s_origCalcScreen(rdram, ctx, rt);
+        if ((from != 0x2982E8u && from != 0x2F0194u && from != 0x2F8E28u) || ctx->pc != from || getRegU32(ctx, 2) == 0u)
+            return;
+        if ((g_ps2xCondPatchMask & 1u) == 0u || width >= PS2_RAM_SIZE - 4u)
+            return;
+        float w;
+        std::memcpy(&w, rdram + width, sizeof(w));
+        w *= 0.75f;
+        std::memcpy(rdram + width, &w, sizeof(w));
+    }
+
 #if defined(PS2X_PC_KEYMAP_HAS_SKIP_KEY)
     // Cutscene skip. The game has one test for it, 0x304990: Cross down in this frame and up in the last one (pad 0
     // +0x20 / +0x48). It is called only while a scene can be skipped: by the cutscene manager (CUTSCENE overlay
@@ -428,6 +448,7 @@ namespace detail
             s_fps60Set = false;
         }
         gta_sa_framerate::tick(rdram);
+        gta_sa_fps::tick(rdram, gta_sa_framerate::highestRate());
         // PS2X_GTA_NO_GHOSTING=1: the PCSX2 "Remove Ghosting Effects" patch (Silent, PeterDelta; SLUS-20946 2C6BE434).
         // Once: CPostEffects::m_bSeamRemover (0x668C5C, u8) and m_RadiosityFilterPasses (0x668CE4) = 0. Every frame
         // (the init overlay reads them from stream.ini): m_colour{Left,Right}UOffset, m_colour{Top,Bottom}VOffset = 0.
@@ -537,6 +558,12 @@ inline void apply(PS2Runtime &runtime)
         gta_sa_hints::apply(runtime);
         gta_sa_cheats::apply(runtime);
         gta_sa_mouselook::apply(runtime);
+        if (const char *e = std::getenv("PS2X_GTA_WIDESCREEN_SPRITES"); e == nullptr || *e != '0')
+        {
+            s_origCalcScreen = runtime.lookupFunction(0x0011D0E0u);
+            if (s_origCalcScreen == nullptr || !runtime.replaceFunction(0x0011D0E0u, &calcScreenWrap))
+                std::cerr << "[gta_sa:pcinput] could not wrap 0x11D0E0: lamp glows stay too wide in 16:9" << std::endl;
+        }
 #if defined(PS2X_PC_KEYMAP_HAS_SKIP_KEY)
         s_origSkipPressed = runtime.hasFunction(kSkipPressed) ? runtime.lookupFunction(kSkipPressed) : nullptr;
         if (s_origSkipPressed == nullptr || !runtime.replaceFunction(kSkipPressed, &skipPressedWrap))

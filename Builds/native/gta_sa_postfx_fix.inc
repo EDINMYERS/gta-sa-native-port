@@ -15,11 +15,18 @@
 //                                         (hex AABBGGRR, as in $a0/$a1). If the purple goes away with
 //                                         7F404040 the inputs are wrong; if it stays, the cause is not the filter colours.
 //   PS2X_GTA_POSTFX_OFF=1                 skip ColourFilter entirely (scene without the filter)
+//
+// Time cycle: CTimeCycle::CalcColoursForPoint (0x278290) mixes the colours of two hours and two weathers and cuts every
+// result to a whole number. The PS2's FPU rounds toward zero, always. With a PC's rounding to nearest the mix of two equal
+// values lies now a hair above, now a hair below the whole number: sky, fog and light jumped by one step about ten times as
+// often as on the PS2, a flickering night sky. The call runs with the PS2's rounding.
+//   PS2X_GTA_TIMECYC_ROUND=0              as before (to nearest)
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
 #include <iostream>
 
 namespace gta_sa_postfx_fix
@@ -95,11 +102,28 @@ namespace detail
         }
         s_orig(rdram, ctx, rt);
     }
+
+    constexpr uint32_t kCalcColours = 0x278290u; // CTimeCycle::CalcColoursForPoint(point, colour set)
+    inline PS2Runtime::RecompiledFunction s_calcColours = nullptr;
+    inline void calcColoursWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const ps2x_checkpoint::Hold hold; // no other guest thread runs with this rounding
+        const unsigned int csr = _mm_getcsr();
+        _mm_setcsr((csr & ~static_cast<unsigned int>(_MM_ROUND_MASK)) | _MM_ROUND_TOWARD_ZERO);
+        s_calcColours(rdram, ctx, rt);
+        _mm_setcsr(csr);
+    }
 } // namespace detail
 
 inline void apply(PS2Runtime &runtime)
 {
     using namespace detail;
+    if (const char *v = std::getenv("PS2X_GTA_TIMECYC_ROUND"); v == nullptr || *v != '0')
+    {
+        s_calcColours = runtime.lookupFunction(kCalcColours);
+        if (s_calcColours == nullptr || !runtime.replaceFunction(kCalcColours, &calcColoursWrap))
+            std::cerr << "[gta_sa:postfx] FAILED to hook CalcColoursForPoint 0x278290" << std::endl;
+    }
     g_cfg = readConfig();
     if (!g_cfg.log && !g_cfg.off && !g_cfg.force)
         return;
