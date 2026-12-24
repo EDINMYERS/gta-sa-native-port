@@ -3003,5 +3003,1370 @@ namespace hle
         s.pc = 0x3C8u;
         return Result::Done;
     }
+
+    // ---- grass: plants on the ground around the camera (GTA SA gameplay 81e9a863 and others) ----------------------
+    //
+    // One run takes a list of triangles and draws thousands of blades: 2-3 ms on the trace engine, a third of all VU1
+    // time in green areas. Its loops are straight blocks of 88 - 155 pairs, too long for the AOT generator. Pair by
+    // pair, made with a translator that follows the issue cycles (which DIV / SQRT a Q read sees, which CLIPs an FCAND).
+    //
+    // Layout (pcs in bytes):
+    //   0x0000  MSCAL init; 0x1120: the blade models at 736 from integers to floats, once per upload (735.w).
+    //   0x0858  MSCNT entry: b 0x160.
+    //   0x0180  per triangle (6 qwords: 3 corners, colour, normal ..., random seed): 0x02e0 makes 8 random points in it at a
+    //           time into the list at 928 (3 qwords per point).
+    //   0x0868  draws the list: 4 points per packet (buffer 993.z, swapped with 993.w after XGKICK);
+    //   0x09b0  one point: 8 quads of the blade model (4 vertices each), projection, fade by distance, clip judgement.
+    namespace
+    {
+        template <uint32_t M>
+        VU_INLINE V mix(V dst, V src) { return _mm_blend_ps(dst, src, M); }
+        VU_INLINE float floatBits(uint32_t bits)
+        {
+            float f;
+            std::memcpy(&f, &bits, 4);
+            return f;
+        }
+        VU_INLINE uint32_t laneBits(V v, uint32_t c)
+        {
+            alignas(16) uint32_t t[4];
+            _mm_store_si128(reinterpret_cast<__m128i *>(t), _mm_castps_si128(v));
+            return t[c];
+        }
+        // RNEXT n times: bit 0 = bit 4 ^ bit 22, shifted in from the right; up to 5 steps at once.
+        template <uint32_t N>
+        VU_INLINE uint32_t rng(uint32_t r)
+        {
+            for (uint32_t i = 0; i < N / 5u; ++i)
+                r = ((r << 5) | ((r ^ (r >> 18)) & 0x1Fu)) & 0x7FFFFFu;
+            for (uint32_t i = 0; i < N % 5u; ++i)
+                r = ((r << 1) | (((r >> 4) ^ (r >> 22)) & 1u)) & 0x7FFFFFu;
+            return r;
+        }
+        VU_INLINE V rngValue(uint32_t r) { return _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(0x3F800000u | r))); }
+        VU_INLINE float vsqrt(float v) { return std::sqrt(std::fabs(normalizeOperand(v))); }
+        // CLIPw.xyz: +x -x +y -y +z -z (bits 0-5).
+        VU_INLINE uint32_t outside(V v, V w)
+        {
+            static constexpr uint8_t kSpread[8] = {0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15};
+            const uint32_t bits = laneBits(w, 3);
+            const __m128i limit = _mm_set1_epi32((bits & 0x7F800000u) != 0u ? static_cast<int>(bits & 0x7FFFFFFFu) : 0x007FFFFF);
+            const __m128i i = _mm_castps_si128(v);
+            const __m128i n = _mm_xor_si128(i, _mm_set1_epi32(static_cast<int>(0x80000000u)));
+            const uint32_t over = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(i, limit)))) & 7u;
+            const uint32_t under = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(n, limit)))) & 7u;
+            return static_cast<uint32_t>(kSpread[over]) | (static_cast<uint32_t>(kSpread[under]) << 1);
+        }
+
+        bool grassTemplates(Ctx &ctx, Regs &g, uint32_t &random)
+        {
+            VU1State &s = ctx.s;
+            (void)s;
+            const V vf00 = g.r[0], zero = _mm_setzero_ps();
+            float I = g.i;
+            uint32_t R = random;
+            V v1 = g.r[1];
+            V v2 = g.r[2];
+            V v3 = g.r[3];
+            V v4 = g.r[4];
+            V v5 = g.r[5];
+            V v6 = g.r[6];
+            V v7 = g.r[7];
+            V v8 = g.r[8];
+            V v9 = g.r[9];
+            V v10 = g.r[10];
+            V v11 = g.r[11];
+            V v12 = g.r[12];
+            int32_t i2 = g.vi[2];
+            int32_t i3 = g.vi[3];
+            i2 = 736;
+            v6 = mix<7>(v6, ctx.load(i2 + 1));
+            I = floatBits(0x39800000u);
+            v1 = mix<1>(v1, fmac<AR_ADD>(vf00, _mm_set1_ps(I), zero, 1));
+            v5 = ctx.load(i2 + 2);
+            v2 = mix<7>(v2, itof(v6, 0));                                         // 1140
+            v10 = mix<7>(v10, ctx.load(i2));
+            v7 = mix<7>(v7, ctx.load(i2 + 3));
+            v2 = mix<7>(v2, fmac<AR_MUL>(v2, bc(v1, 0), zero, 7));
+            v6 = ctx.load(i2 + 5);
+            v5 = itof(v5, 0);
+            v3 = mix<7>(v3, ctx.load(i2 + 4));
+            v10 = mix<7>(v10, itof(v10, 0));
+            i3 = vi16(i2 + 192);
+            v7 = mix<7>(v7, itof(v7, 0));
+            i2 = vi16(i2 + 6);
+            v6 = itof(v6, 0);
+            ctx.store(i2 - 5, v2, 7);
+            do
+            {
+                v12 = mix<7>(v12, itof(v3, 0));
+                v4 = mix<7>(v4, ctx.load(i2 + 1));
+                v11 = mix<7>(v11, fmac<AR_MUL>(v10, bc(v1, 0), zero, 7));             // 1180
+                v2 = ctx.load(i2 + 2);
+                v10 = fmac<AR_MUL>(v5, bc(v1, 0), zero, 15);
+                v5 = mix<7>(v5, ctx.load(i2 + 3));
+                v9 = mix<7>(v9, fmac<AR_MUL>(v7, bc(v1, 0), zero, 7));
+                v3 = mix<7>(v3, ctx.load(i2 + 4));
+                v8 = mix<7>(v8, itof(v4, 0));
+                v4 = ctx.load(i2 + 5);
+                v12 = mix<7>(v12, fmac<AR_MUL>(v12, bc(v1, 0), zero, 7));
+                v7 = mix<7>(v7, ctx.load(i2));
+                ctx.store(i2 - 6, v11, 7);
+                v11 = fmac<AR_MUL>(v6, bc(v1, 0), zero, 15);
+                ctx.store(i2 - 4, v10, 15);
+                ctx.store(i2 - 3, v9, 7);
+                v6 = mix<7>(v6, fmac<AR_MUL>(v8, bc(v1, 0), zero, 7));                // 11c0
+                ctx.store(i2 - 2, v12, 7);
+                v10 = mix<7>(v10, itof(v7, 0));
+                i2 = vi16(i2 + 6);
+                v7 = mix<7>(v7, itof(v5, 0));
+                ctx.store(i2 - 7, v11, 15);
+                v5 = itof(v2, 0);
+                ctx.store(i2 - 5, v6, 7);
+                v6 = itof(v4, 0);
+            } while (i2 != i3);
+            v2 = mix<7>(v2, itof(v3, 0));
+            v10 = mix<7>(v10, fmac<AR_MUL>(v10, bc(v1, 0), zero, 7));
+            v5 = fmac<AR_MUL>(v5, bc(v1, 0), zero, 15);
+            v7 = mix<7>(v7, fmac<AR_MUL>(v7, bc(v1, 0), zero, 7));                // 1200
+            v2 = mix<7>(v2, fmac<AR_MUL>(v2, bc(v1, 0), zero, 7));
+            ctx.store(i2 - 6, v10, 7);
+            ctx.store(i2 - 4, v5, 15);
+            v5 = fmac<AR_MUL>(v6, bc(v1, 0), zero, 15);
+            ctx.store(i2 - 3, v7, 7);
+            ctx.store(i2 - 2, v2, 7);
+            ctx.store(i2 - 1, v5, 15);
+            g.i = I;
+            random = R;
+            g.r[1] = v1;
+            g.r[2] = v2;
+            g.r[3] = v3;
+            g.r[4] = v4;
+            g.r[5] = v5;
+            g.r[6] = v6;
+            g.r[7] = v7;
+            g.r[8] = v8;
+            g.r[9] = v9;
+            g.r[10] = v10;
+            g.r[11] = v11;
+            g.r[12] = v12;
+            g.vi[2] = i2;
+            g.vi[3] = i3;
+            return true;
+        }
+
+        bool grassBlades(Ctx &ctx, Regs &g, uint32_t &random)
+        {
+            VU1State &s = ctx.s;
+            (void)s;
+            const V vf00 = g.r[0], zero = _mm_setzero_ps();
+            float I = g.i;
+            uint32_t R = random;
+            V v1 = g.r[1];
+            V v2 = g.r[2];
+            V v3 = g.r[3];
+            V v4 = g.r[4];
+            V v5 = g.r[5];
+            V v6 = g.r[6];
+            V v7 = g.r[7];
+            V v8 = g.r[8];
+            V v9 = g.r[9];
+            V v10 = g.r[10];
+            V v12 = g.r[12];
+            V v13 = g.r[13];
+            V v14 = g.r[14];
+            V v15 = g.r[15];
+            V v16 = g.r[16];
+            V v17 = g.r[17];
+            V v18 = g.r[18];
+            V v19 = g.r[19];
+            V v20 = g.r[20];
+            V v21 = g.r[21];
+            V v22 = g.r[22];
+            V v23 = g.r[23];
+            V v24 = g.r[24];
+            V v25 = g.r[25];
+            V v26 = g.r[26];
+            V v27 = g.r[27];
+            V v28 = g.r[28];
+            V v29 = g.r[29];
+            V v30 = g.r[30];
+            V v31 = g.r[31];
+            V acc = g.acc;
+            int32_t i1 = g.vi[1];
+            int32_t i5 = g.vi[5];
+            int32_t i8 = g.vi[8];
+            int32_t i9 = g.vi[9];
+            int32_t i10 = g.vi[10];
+            int32_t i11 = g.vi[11];
+            int32_t i12 = g.vi[12];
+            float q0c30 = 0.0f, q0c98 = 0.0f, q0ce8 = 0.0f, q0d48 = 0.0f, q0ee0 = 0.0f, q0f18 = 0.0f, q0f50 = 0.0f, q0fe8 = 0.0f;
+            uint32_t c0d10 = 0u, c0d68 = 0u, c0d90 = 0u, c0dd8 = 0u, c0fe0 = 0u, c1028 = 0u, c1050 = 0u, c1088 = 0u;
+            v4 = mix<7>(v4, ctx.load(735));
+            v9 = mix<3>(v9, ctx.load(734));
+            v15 = mix<7>(v15, ctx.load(1019));                                    // 09c0
+            v4 = mix<7>(v4, fmac<AR_SUB>(v4, v13, zero, 7));
+            v4 = mix<7>(v4, fmac<AR_MUL>(v4, v4, zero, 7));
+            R = rng<6>(R);
+            v3 = mix<1>(v3, rngValue(R));
+            v1 = mix<1>(v1, fmac<AR_ADD>(v4, bc(v4, 1), zero, 1));
+            R = rng<6>(R);
+            v3 = mix<4>(v3, fmac<AR_ADD>(vf00, bc(v8, 1), zero, 4));
+            v9 = mix<4>(v9, rngValue(R));
+            v1 = mix<1>(v1, fmac<AR_ADD>(v1, bc(v4, 2), zero, 1));
+            v3 = mix<2>(v3, fmac<AR_ADD>(vf00, bc(v8, 0), zero, 2));
+            v4 = mix<1>(v4, fmac<AR_SUB>(v3, bc(vf00, 3), zero, 1));
+            v15 = mix<7>(v15, fmac<AR_MUL>(v14, v15, zero, 7));                   // 0a40
+            v14 = mix<1>(v14, fmac<AR_MUL>(v1, bc(v9, 1), zero, 1));
+            R = rng<6>(R);
+            v3 = mix<1>(v3, fmac<AR_ADD>(vf00, bc(v8, 0), zero, 1));
+            v1 = mix<1>(v1, rngValue(R));
+            v4 = mix<2>(v4, fmac<AR_ADD>(vf00, bc(v4, 0), zero, 2));
+            v1 = mix<6>(v1, ctx.load(995));
+            v9 = mix<4>(v9, fmac<AR_SUB>(v9, bc(vf00, 3), zero, 4));
+            I = floatBits(0x40000000u);
+            v2 = mix<1>(v2, fmac<AR_ADD>(v14, bc(v9, 0), zero, 1));
+            v14 = mix<2>(v14, ctx.load(996));
+            v14 = mix<1>(v14, fmac<AR_SUB>(v1, bc(vf00, 3), zero, 1));
+            i8 = vi16(static_cast<int32_t>(laneBits(v13, 3)));
+            v4 = mix<3>(v4, fmac<AR_MUL>(v4, bc(v1, 1), zero, 3));
+            i8 = vi16(i8 + 736);
+            v4 = mix<4>(v4, fmac<AR_MUL>(v9, bc(v1, 2), zero, 4));                // 0a80
+            v1 = mix<11>(v1, ctx.load(1008));
+            v30 = mix<1>(v30, vmax(v2, vf00));
+            v28 = mix<7>(v28, ctx.load(i8 + 1));
+            v14 = mix<1>(v14, fmac<AR_MUL>(v14, _mm_set1_ps(I), zero, 1));
+            I = floatBits(0x3f800000u);
+            v16 = mix<2>(v16, fmac<AR_ADD>(vf00, bc(v8, 3), zero, 2));
+            v21 = ctx.load(i8 + 2);
+            v9 = mix<7>(v9, fmac<AR_ADD>(v3, v4, zero, 7));
+            v4 = ctx.load(1011);
+            v26 = mix<1>(v26, vmin(v30, bc(vf00, 3)));
+            v14 = mix<1>(v14, fmac<AR_SUB>(v14, _mm_set1_ps(I), zero, 1));
+            v19 = ctx.load(i8 + 5);
+            v16 = mix<1>(v16, fmac<AR_ADD>(vf00, bc(v8, 2), zero, 1));
+            v20 = mix<1>(v20, fmac<AR_ADD>(vf00, bc(v21, 2), zero, 1));           // 0ac0
+            v15 = mix<8>(v15, fmac<AR_MUL>(v14, bc(v26, 0), zero, 8));
+            v26 = mix<1>(v26, fmac<AR_MUL>(v14, bc(v14, 1), zero, 1));
+            v14 = mix<1>(v14, ctx.load(996));
+            v25 = mix<3>(v25, fmac<AR_ADD>(v21, v16, zero, 3));
+            v21 = mix<7>(v21, ctx.load(i8 + 3));
+            v17 = mix<1>(v17, fmac<AR_ADD>(vf00, bc(v19, 2), zero, 1));
+            v26 = mix<1>(v26, fmac<AR_MUL>(v14, bc(v26, 0), zero, 1));
+            v18 = mix<3>(v18, fmac<AR_ADD>(v19, v16, zero, 3));
+            v19 = mix<7>(v19, ctx.load(i8 + 4));
+            v14 = mix<1>(v14, fmac<AR_ADD>(v14, v26, zero, 1));
+            v20 = mix<4>(v20, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+            v10 = mix<4>(v10, fmac<AR_ADD>(vf00, bc(v14, 0), zero, 4));
+            v14 = mix<7>(v14, ctx.load(i8));
+            v17 = mix<4>(v17, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+            v25 = mix<4>(v25, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));          // 0b40
+            v20 = mix<2>(v20, fmac<AR_ADD>(vf00, bc(v21, 3), zero, 2));
+            v17 = mix<2>(v17, fmac<AR_ADD>(vf00, bc(v19, 3), zero, 2));
+            ctx.store(996, v10, 4);
+            acc = fmac<AR_MUL>(v4, bc(vf00, 3), zero, 15);
+            v1 = mix<4>(v1, ctx.load(996));
+            v15 = ftoi(v15, 0);
+            v20 = mix<3>(v20, fmac<AR_ADD>(v20, v16, zero, 3));
+            v17 = mix<3>(v17, fmac<AR_ADD>(v17, v16, zero, 3));
+            v10 = mix<4>(v10, fmac<AR_MUL>(v14, bc(v1, 2), zero, 4));
+            v18 = mix<4>(v18, fmac<AR_MUL>(v28, bc(v1, 2), zero, 4));             // 0b80
+            v2 = mix<4>(v2, fmac<AR_MUL>(v21, bc(v1, 2), zero, 4));
+            v1 = mix<4>(v1, fmac<AR_MUL>(v19, bc(v1, 2), zero, 4));
+            v14 = mix<3>(v14, fmac<AR_ADD>(v14, bc(v10, 2), zero, 3));
+            v28 = mix<3>(v28, fmac<AR_ADD>(v28, bc(v18, 2), zero, 3));
+            v21 = mix<3>(v21, fmac<AR_ADD>(v21, bc(v2, 2), zero, 3));
+            v19 = mix<3>(v19, fmac<AR_ADD>(v19, bc(v1, 2), zero, 3));
+            v22 = mix<7>(v22, fmac<AR_MUL>(v14, v9, zero, 7));
+            v14 = mix<7>(v14, fmac<AR_MUL>(v28, v9, zero, 7));                    // 0bc0
+            v23 = mix<7>(v23, fmac<AR_MUL>(v21, v9, zero, 7));
+            v28 = mix<7>(v28, fmac<AR_MUL>(v19, v9, zero, 7));
+            v21 = mix<7>(v21, fmac<AR_ADD>(v22, v13, zero, 7));
+            v14 = mix<7>(v14, fmac<AR_ADD>(v14, v13, zero, 7));
+            v2 = mix<11>(v2, ctx.load(1009));
+            v19 = mix<7>(v19, fmac<AR_ADD>(v23, v13, zero, 7));
+            v3 = ctx.load(1010);
+            v28 = mix<7>(v28, fmac<AR_ADD>(v28, v13, zero, 7));
+            acc = mix<11>(acc, fmac<AR_MADD>(v1, bc(v21, 0), acc, 11));
+            acc = mix<11>(acc, fmac<AR_MADD>(v2, bc(v21, 1), acc, 11));           // 0c00
+            v21 = fmac<AR_MADD>(v3, bc(v21, 2), acc, 15);
+            acc = fmac<AR_MUL>(v4, bc(vf00, 3), zero, 15);
+            acc = mix<11>(acc, fmac<AR_MADD>(v1, bc(v14, 0), acc, 11));
+            acc = mix<11>(acc, fmac<AR_MADD>(v2, bc(v14, 1), acc, 11));
+            v26 = mix<11>(v26, ctx.load(992));
+            v14 = fmac<AR_MADD>(v3, bc(v14, 2), acc, 15);
+            acc = fmac<AR_MUL>(v4, bc(vf00, 3), zero, 15);
+            q0c30 = vdiv(lane(vf00, 3), lane(v21, 3));
+            v18 = mix<4>(v18, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+            v6 = mix<8>(v6, fmac<AR_SUB>(v21, bc(v26, 1), zero, 8));              // 0c40
+            acc = mix<11>(acc, fmac<AR_MADD>(v1, bc(v19, 0), acc, 11));
+            v5 = mix<8>(v5, fmac<AR_SUB>(v14, bc(v26, 1), zero, 8));
+            acc = mix<11>(acc, fmac<AR_MADD>(v2, bc(v19, 1), acc, 11));
+            v6 = mix<8>(v6, fmac<AR_MUL>(v6, bc(v26, 0), zero, 8));
+            v23 = mix<1>(v23, fmac<AR_ADD>(vf00, _mm_set1_ps(q0c30), zero, 1));
+            v19 = fmac<AR_MADD>(v3, bc(v19, 2), acc, 15);
+            acc = fmac<AR_MUL>(v4, bc(vf00, 3), zero, 15);
+            v5 = mix<8>(v5, fmac<AR_MUL>(v5, bc(v26, 0), zero, 8));               // 0c80
+            acc = mix<11>(acc, fmac<AR_MADD>(v1, bc(v28, 0), acc, 11));
+            v6 = mix<8>(v6, vmax(v6, vf00));
+            v23 = mix<7>(v23, fmac<AR_MUL>(v21, bc(v23, 0), zero, 7));
+            q0c98 = vdiv(lane(vf00, 3), lane(v14, 3));
+            acc = mix<11>(acc, fmac<AR_MADD>(v2, bc(v28, 1), acc, 11));
+            v26 = mix<4>(v26, ctx.load(1021));
+            v7 = mix<8>(v7, fmac<AR_SUB>(v19, bc(v26, 1), zero, 8));
+            v5 = mix<8>(v5, vmax(v5, vf00));
+            v28 = fmac<AR_MADD>(v3, bc(v28, 2), acc, 15);
+            acc = mix<4>(acc, fmac<AR_ADD>(vf00, v26, zero, 4));                  // 0cc0
+            v24 = mix<7>(v24, ctx.load(1022));
+            v20 = mix<8>(v20, vmin(v6, v26));
+            v22 = mix<2>(v22, fmac<AR_ADD>(vf00, _mm_set1_ps(q0c98), zero, 2));
+            v30 = mix<7>(v30, ctx.load(1017));
+            v6 = mix<8>(v6, fmac<AR_MUL>(v7, bc(v26, 0), zero, 8));
+            ctx.store(i5, v25, 7);
+            v25 = mix<4>(v25, fmac<AR_MADD>(v24, bc(v21, 3), acc, 4));
+            v25 = mix<3>(v25, fmac<AR_MUL>(v21, v24, zero, 3));
+            q0ce8 = vdiv(lane(vf00, 3), lane(v19, 3));
+            ctx.store(i5 + 3, v20, 7);
+            v20 = mix<7>(v20, fmac<AR_ADD>(v23, v30, zero, 7));
+            v7 = mix<8>(v7, fmac<AR_SUB>(v28, bc(v26, 1), zero, 8));
+            v21 = mix<4>(v21, fmac<AR_MADD>(v24, bc(v14, 3), acc, 4));            // 0d00
+            v6 = mix<8>(v6, vmax(v6, vf00));
+            c0d10 = outside(v25, v21);
+            v21 = mix<3>(v21, fmac<AR_MUL>(v14, v24, zero, 3));
+            i9 = vi16(i5 + 72);
+            v1 = mix<4>(v1, fmac<AR_ADD>(vf00, _mm_set1_ps(q0ce8), zero, 4));
+            i8 = vi16(i8 + 6);
+            ctx.store(i5 + 7, v17, 7);
+            v17 = mix<8>(v17, vmin(v5, v26));
+            v17 = mix<7>(v17, fmac<AR_MUL>(v14, bc(v22, 1), zero, 7));
+            i10 = 32767;
+            v25 = ftoi(v20, 4);
+            i10 = vi16(i10 + 1);
+            ctx.store(i5 + 5, v18, 7);                                            // 0d40
+            v18 = mix<7>(v18, fmac<AR_MUL>(v19, bc(v1, 2), zero, 7));
+            v5 = mix<8>(v5, fmac<AR_MUL>(v7, bc(v26, 0), zero, 8));
+            q0d48 = vdiv(lane(vf00, 3), lane(v28, 3));
+            v14 = mix<3>(v14, fmac<AR_MUL>(v19, v24, zero, 3));
+            i1 = 1;
+            v17 = mix<7>(v17, fmac<AR_ADD>(v17, v30, zero, 7));
+            i11 = vi16(i1 + 32767);
+            v20 = mix<8>(v20, vmin(v6, v26));
+            i11 = vi16(i10 & i11);
+            c0d68 = outside(v21, v14);
+            i1 = vi16(static_cast<int32_t>(laneBits(v25, 3)));
+            v14 = mix<4>(v14, fmac<AR_MADD>(v24, bc(v19, 3), acc, 4));
+            i11 = vi16(i1 | i11);
+            v20 = mix<7>(v20, fmac<AR_ADD>(v18, v30, zero, 7));
+            v25 = mix<8>(v25, _mm_castsi128_ps(_mm_set1_epi32(i11)));
+            v5 = mix<8>(v5, vmax(v5, vf00));                                      // 0d80
+            ctx.store(i5 + 1, v15, 15);
+            v19 = mix<7>(v19, fmac<AR_MUL>(v28, _mm_set1_ps(q0d48), zero, 7));
+            i5 = vi16(i5 + 9);
+            c0d90 = outside(v14, v19);
+            i1 = 1;
+            ctx.store(i5 - 7, v25, 15);
+            v25 = mix<3>(v25, fmac<AR_MUL>(v28, v24, zero, 3));
+            v18 = mix<8>(v18, vmin(v5, v26));
+            i11 = vi16(i1 + 32767);
+            v18 = mix<7>(v18, fmac<AR_ADD>(v19, v30, zero, 7));
+            i11 = vi16(i10 & i11);
+            R = rng<32>(R);
+            do
+            {
+                v25 = mix<4>(v25, fmac<AR_MADD>(v24, bc(v28, 3), acc, 4));
+                v17 = ftoi(v17, 4);
+                v19 = mix<4>(v19, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));          // 0dc0
+                v28 = mix<7>(v28, ctx.load(i8 + 1));
+                v14 = mix<4>(v14, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+                v27 = ctx.load(i8 + 2);
+                acc = fmac<AR_MUL>(v4, bc(vf00, 3), zero, 15);
+                v23 = mix<7>(v23, ctx.load(i8));
+                c0dd8 = outside(v25, v28);
+                v18 = ftoi(v18, 4);
+                v25 = ctx.load(i8 + 5);
+                v19 = mix<1>(v19, fmac<AR_ADD>(vf00, bc(v27, 2), zero, 1));
+                i1 = (c0d10 | c0d68 | c0d90) != 0u ? 1 : 0;
+                v19 = mix<2>(v19, fmac<AR_ADD>(vf00, bc(v27, 3), zero, 2));
+                v22 = mix<3>(v22, fmac<AR_ADD>(v27, v16, zero, 3));
+                v1 = mix<4>(v1, ctx.load(996));
+                v26 = mix<1>(v26, fmac<AR_ADD>(vf00, bc(v25, 2), zero, 1));           // 0e00
+                v26 = mix<2>(v26, fmac<AR_ADD>(vf00, bc(v25, 3), zero, 2));
+                v21 = mix<3>(v21, fmac<AR_ADD>(v25, v16, zero, 3));
+                v27 = mix<7>(v27, ctx.load(i8 + 3));
+                v19 = mix<3>(v19, fmac<AR_ADD>(v19, v16, zero, 3));
+                v25 = mix<7>(v25, ctx.load(i8 + 4));
+                v12 = mix<4>(v12, fmac<AR_MUL>(v23, bc(v1, 2), zero, 4));
+                v10 = mix<4>(v10, fmac<AR_MUL>(v28, bc(v1, 2), zero, 4));
+                v2 = mix<4>(v2, fmac<AR_MUL>(v27, bc(v1, 2), zero, 4));
+                v1 = mix<4>(v1, fmac<AR_MUL>(v25, bc(v1, 2), zero, 4));
+                v14 = mix<3>(v14, fmac<AR_ADD>(v26, v16, zero, 3));                   // 0e40
+                v23 = mix<3>(v23, fmac<AR_ADD>(v23, bc(v12, 2), zero, 3));
+                v28 = mix<3>(v28, fmac<AR_ADD>(v28, bc(v10, 2), zero, 3));
+                v27 = mix<3>(v27, fmac<AR_ADD>(v27, bc(v2, 2), zero, 3));
+                v25 = mix<3>(v25, fmac<AR_ADD>(v25, bc(v1, 2), zero, 3));
+                v29 = mix<7>(v29, fmac<AR_MUL>(v23, v9, zero, 7));
+                v23 = mix<7>(v23, fmac<AR_MUL>(v28, v9, zero, 7));
+                v31 = mix<7>(v31, fmac<AR_MUL>(v27, v9, zero, 7));
+                v28 = mix<7>(v28, fmac<AR_MUL>(v25, v9, zero, 7));                    // 0e80
+                v27 = mix<7>(v27, fmac<AR_ADD>(v29, v13, zero, 7));
+                v23 = mix<7>(v23, fmac<AR_ADD>(v23, v13, zero, 7));
+                v25 = mix<7>(v25, fmac<AR_ADD>(v31, v13, zero, 7));
+                v28 = mix<7>(v28, fmac<AR_ADD>(v28, v13, zero, 7));
+                acc = mix<11>(acc, fmac<AR_MADD>(v1, bc(v27, 0), acc, 11));
+                acc = mix<11>(acc, fmac<AR_MADD>(v2, bc(v27, 1), acc, 11));
+                v27 = fmac<AR_MADD>(v3, bc(v27, 2), acc, 15);
+                acc = fmac<AR_MUL>(v4, bc(vf00, 3), zero, 15);                        // 0ec0
+                acc = mix<11>(acc, fmac<AR_MADD>(v1, bc(v23, 0), acc, 11));
+                acc = mix<11>(acc, fmac<AR_MADD>(v2, bc(v23, 1), acc, 11));
+                v26 = mix<11>(v26, ctx.load(992));
+                v23 = fmac<AR_MADD>(v3, bc(v23, 2), acc, 15);
+                acc = fmac<AR_MUL>(v4, bc(vf00, 3), zero, 15);
+                q0ee0 = vdiv(lane(vf00, 3), lane(v27, 3));
+                v21 = mix<4>(v21, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+                v6 = mix<8>(v6, fmac<AR_SUB>(v27, bc(v26, 1), zero, 8));
+                i12 = vi16(static_cast<int32_t>(laneBits(v17, 3)));
+                acc = mix<11>(acc, fmac<AR_MADD>(v1, bc(v25, 0), acc, 11));
+                i12 = vi16(i12 | i11);
+                v20 = ftoi(v20, 4);                                                   // 0f00
+                i11 = vi16(i1 + 32767);
+                v5 = mix<8>(v5, fmac<AR_SUB>(v23, bc(v26, 1), zero, 8));
+                i1 = (c0d68 | c0d90 | c0dd8) != 0u ? 1 : 0;
+                acc = mix<11>(acc, fmac<AR_MADD>(v2, bc(v25, 1), acc, 11));
+                v17 = mix<8>(v17, _mm_castsi128_ps(_mm_set1_epi32(i12)));
+                v6 = mix<8>(v6, fmac<AR_MUL>(v6, bc(v26, 0), zero, 8));
+                q0f18 = vdiv(lane(vf00, 3), lane(v23, 3));
+                v31 = mix<1>(v31, fmac<AR_ADD>(vf00, _mm_set1_ps(q0ee0), zero, 1));
+                i12 = vi16(i10 & i11);
+                v25 = fmac<AR_MADD>(v3, bc(v25, 2), acc, 15);
+                i11 = vi16(i1 + 32767);
+                acc = fmac<AR_MUL>(v4, bc(vf00, 3), zero, 15);
+                i1 = vi16(static_cast<int32_t>(laneBits(v20, 3)));
+                v5 = mix<8>(v5, fmac<AR_MUL>(v5, bc(v26, 0), zero, 8));
+                i11 = vi16(i10 & i11);
+                acc = mix<11>(acc, fmac<AR_MADD>(v1, bc(v28, 0), acc, 11));           // 0f40
+                i10 = vi16(i1 | i12);
+                v20 = mix<8>(v20, vmax(v6, vf00));
+                i1 = vi16(static_cast<int32_t>(laneBits(v18, 3)));
+                v31 = mix<7>(v31, fmac<AR_MUL>(v27, bc(v31, 0), zero, 7));
+                q0f50 = vdiv(lane(vf00, 3), lane(v25, 3));
+                acc = mix<11>(acc, fmac<AR_MADD>(v2, bc(v28, 1), acc, 11));
+                v22 = mix<4>(v22, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+                v6 = mix<8>(v6, fmac<AR_SUB>(v25, bc(v26, 1), zero, 8));
+                v29 = mix<2>(v29, fmac<AR_ADD>(vf00, _mm_set1_ps(q0f18), zero, 2));
+                i11 = vi16(i1 | i11);
+                v5 = mix<8>(v5, vmax(v5, vf00));
+                v18 = mix<8>(v18, _mm_castsi128_ps(_mm_set1_epi32(i11)));
+                v28 = fmac<AR_MADD>(v3, bc(v28, 2), acc, 15);                         // 0f80
+                acc = mix<4>(acc, fmac<AR_ADD>(vf00, v26, zero, 4));
+                i8 = vi16(i8 + 6);
+                v19 = mix<8>(v19, vmin(v20, v26));
+                ctx.store(i5, v22, 7);
+                v1 = mix<4>(v1, fmac<AR_ADD>(vf00, _mm_set1_ps(q0f50), zero, 4));
+                ctx.store(i5 + 1, v15, 15);
+                v7 = mix<8>(v7, fmac<AR_MUL>(v6, bc(v26, 0), zero, 8));
+                v20 = mix<8>(v20, _mm_castsi128_ps(_mm_set1_epi32(i10)));
+                v27 = mix<4>(v27, fmac<AR_MADD>(v24, bc(v27, 3), acc, 4));
+                ctx.store(i5 + 3, v19, 7);
+                v27 = mix<3>(v27, fmac<AR_MUL>(v27, v24, zero, 3));
+                ctx.store(i5 - 5, v17, 15);
+                v19 = mix<7>(v19, fmac<AR_ADD>(v31, v30, zero, 7));
+                ctx.store(i5 + 5, v21, 7);
+                v6 = mix<8>(v6, fmac<AR_SUB>(v28, bc(v26, 1), zero, 8));              // 0fc0
+                ctx.store(i5 - 3, v20, 15);
+                ctx.store(i5 + 7, v14, 7);
+                v14 = mix<4>(v14, fmac<AR_MADD>(v24, bc(v23, 3), acc, 4));
+                v20 = mix<7>(v20, fmac<AR_MUL>(v25, bc(v1, 2), zero, 7));
+                ctx.store(i5 - 1, v18, 15);
+                v20 = mix<8>(v20, vmax(v7, vf00));
+                c0fe0 = outside(v27, v27);
+                v14 = mix<3>(v14, fmac<AR_MUL>(v23, v24, zero, 3));
+                q0fe8 = vdiv(lane(vf00, 3), lane(v28, 3));
+                v17 = mix<8>(v17, vmin(v5, v26));
+                i10 = 32767;
+                v17 = mix<7>(v17, fmac<AR_MUL>(v23, bc(v29, 1), zero, 7));
+                i10 = vi16(i10 + 1);
+                v18 = ftoi(v19, 4);                                                   // 1000
+                i1 = (c0d90 | c0dd8 | c0fe0) != 0u ? 1 : 0;
+                v5 = mix<8>(v5, fmac<AR_MUL>(v6, bc(v26, 0), zero, 8));
+                i11 = vi16(i1 + 32767);
+                v23 = mix<3>(v23, fmac<AR_MUL>(v25, v24, zero, 3));
+                i11 = vi16(i10 & i11);
+                v17 = mix<7>(v17, fmac<AR_ADD>(v17, v30, zero, 7));
+                v20 = mix<8>(v20, vmin(v20, v26));
+                i1 = vi16(static_cast<int32_t>(laneBits(v18, 3)));
+                c1028 = outside(v14, v23);
+                i11 = vi16(i1 | i11);
+                v23 = mix<4>(v23, fmac<AR_MADD>(v24, bc(v25, 3), acc, 4));
+                v20 = mix<7>(v20, fmac<AR_ADD>(v20, v30, zero, 7));
+                v18 = mix<8>(v18, _mm_castsi128_ps(_mm_set1_epi32(i11)));
+                v5 = mix<8>(v5, vmax(v5, vf00));                                      // 1040
+                i5 = vi16(i5 + 9);
+                v25 = mix<7>(v25, fmac<AR_MUL>(v28, _mm_set1_ps(q0fe8), zero, 7));
+                i1 = (c0dd8 | c0fe0 | c1028) != 0u ? 1 : 0;
+                c1050 = outside(v23, v25);
+                i11 = vi16(i1 + 32767);
+                ctx.store(i5 - 7, v18, 15);
+                v18 = mix<8>(v18, vmin(v5, v26));
+                i11 = vi16(i10 & i11);
+                v18 = mix<7>(v18, fmac<AR_ADD>(v25, v30, zero, 7));
+                v25 = mix<3>(v25, fmac<AR_MUL>(v28, v24, zero, 3));
+                R = rng<32>(R);
+                c0d10 = c0fe0; // the next turn reads the last three
+                c0d68 = c1028;
+                c0d90 = c1050;
+            } while (i5 != i9);
+            v25 = mix<4>(v25, fmac<AR_MADD>(v24, bc(v28, 3), acc, 4));
+            v17 = ftoi(v17, 4);                                                   // 1080
+            c1088 = outside(v25, v28);
+            i1 = (c0fe0 | c1028 | c1050) != 0u ? 1 : 0;
+            i8 = vi16(static_cast<int32_t>(laneBits(v17, 3)));
+            i8 = vi16(i8 | i11);
+            i11 = vi16(i1 + 32767);
+            v20 = ftoi(v20, 4);
+            i1 = (c1028 | c1050 | c1088) != 0u ? 1 : 0;
+            v17 = mix<8>(v17, _mm_castsi128_ps(_mm_set1_epi32(i8)));
+            i8 = vi16(i10 & i11);
+            v18 = ftoi(v18, 4);                                                   // 10c0
+            i11 = vi16(i1 + 32767);
+            i1 = vi16(static_cast<int32_t>(laneBits(v20, 3)));
+            i11 = vi16(i10 & i11);
+            i10 = vi16(i1 | i8);
+            i1 = vi16(static_cast<int32_t>(laneBits(v18, 3)));
+            i11 = vi16(i1 | i11);
+            v18 = mix<8>(v18, _mm_castsi128_ps(_mm_set1_epi32(i11)));
+            v20 = mix<8>(v20, _mm_castsi128_ps(_mm_set1_epi32(i10)));
+            ctx.store(i5 - 5, v17, 15);                                           // 1100
+            ctx.store(i5 - 1, v18, 15);
+            ctx.store(i5 - 3, v20, 15);
+            g.q = q0fe8;
+            s.clip = (c0fe0 << 18) | (c1028 << 12) | (c1050 << 6) | c1088;
+            ctx.cycles += 780u;
+            g.i = I;
+            random = R;
+            g.r[1] = v1;
+            g.r[2] = v2;
+            g.r[3] = v3;
+            g.r[4] = v4;
+            g.r[5] = v5;
+            g.r[6] = v6;
+            g.r[7] = v7;
+            g.r[9] = v9;
+            g.r[10] = v10;
+            g.r[12] = v12;
+            g.r[14] = v14;
+            g.r[15] = v15;
+            g.r[16] = v16;
+            g.r[17] = v17;
+            g.r[18] = v18;
+            g.r[19] = v19;
+            g.r[20] = v20;
+            g.r[21] = v21;
+            g.r[22] = v22;
+            g.r[23] = v23;
+            g.r[24] = v24;
+            g.r[25] = v25;
+            g.r[26] = v26;
+            g.r[27] = v27;
+            g.r[28] = v28;
+            g.r[29] = v29;
+            g.r[30] = v30;
+            g.r[31] = v31;
+            g.acc = acc;
+            g.vi[1] = i1;
+            g.vi[5] = i5;
+            g.vi[8] = i8;
+            g.vi[9] = i9;
+            g.vi[10] = i10;
+            g.vi[11] = i11;
+            g.vi[12] = i12;
+            return true;
+        }
+
+        bool grassDraw(Ctx &ctx, Regs &g, uint32_t &random)
+        {
+            VU1State &s = ctx.s;
+            (void)s;
+            const V vf00 = g.r[0], zero = _mm_setzero_ps();
+            float I = g.i;
+            uint32_t R = random;
+            V v8 = g.r[8];
+            V v13 = g.r[13];
+            V v14 = g.r[14];
+            int32_t i1 = g.vi[1];
+            int32_t i4 = g.vi[4];
+            int32_t i5 = g.vi[5];
+            int32_t i6 = g.vi[6];
+            int32_t i7 = g.vi[7];
+            i4 = 928;
+            uint32_t turns = 0u;
+            do
+            {
+                if (++turns > 4096u)
+                    return false; // the counter never meets 0: the engine runs to its budget
+                i5 = ctx.ilw(993, 2);
+                v13 = mix<14>(v13, ctx.load(733));
+                i7 = 16384;                                                           // 0880
+                i6 = 32;
+                i7 = vi16(i7 + i7);
+                i6 = vi16(i7 | i6);
+                ctx.store(i5, v13, 14);
+                ctx.isw(i5, i6, 1);
+                i5 = vi16(i5 + 1);
+                v13 = ctx.load(i4);
+                v14 = ctx.load(i4 + 2);                                               // 08c0
+                v8 = ctx.load(i4 + 1);
+                i7 = 284;
+                i6 = vi16(i4 + 3);
+                g.i = I;
+                random = R;
+                g.r[8] = v8;
+                g.r[13] = v13;
+                g.r[14] = v14;
+                g.vi[1] = i1;
+                g.vi[4] = i4;
+                g.vi[5] = i5;
+                g.vi[6] = i6;
+                g.vi[7] = i7;
+                grassBlades(ctx, g, random);
+                I = g.i;
+                R = random;
+                v8 = g.r[8];
+                v13 = g.r[13];
+                v14 = g.r[14];
+                i1 = g.vi[1];
+                i4 = g.vi[4];
+                i5 = g.vi[5];
+                i6 = g.vi[6];
+                i7 = g.vi[7];
+                v13 = ctx.load(i6);
+                v14 = ctx.load(i6 + 2);
+                v8 = ctx.load(i6 + 1);
+                i7 = 289;
+                i4 = vi16(i6 + 3);                                                    // 0900
+                g.i = I;
+                random = R;
+                g.r[8] = v8;
+                g.r[13] = v13;
+                g.r[14] = v14;
+                g.vi[1] = i1;
+                g.vi[4] = i4;
+                g.vi[5] = i5;
+                g.vi[6] = i6;
+                g.vi[7] = i7;
+                grassBlades(ctx, g, random);
+                I = g.i;
+                R = random;
+                v8 = g.r[8];
+                v13 = g.r[13];
+                v14 = g.r[14];
+                i1 = g.vi[1];
+                i4 = g.vi[4];
+                i5 = g.vi[5];
+                i6 = g.vi[6];
+                i7 = g.vi[7];
+                v13 = ctx.load(i4);
+                v14 = ctx.load(i4 + 2);
+                v8 = ctx.load(i4 + 1);
+                i7 = 294;
+                i6 = vi16(i4 + 3);
+                g.i = I;
+                random = R;
+                g.r[8] = v8;
+                g.r[13] = v13;
+                g.r[14] = v14;
+                g.vi[1] = i1;
+                g.vi[4] = i4;
+                g.vi[5] = i5;
+                g.vi[6] = i6;
+                g.vi[7] = i7;
+                grassBlades(ctx, g, random);
+                I = g.i;
+                R = random;
+                v8 = g.r[8];
+                v13 = g.r[13];
+                v14 = g.r[14];
+                i1 = g.vi[1];
+                i4 = g.vi[4];
+                i5 = g.vi[5];
+                i6 = g.vi[6];
+                i7 = g.vi[7];
+                v13 = ctx.load(i6);
+                v14 = ctx.load(i6 + 2);
+                v8 = ctx.load(i6 + 1);                                                // 0940
+                i7 = 299;
+                i4 = vi16(i6 + 3);
+                g.i = I;
+                random = R;
+                g.r[8] = v8;
+                g.r[13] = v13;
+                g.r[14] = v14;
+                g.vi[1] = i1;
+                g.vi[4] = i4;
+                g.vi[5] = i5;
+                g.vi[6] = i6;
+                g.vi[7] = i7;
+                grassBlades(ctx, g, random);
+                I = g.i;
+                R = random;
+                v8 = g.r[8];
+                v13 = g.r[13];
+                v14 = g.r[14];
+                i1 = g.vi[1];
+                i4 = g.vi[4];
+                i5 = g.vi[5];
+                i6 = g.vi[6];
+                i7 = g.vi[7];
+                i1 = ctx.ilw(993, 2);
+                i6 = ctx.ilw(993, 3);
+                i5 = ctx.ilw(994, 1);
+                if (!ctx.kick(i1))
+                    return false;
+                ctx.isw(993, i6, 4);
+                i5 = vi16(i5 - 4);                                                    // 0980
+                ctx.isw(993, i1, 8);
+                ctx.isw(994, i5, 2);
+            } while (i5 != 0);
+            g.i = I;
+            random = R;
+            g.r[8] = v8;
+            g.r[13] = v13;
+            g.r[14] = v14;
+            g.vi[1] = i1;
+            g.vi[4] = i4;
+            g.vi[5] = i5;
+            g.vi[6] = i6;
+            g.vi[7] = i7;
+            return true;
+        }
+
+        bool grassPoints(Ctx &ctx, Regs &g, uint32_t &random)
+        {
+            VU1State &s = ctx.s;
+            (void)s;
+            const V vf00 = g.r[0], zero = _mm_setzero_ps();
+            float I = g.i;
+            uint32_t R = random;
+            V v1 = g.r[1];
+            V v2 = g.r[2];
+            V v3 = g.r[3];
+            V v4 = g.r[4];
+            V v5 = g.r[5];
+            V v6 = g.r[6];
+            V v7 = g.r[7];
+            V v8 = g.r[8];
+            V v9 = g.r[9];
+            V v10 = g.r[10];
+            V v11 = g.r[11];
+            V v12 = g.r[12];
+            V v13 = g.r[13];
+            V v14 = g.r[14];
+            V acc = g.acc;
+            int32_t i1 = g.vi[1];
+            int32_t i2 = g.vi[2];
+            int32_t i3 = g.vi[3];
+            int32_t i4 = g.vi[4];
+            int32_t i5 = g.vi[5];
+            float q0398 = 0.0f, q0410 = 0.0f, q0480 = 0.0f, q04f8 = 0.0f, q0578 = 0.0f, q05f0 = 0.0f, q0688 = 0.0f, q0708 = 0.0f;
+            uint32_t turns = 0u;
+            i1 = ctx.ilw(993, 0);
+            i2 = static_cast<int32_t>(s.itop & 0x3FFu);
+            ctx.isw(994, i2, 1);
+            ctx.isw(994, i1, 4);
+            do
+            {
+                i1 = ctx.ilw(994, 2);                                                 // 0180
+                v10 = mix<4>(v10, ctx.load(734));
+                I = floatBits(0x3a000000u);
+                i2 = 2047;
+                v5 = ctx.load(i1);
+                v6 = ctx.load(i1 + 1);
+                v7 = ctx.load(i1 + 3);
+                v11 = ctx.load(i1 + 2);
+                v9 = ctx.load(i1 + 5);                                                // 01c0
+                i3 = vi16(i1 + 6);
+                v8 = ctx.load(i1 + 4);
+                ctx.isw(994, i3, 4);
+                v10 = mix<1>(v10, fmac<AR_ADD>(vf00, bc(v7, 3), zero, 1));
+                R = laneBits(v9, 0) & 0x7FFFFFu;
+                i1 = vi16(static_cast<int32_t>(laneBits(v6, 3)));
+                v6 = mix<8>(v6, itof(v6, 0));
+                ctx.store(995, v9, 15);
+                v7 = mix<8>(v7, itof(v9, 0));
+                i3 = vi16(static_cast<int32_t>(laneBits(v9, 3)));
+                v10 = mix<1>(v10, fmac<AR_MUL>(v10, bc(v10, 2), zero, 1));            // 0200
+                i4 = 2047;
+                v6 = mix<8>(v6, fmac<AR_MUL>(v6, _mm_set1_ps(I), zero, 8));
+                I = floatBits(0x3a000000u);
+                v9 = mix<2>(v9, fmac<AR_ADD>(vf00, bc(v5, 3), zero, 2));
+                i3 = vi16(i3 & i4);
+                v5 = mix<8>(v5, fmac<AR_MUL>(v7, _mm_set1_ps(I), zero, 8));
+                v10 = mix<2>(v10, _mm_castsi128_ps(_mm_set1_epi32(i3)));
+                I = floatBits(0x3b800000u);
+                v6 = mix<8>(v6, ftoi(v6, 0));
+                ctx.store(996, v10, 1);
+                ctx.store(996, v9, 2);
+                v5 = mix<8>(v5, ftoi(v5, 0));
+                i3 = vi16(static_cast<int32_t>(laneBits(v6, 3)));
+                i3 = vi16(i3 & i2);
+                i5 = vi16(static_cast<int32_t>(laneBits(v5, 3)));
+                i4 = vi16(i5 & i4);
+                v10 = mix<1>(v10, _mm_castsi128_ps(_mm_set1_epi32(i4)));
+                R = rng<6>(R);
+                v9 = mix<1>(v9, rngValue(R));
+                v10 = mix<3>(v10, itof(v10, 0));
+                R = rng<6>(R);
+                v9 = mix<2>(v9, rngValue(R));
+                i2 = vi16(i1 & i2);                                                   // 02c0
+                v11 = itof(v11, 0);
+                v9 = mix<8>(v9, _mm_castsi128_ps(_mm_set1_epi32(i3)));
+                v10 = mix<3>(v10, fmac<AR_MUL>(v10, _mm_set1_ps(I), zero, 3));
+                i1 = 16;
+                v12 = mix<3>(v12, fmac<AR_SUB>(v9, bc(vf00, 3), zero, 3));
+                i3 = 928;
+                for (;;)
+                {
+                    if (++turns > 8192u)
+                        return false;
+                    i4 = vi16(i1 - 8);
+                    R = rng<2>(R);
+                    if (i4 < 0) // no room for 8 points: draw what is there
+                    {
+                        i4 = 16;                                                              // 0300
+                        i4 = vi16(i4 - i1);
+                        R = rng<2>(R);
+                        if (i4 != 0)
+                        {
+                            i3 = 103;
+                            ctx.isw(994, i4, 2);
+                            g.i = I;
+                            random = R;
+                            g.r[1] = v1;
+                            g.r[2] = v2;
+                            g.r[3] = v3;
+                            g.r[4] = v4;
+                            g.r[5] = v5;
+                            g.r[6] = v6;
+                            g.r[7] = v7;
+                            g.r[8] = v8;
+                            g.r[9] = v9;
+                            g.r[10] = v10;
+                            g.r[11] = v11;
+                            g.r[12] = v12;
+                            g.r[13] = v13;
+                            g.r[14] = v14;
+                            g.acc = acc;
+                            g.vi[1] = i1;
+                            g.vi[2] = i2;
+                            g.vi[3] = i3;
+                            g.vi[4] = i4;
+                            g.vi[5] = i5;
+                            if (!grassDraw(ctx, g, random))
+                                return false;
+                            I = g.i;
+                            R = random;
+                            v1 = g.r[1];
+                            v2 = g.r[2];
+                            v3 = g.r[3];
+                            v4 = g.r[4];
+                            v5 = g.r[5];
+                            v6 = g.r[6];
+                            v7 = g.r[7];
+                            v8 = g.r[8];
+                            v9 = g.r[9];
+                            v10 = g.r[10];
+                            v11 = g.r[11];
+                            v12 = g.r[12];
+                            v13 = g.r[13];
+                            v14 = g.r[14];
+                            acc = g.acc;
+                            i1 = g.vi[1];
+                            i2 = g.vi[2];
+                            i3 = g.vi[3];
+                            i4 = g.vi[4];
+                            i5 = g.vi[5];
+                            q0398 = 0.0f, q0410 = 0.0f, q0480 = 0.0f, q04f8 = 0.0f, q0578 = 0.0f, q05f0 = 0.0f, q0688 = 0.0f, q0708 = 0.0f;
+                        }
+                        i1 = 16;
+                        i3 = 928;                                                             // 0340
+                    }
+                    v9 = mix<3>(v9, fmac<AR_ADD>(vf00, v12, zero, 3));
+                    v9 = mix<4>(v9, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+                    v12 = mix<1>(v12, fmac<AR_MUL>(v10, v12, zero, 1));
+                    R = rng<6>(R);
+                    v3 = mix<8>(v3, vmax(v9, v9));
+                    v2 = mix<1>(v2, rngValue(R));
+                    v13 = mix<8>(v13, vmax(v11, v11));
+                    v1 = mix<4>(v1, fmac<AR_SUB>(v9, bc(v9, 0), zero, 4));                // 0380
+                    v12 = mix<1>(v12, fmac<AR_ADD>(v12, bc(v10, 1), zero, 1));
+                    v12 = mix<4>(v12, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+                    v1 = mix<8>(v1, vmax(v9, v9));
+                    q0398 = vsqrt(lane(v9, 1));
+                    v9 = mix<4>(v9, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+                    R = rng<6>(R);
+                    v12 = mix<1>(v12, vmin(v12, bc(vf00, 3)));
+                    v2 = mix<2>(v2, rngValue(R));
+                    v2 = mix<8>(v2, vmax(v11, v11));
+                    v12 = mix<8>(v12, vmax(v11, v11));
+                    v2 = mix<4>(v2, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));            // 03c0
+                    v3 = mix<3>(v3, fmac<AR_SUB>(v2, bc(vf00, 3), zero, 3));
+                    v2 = mix<2>(v2, fmac<AR_ADD>(vf00, _mm_set1_ps(q0398), zero, 2));
+                    R = rng<6>(R);
+                    v4 = mix<7>(v4, fmac<AR_MUL>(v11, bc(v12, 0), zero, 7));
+                    v1 = mix<1>(v1, rngValue(R));
+                    v10 = mix<4>(v10, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+                    v12 = mix<3>(v12, fmac<AR_ADD>(vf00, v3, zero, 3));
+                    v5 = mix<8>(v5, fmac<AR_SUB>(vf00, bc(v2, 1), zero, 8));
+                    v4 = mix<8>(v4, vmax(v11, v11));
+                    v3 = mix<1>(v3, fmac<AR_MUL>(v10, v3, zero, 1));                      // 0400
+                    R = rng<6>(R);
+                    v9 = mix<2>(v9, fmac<AR_MUL>(v2, bc(v9, 0), zero, 2));
+                    v1 = mix<2>(v1, rngValue(R));
+                    v9 = mix<1>(v9, fmac<AR_ADD>(vf00, bc(v5, 3), zero, 1));
+                    q0410 = vsqrt(lane(v12, 1));
+                    v3 = mix<4>(v3, fmac<AR_MUL>(v1, bc(v2, 1), zero, 4));
+                    v1 = mix<4>(v1, fmac<AR_SUB>(v2, bc(v12, 0), zero, 4));
+                    v2 = mix<3>(v2, fmac<AR_SUB>(v1, bc(vf00, 3), zero, 3));
+                    acc = mix<7>(acc, fmac<AR_MUL>(v5, bc(v9, 0), zero, 7));
+                    v1 = mix<1>(v1, fmac<AR_ADD>(v3, bc(v10, 1), zero, 1));
+                    R = rng<6>(R);                                                        // 0440
+                    acc = mix<7>(acc, fmac<AR_MADD>(v6, bc(v9, 1), acc, 7));
+                    v9 = mix<1>(v9, rngValue(R));
+                    v3 = mix<2>(v3, fmac<AR_ADD>(vf00, _mm_set1_ps(q0410), zero, 2));
+                    v14 = mix<7>(v14, fmac<AR_MADD>(v7, bc(v3, 2), acc, 7));
+                    v13 = mix<1>(v13, vmin(v1, bc(vf00, 3)));
+                    v1 = mix<3>(v1, fmac<AR_ADD>(vf00, v2, zero, 3));
+                    v5 = mix<8>(v5, fmac<AR_SUB>(vf00, bc(v3, 1), zero, 8));
+                    R = rng<6>(R);
+                    v3 = mix<1>(v3, fmac<AR_MUL>(v10, v2, zero, 1));
+                    v9 = mix<2>(v9, rngValue(R));
+                    v12 = mix<2>(v12, fmac<AR_MUL>(v3, bc(v12, 0), zero, 2));
+                    v13 = mix<7>(v13, fmac<AR_MUL>(v11, bc(v13, 0), zero, 7));            // 0480
+                    q0480 = vsqrt(lane(v1, 1));
+                    v12 = mix<1>(v12, fmac<AR_ADD>(vf00, bc(v5, 3), zero, 1));
+                    v1 = mix<4>(v1, fmac<AR_MUL>(v1, bc(v3, 1), zero, 4));
+                    v2 = mix<3>(v2, fmac<AR_SUB>(v9, bc(vf00, 3), zero, 3));
+                    v9 = mix<1>(v9, fmac<AR_ADD>(v3, bc(v10, 1), zero, 1));
+                    acc = mix<7>(acc, fmac<AR_MUL>(v5, bc(v12, 0), zero, 7));
+                    ctx.store(i3 + 5, v13, 15);
+                    R = rng<6>(R);
+                    acc = mix<7>(acc, fmac<AR_MADD>(v6, bc(v12, 1), acc, 7));
+                    v12 = mix<1>(v12, rngValue(R));
+                    v3 = mix<7>(v3, fmac<AR_MADD>(v7, bc(v1, 2), acc, 7));
+                    v13 = mix<2>(v13, fmac<AR_ADD>(vf00, _mm_set1_ps(q0480), zero, 2));   // 04c0
+                    v12 = mix<4>(v12, fmac<AR_SUB>(v12, bc(v1, 0), zero, 4));
+                    v13 = mix<1>(v13, vmin(v9, bc(vf00, 3)));
+                    v9 = mix<3>(v9, fmac<AR_ADD>(vf00, v2, zero, 3));
+                    v5 = mix<8>(v5, fmac<AR_SUB>(vf00, bc(v13, 1), zero, 8));
+                    ctx.store(i3 + 3, v3, 15);
+                    R = rng<6>(R);
+                    v3 = mix<1>(v3, fmac<AR_MUL>(v10, v2, zero, 1));
+                    v12 = mix<2>(v12, rngValue(R));
+                    v1 = mix<2>(v1, fmac<AR_MUL>(v13, bc(v1, 0), zero, 2));
+                    ctx.store(i3 + 2, v4, 15);
+                    v2 = mix<7>(v2, fmac<AR_MUL>(v11, bc(v13, 0), zero, 7));
+                    q04f8 = vsqrt(lane(v9, 1));
+                    v1 = mix<1>(v1, fmac<AR_ADD>(vf00, bc(v5, 3), zero, 1));              // 0500
+                    v12 = mix<4>(v12, fmac<AR_MUL>(v12, bc(v13, 1), zero, 4));
+                    v12 = mix<3>(v12, fmac<AR_SUB>(v12, bc(vf00, 3), zero, 3));
+                    v4 = mix<1>(v4, fmac<AR_ADD>(v3, bc(v10, 1), zero, 1));
+                    acc = mix<7>(acc, fmac<AR_MUL>(v5, bc(v1, 0), zero, 7));
+                    ctx.store(i3 + 8, v2, 15);
+                    acc = mix<7>(acc, fmac<AR_MADD>(v6, bc(v1, 1), acc, 7));
+                    R = rng<6>(R);
+                    v1 = mix<7>(v1, fmac<AR_MADD>(v7, bc(v12, 2), acc, 7));
+                    v2 = mix<1>(v2, rngValue(R));
+                    v3 = mix<2>(v3, fmac<AR_ADD>(vf00, _mm_set1_ps(q04f8), zero, 2));
+                    v9 = mix<4>(v9, fmac<AR_SUB>(v9, bc(v9, 0), zero, 4));                // 0540
+                    v3 = mix<1>(v3, vmin(v4, bc(vf00, 3)));
+                    v4 = mix<3>(v4, fmac<AR_ADD>(vf00, v12, zero, 3));
+                    v5 = mix<8>(v5, fmac<AR_SUB>(vf00, bc(v3, 1), zero, 8));
+                    ctx.store(i3 + 6, v1, 15);
+                    v1 = mix<1>(v1, fmac<AR_MUL>(v10, v12, zero, 1));
+                    R = rng<6>(R);
+                    v9 = mix<2>(v9, fmac<AR_MUL>(v3, bc(v9, 0), zero, 2));
+                    v2 = mix<2>(v2, rngValue(R));
+                    v12 = mix<7>(v12, fmac<AR_MUL>(v11, bc(v3, 0), zero, 7));
+                    ctx.store(i3 + 13, v8, 15);
+                    v9 = mix<1>(v9, fmac<AR_ADD>(vf00, bc(v5, 3), zero, 1));
+                    q0578 = vsqrt(lane(v4, 1));
+                    v9 = mix<4>(v9, fmac<AR_MUL>(v9, bc(v3, 1), zero, 4));                // 0580
+                    v2 = mix<3>(v2, fmac<AR_SUB>(v2, bc(vf00, 3), zero, 3));
+                    v3 = mix<8>(v3, vmax(v9, v9));
+                    acc = mix<7>(acc, fmac<AR_MUL>(v5, bc(v9, 0), zero, 7));
+                    ctx.store(i3 + 11, v12, 15);
+                    acc = mix<7>(acc, fmac<AR_MADD>(v6, bc(v9, 1), acc, 7));
+                    v3 = mix<7>(v3, fmac<AR_MADD>(v7, bc(v9, 2), acc, 7));
+                    R = rng<6>(R);
+                    v1 = mix<1>(v1, fmac<AR_ADD>(v1, bc(v10, 1), zero, 1));
+                    v12 = mix<1>(v12, rngValue(R));
+                    v4 = mix<2>(v4, fmac<AR_ADD>(vf00, _mm_set1_ps(q0578), zero, 2));
+                    v9 = mix<4>(v9, fmac<AR_SUB>(v10, bc(v4, 0), zero, 4));               // 05c0
+                    v9 = mix<3>(v9, fmac<AR_ADD>(vf00, v2, zero, 3));
+                    v1 = mix<1>(v1, vmin(v1, bc(vf00, 3)));
+                    ctx.store(i3 + 9, v3, 15);
+                    v5 = mix<8>(v5, fmac<AR_SUB>(vf00, bc(v4, 1), zero, 8));
+                    v9 = mix<4>(v9, fmac<AR_MUL>(v9, bc(v4, 1), zero, 4));
+                    R = rng<6>(R);
+                    v3 = mix<8>(v3, vmax(v9, v9));
+                    v12 = mix<2>(v12, rngValue(R));
+                    v1 = mix<7>(v1, fmac<AR_MUL>(v11, bc(v1, 0), zero, 7));
+                    q05f0 = vsqrt(lane(v9, 1));
+                    v3 = mix<1>(v3, fmac<AR_ADD>(vf00, bc(v5, 3), zero, 1));
+                    i2 = vi16(i2 - 8);
+                    v9 = mix<2>(v9, fmac<AR_MUL>(v4, bc(v4, 0), zero, 2));                // 0600
+                    i1 = vi16(i1 - 8);
+                    v4 = mix<1>(v4, fmac<AR_MUL>(v10, v2, zero, 1));
+                    v12 = mix<8>(v12, v9);
+                    v2 = mix<3>(v2, fmac<AR_SUB>(v12, bc(vf00, 3), zero, 3));
+                    v1 = mix<8>(v1, v11);
+                    acc = mix<7>(acc, fmac<AR_MUL>(v5, bc(v3, 0), zero, 7));
+                    acc = mix<7>(acc, fmac<AR_MADD>(v6, bc(v9, 1), acc, 7));
+                    v9 = mix<2>(v9, fmac<AR_ADD>(vf00, _mm_set1_ps(q05f0), zero, 2));
+                    v3 = mix<7>(v3, fmac<AR_MADD>(v7, bc(v9, 2), acc, 7));
+                    ctx.store(i3 + 14, v1, 15);
+                    v9 = mix<4>(v9, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+                    v1 = mix<8>(v1, v11);
+                    v12 = mix<1>(v12, fmac<AR_ADD>(v4, bc(v10, 1), zero, 1));             // 0640
+                    v5 = mix<8>(v5, fmac<AR_SUB>(vf00, bc(v9, 1), zero, 8));
+                    v4 = mix<3>(v4, fmac<AR_ADD>(vf00, v2, zero, 3));
+                    ctx.store(i3 + 12, v3, 15);
+                    R = rng<6>(R);
+                    v9 = mix<4>(v9, fmac<AR_SUB>(v9, bc(v9, 0), zero, 4));
+                    v3 = mix<1>(v3, rngValue(R));
+                    v1 = mix<1>(v1, vmin(v12, bc(vf00, 3)));
+                    v12 = mix<1>(v12, fmac<AR_ADD>(vf00, bc(v5, 3), zero, 1));
+                    v12 = mix<2>(v12, fmac<AR_MUL>(v9, bc(v9, 0), zero, 2));
+                    v9 = mix<4>(v9, fmac<AR_MUL>(v9, bc(v9, 1), zero, 4));
+                    v1 = mix<7>(v1, fmac<AR_MUL>(v11, bc(v1, 0), zero, 7));               // 0680
+                    acc = mix<7>(acc, fmac<AR_MUL>(v5, bc(v12, 0), zero, 7));
+                    q0688 = vsqrt(lane(v4, 1));
+                    R = rng<6>(R);
+                    acc = mix<7>(acc, fmac<AR_MADD>(v6, bc(v12, 1), acc, 7));
+                    v3 = mix<2>(v3, rngValue(R));
+                    v12 = mix<7>(v12, fmac<AR_MADD>(v7, bc(v9, 2), acc, 7));
+                    v14 = mix<8>(v14, vmax(v9, v9));
+                    ctx.store(i3 + 17, v1, 15);
+                    v9 = mix<1>(v9, fmac<AR_MUL>(v10, v2, zero, 1));
+                    v9 = mix<4>(v9, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+                    v1 = mix<3>(v1, fmac<AR_SUB>(v3, bc(vf00, 3), zero, 3));
+                    ctx.store(i3 + 15, v12, 15);
+                    v12 = mix<2>(v12, fmac<AR_ADD>(vf00, _mm_set1_ps(q0688), zero, 2));   // 06c0
+                    v2 = mix<1>(v2, fmac<AR_ADD>(v9, bc(v10, 1), zero, 1));
+                    R = rng<6>(R);
+                    v9 = mix<4>(v9, fmac<AR_SUB>(v9, bc(v4, 0), zero, 4));
+                    v12 = mix<1>(v12, rngValue(R));
+                    v9 = mix<3>(v9, fmac<AR_ADD>(vf00, v1, zero, 3));
+                    v5 = mix<8>(v5, fmac<AR_SUB>(vf00, bc(v12, 1), zero, 8));
+                    v1 = mix<2>(v1, fmac<AR_MUL>(v12, bc(v4, 0), zero, 2));
+                    v9 = mix<4>(v9, fmac<AR_MUL>(v9, bc(v12, 1), zero, 4));
+                    v4 = mix<1>(v4, vmin(v2, bc(vf00, 3)));
+                    R = rng<6>(R);                                                        // 0700
+                    v3 = mix<1>(v3, fmac<AR_ADD>(vf00, bc(v5, 3), zero, 1));
+                    v12 = mix<2>(v12, rngValue(R));
+                    v1 = mix<8>(v1, vmax(v9, v9));
+                    q0708 = vsqrt(lane(v9, 1));
+                    v2 = mix<1>(v2, fmac<AR_MUL>(v10, v1, zero, 1));
+                    v4 = mix<8>(v4, v11);
+                    v4 = mix<7>(v4, fmac<AR_MUL>(v11, bc(v4, 0), zero, 7));
+                    acc = mix<7>(acc, fmac<AR_MUL>(v5, bc(v3, 0), zero, 7));
+                    acc = mix<7>(acc, fmac<AR_MADD>(v6, bc(v1, 1), acc, 7));
+                    v1 = mix<7>(v1, fmac<AR_MADD>(v7, bc(v9, 2), acc, 7));
+                    ctx.store(i3 + 20, v4, 15);
+                    v4 = mix<1>(v4, fmac<AR_ADD>(v2, bc(v10, 1), zero, 1));
+                    v9 = mix<2>(v9, fmac<AR_ADD>(vf00, _mm_set1_ps(q0708), zero, 2));     // 0740
+                    v9 = mix<4>(v9, fmac<AR_ADD>(vf00, bc(vf00, 3), zero, 4));
+                    ctx.store(i3, v14, 15);
+                    ctx.store(i3 + 18, v1, 15);
+                    v1 = mix<1>(v1, vmin(v4, bc(vf00, 3)));
+                    v5 = mix<8>(v5, fmac<AR_SUB>(vf00, bc(v9, 1), zero, 8));
+                    ctx.store(i3 + 10, v8, 15);
+                    v9 = mix<4>(v9, fmac<AR_SUB>(v9, bc(v9, 0), zero, 4));
+                    v1 = mix<8>(v1, v11);
+                    v1 = mix<7>(v1, fmac<AR_MUL>(v11, bc(v1, 0), zero, 7));
+                    ctx.store(i3 + 16, v8, 15);
+                    v4 = mix<1>(v4, fmac<AR_ADD>(vf00, bc(v5, 3), zero, 1));
+                    ctx.store(i3 + 19, v8, 15);
+                    v4 = mix<2>(v4, fmac<AR_MUL>(v9, bc(v9, 0), zero, 2));
+                    ctx.store(i3 + 22, v8, 15);
+                    v9 = mix<4>(v9, fmac<AR_MUL>(v9, bc(v9, 1), zero, 4));                // 0780
+                    ctx.store(i3 + 7, v8, 15);
+                    ctx.store(i3 + 23, v1, 15);
+                    v1 = mix<8>(v1, vmax(v9, v9));
+                    acc = mix<7>(acc, fmac<AR_MUL>(v5, bc(v4, 0), zero, 7));
+                    ctx.store(i3 + 4, v8, 15);
+                    acc = mix<7>(acc, fmac<AR_MADD>(v6, bc(v4, 1), acc, 7));
+                    ctx.store(i3 + 1, v8, 15);
+                    v1 = mix<7>(v1, fmac<AR_MADD>(v7, bc(v9, 2), acc, 7));
+                    i3 = vi16(i3 + 24);
+                    v12 = mix<3>(v12, fmac<AR_SUB>(v12, bc(vf00, 3), zero, 3));
+                    ctx.store(i3 - 3, v1, 15);
+                    g.q = q0708;
+                    ctx.cycles += 156u;
+                    if (i2 == 0)
+                    break;
+                }
+                i2 = 16;
+                i1 = vi16(i2 - i1);                                                   // 07c0
+                R = rng<2>(R);
+                if (i1 != 0)
+                {
+                    i3 = 254;
+                    ctx.isw(994, i1, 2);
+                    g.i = I;
+                    random = R;
+                    g.r[1] = v1;
+                    g.r[2] = v2;
+                    g.r[3] = v3;
+                    g.r[4] = v4;
+                    g.r[5] = v5;
+                    g.r[6] = v6;
+                    g.r[7] = v7;
+                    g.r[8] = v8;
+                    g.r[9] = v9;
+                    g.r[10] = v10;
+                    g.r[11] = v11;
+                    g.r[12] = v12;
+                    g.r[13] = v13;
+                    g.r[14] = v14;
+                    g.acc = acc;
+                    g.vi[1] = i1;
+                    g.vi[2] = i2;
+                    g.vi[3] = i3;
+                    g.vi[4] = i4;
+                    g.vi[5] = i5;
+                    if (!grassDraw(ctx, g, random))
+                        return false;
+                    I = g.i;
+                    R = random;
+                    v1 = g.r[1];
+                    v2 = g.r[2];
+                    v3 = g.r[3];
+                    v4 = g.r[4];
+                    v5 = g.r[5];
+                    v6 = g.r[6];
+                    v7 = g.r[7];
+                    v8 = g.r[8];
+                    v9 = g.r[9];
+                    v10 = g.r[10];
+                    v11 = g.r[11];
+                    v12 = g.r[12];
+                    v13 = g.r[13];
+                    v14 = g.r[14];
+                    acc = g.acc;
+                    i1 = g.vi[1];
+                    i2 = g.vi[2];
+                    i3 = g.vi[3];
+                    i4 = g.vi[4];
+                    i5 = g.vi[5];
+                    q0398 = 0.0f, q0410 = 0.0f, q0480 = 0.0f, q04f8 = 0.0f, q0578 = 0.0f, q05f0 = 0.0f, q0688 = 0.0f, q0708 = 0.0f;
+                }
+                i1 = ctx.ilw(994, 0);
+                i1 = vi16(i1 - 1);
+                ctx.isw(994, i1, 1);                                                  // 0800
+                ctx.cycles += 70u;
+            } while (i1 != 0);
+            i2 = ctx.ilw(993, 0);
+            i1 = ctx.ilw(993, 1);
+            i3 = i2;
+            i2 = i1;
+            i1 = i3;
+            ctx.isw(993, i2, 1);                                                  // 0840
+            ctx.isw(993, i1, 2);
+            g.i = I;
+            random = R;
+            g.r[1] = v1;
+            g.r[2] = v2;
+            g.r[3] = v3;
+            g.r[4] = v4;
+            g.r[5] = v5;
+            g.r[6] = v6;
+            g.r[7] = v7;
+            g.r[8] = v8;
+            g.r[9] = v9;
+            g.r[10] = v10;
+            g.r[11] = v11;
+            g.r[12] = v12;
+            g.r[13] = v13;
+            g.r[14] = v14;
+            g.acc = acc;
+            g.vi[1] = i1;
+            g.vi[2] = i2;
+            g.vi[3] = i3;
+            g.vi[4] = i4;
+            g.vi[5] = i5;
+            return true;
+        }
+
+        bool grassInit(Ctx &ctx, Regs &g, uint32_t &random)
+        {
+            VU1State &s = ctx.s;
+            (void)s;
+            const V vf00 = g.r[0], zero = _mm_setzero_ps();
+            float I = g.i;
+            uint32_t R = random;
+            V v1 = g.r[1];
+            V v2 = g.r[2];
+            V v3 = g.r[3];
+            V v4 = g.r[4];
+            V v5 = g.r[5];
+            V v6 = g.r[6];
+            V v7 = g.r[7];
+            V v8 = g.r[8];
+            V v24 = g.r[24];
+            V v26 = g.r[26];
+            V v29 = g.r[29];
+            V v30 = g.r[30];
+            V v31 = g.r[31];
+            int32_t i1 = g.vi[1];
+            int32_t i2 = g.vi[2];
+            int32_t i3 = g.vi[3];
+            v1 = mix<4>(v1, fmac<AR_SUB>(v1, v1, zero, 4));                       // 0000
+            v4 = mix<4>(v4, _mm_shuffle_ps(vf00, vf00, _MM_SHUFFLE(0, 3, 2, 1)));
+            v2 = mix<4>(v2, fmac<AR_SUB>(v2, v2, zero, 4));
+            v3 = mix<4>(v3, fmac<AR_SUB>(v3, v3, zero, 4));
+            I = floatBits(0x3f000000u);
+            v8 = mix<8>(v8, fmac<AR_MUL>(vf00, _mm_set1_ps(I), zero, 8));
+            v1 = mix<11>(v1, ctx.load(1008));
+            v2 = mix<11>(v2, ctx.load(1009));
+            v3 = mix<11>(v3, ctx.load(1010));
+            v4 = mix<11>(v4, ctx.load(1011));
+            v5 = mix<8>(v5, fmac<AR_MUL>(v8, v1, zero, 8));
+            v30 = mix<7>(v30, ctx.load(1016));
+            v6 = mix<8>(v6, fmac<AR_MUL>(v8, v2, zero, 8));                       // 0040
+            v31 = mix<3>(v31, ctx.load(1017));
+            v7 = mix<8>(v7, fmac<AR_MUL>(v8, v3, zero, 8));
+            v8 = mix<8>(v8, fmac<AR_MUL>(v8, v4, zero, 8));
+            v29 = mix<7>(v29, ctx.load(1015));
+            v1 = mix<3>(v1, fmac<AR_SUB>(v1, bc(v5, 3), zero, 3));
+            v2 = mix<3>(v2, fmac<AR_SUB>(v2, bc(v6, 3), zero, 3));
+            v3 = mix<3>(v3, fmac<AR_SUB>(v3, bc(v7, 3), zero, 3));
+            v26 = ctx.load(1021);
+            v4 = mix<3>(v4, fmac<AR_SUB>(v4, bc(v8, 3), zero, 3));
+            v24 = mix<6>(v24, ctx.load(1022));
+            v30 = mix<3>(v30, fmac<AR_ADD>(v30, v31, zero, 3));
+            v26 = mix<1>(v26, _mm_shuffle_ps(v26, v26, _MM_SHUFFLE(0, 3, 2, 1)));
+            v1 = mix<3>(v1, fmac<AR_MUL>(v1, v29, zero, 3));                      // 0080
+            v24 = mix<1>(v24, _mm_shuffle_ps(v26, v26, _MM_SHUFFLE(0, 3, 2, 1)));
+            v2 = mix<3>(v2, fmac<AR_MUL>(v2, v29, zero, 3));
+            v3 = mix<3>(v3, fmac<AR_MUL>(v3, v29, zero, 3));
+            v4 = mix<7>(v4, fmac<AR_MUL>(v4, v29, zero, 7));
+            ctx.store(1021, v26, 15);
+            ctx.store(1022, v24, 15);
+            ctx.store(1017, v30, 15);
+            i3 = static_cast<int32_t>(s.top & 0x3FFu);
+            i2 = 144;                                                             // 00c0
+            i1 = 433;
+            ctx.store(1011, v4, 15);
+            v4 = mix<12>(v4, ctx.load(1014));
+            v4 = mix<1>(v4, vmax(vf00, vf00));
+            I = floatBits(0x437f0000u);
+            v4 = mix<2>(v4, fmac<AR_ADD>(vf00, _mm_set1_ps(I), zero, 2));
+            ctx.store(1008, v1, 15);
+            ctx.store(1009, v2, 15);
+            ctx.store(1010, v3, 15);
+            ctx.isw(993, i3, 1);                                                  // 0100
+            v4 = _mm_shuffle_ps(v4, v4, _MM_SHUFFLE(0, 3, 2, 1));
+            i3 = 72;
+            ctx.isw(993, i1, 8);
+            i1 = ctx.ilw(735, 3);
+            v4 = _mm_shuffle_ps(v4, v4, _MM_SHUFFLE(0, 3, 2, 1));
+            ctx.isw(993, i3, 2);
+            ctx.isw(993, i2, 4);
+            ctx.store(992, v4, 15);
+            if (i1 != 0)
+            {
+                i1 = 44;
+                ctx.isw(735, 0, 8);
+                g.i = I;
+                random = R;
+                g.r[1] = v1;
+                g.r[2] = v2;
+                g.r[3] = v3;
+                g.r[4] = v4;
+                g.r[5] = v5;
+                g.r[6] = v6;
+                g.r[7] = v7;
+                g.r[8] = v8;
+                g.r[24] = v24;
+                g.r[26] = v26;
+                g.r[29] = v29;
+                g.r[30] = v30;
+                g.r[31] = v31;
+                g.vi[1] = i1;
+                g.vi[2] = i2;
+                g.vi[3] = i3;
+                grassTemplates(ctx, g, random);
+                I = g.i;
+                R = random;
+                v1 = g.r[1];
+                v2 = g.r[2];
+                v3 = g.r[3];
+                v4 = g.r[4];
+                v5 = g.r[5];
+                v6 = g.r[6];
+                v7 = g.r[7];
+                v8 = g.r[8];
+                v24 = g.r[24];
+                v26 = g.r[26];
+                v29 = g.r[29];
+                v30 = g.r[30];
+                v31 = g.r[31];
+                i1 = g.vi[1];
+                i2 = g.vi[2];
+                i3 = g.vi[3];
+            }
+            ctx.cycles += 49u;
+            g.i = I;
+            random = R;
+            g.r[1] = v1;
+            g.r[2] = v2;
+            g.r[3] = v3;
+            g.r[4] = v4;
+            g.r[5] = v5;
+            g.r[6] = v6;
+            g.r[7] = v7;
+            g.r[8] = v8;
+            g.r[24] = v24;
+            g.r[26] = v26;
+            g.r[29] = v29;
+            g.r[30] = v30;
+            g.r[31] = v31;
+            g.vi[1] = i1;
+            g.vi[2] = i2;
+            g.vi[3] = i3;
+            return true;
+        }
+    }
+
+    Result runGrass(Ctx &ctx, uint32_t entryPc, bool mscal)
+    {
+        (void)mscal;
+        static const bool off = std::getenv("PS2X_HLE_GRASS_OFF") != nullptr;
+        if (off || (entryPc != 0u && entryPc != 0x858u))
+            return Result::Decline;
+        VU1State &s = ctx.s;
+        thread_local Regs g;
+        for (uint32_t i = 0; i < 32u; ++i)
+            g.r[i] = ld(s.vf[i]);
+        g.r[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        g.acc = ld(s.acc);
+        g.q = s.q;
+        g.i = s.i;
+        for (uint32_t i = 0; i < 16u; ++i)
+            g.vi[i] = s.vi[i];
+        uint32_t random = s.r & 0x7FFFFFu;
+        if ((entryPc == 0u && !grassInit(ctx, g, random)) || !grassPoints(ctx, g, random))
+            return Result::Rollback;
+        for (uint32_t i = 1; i < 32u; ++i)
+            st(s.vf[i], g.r[i]);
+        st(s.acc, g.acc);
+        s.q = g.q;
+        s.i = g.i;
+        s.r = 0x3F800000u | random;
+        for (uint32_t i = 1; i < 16u; ++i)
+            s.vi[i] = vi16(g.vi[i]);
+        s.pc = 0x858u;
+        return Result::Done;
+    }
 }
 }

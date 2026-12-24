@@ -61,6 +61,9 @@ namespace hle
             {"lit", 0x29e0u, 0x83dec4adf9ea31d1ull, {0x0000u, 0x29d0u, ~0u, ~0u}, &runLitPlain},
             // Points to rotated quads (GTA SA gameplay, 2D-projected sprites). pc 0: MSCAL, 0x3c8: MSCNT.
             {"sprites", 0x3d8u, 0x46007d73c954ff2eull, {0x0000u, 0x03c8u, ~0u, ~0u}, &runSprites},
+            // Grass (GTA SA gameplay: random blades on ground triangles). Several variants share [0, 0x1240). pc 0: MSCAL,
+            // 0x858: MSCNT.
+            {"grass", 0x1240u, 0x3026291a39b85b8aull, {0x0000u, 0x0858u, ~0u, ~0u}, &runGrass},
         };
 
         struct CacheEntry
@@ -204,7 +207,7 @@ namespace hle
             if (!entryOk)
                 continue;
 
-            thread_local std::vector<uint8_t> kicks;
+            thread_local KickBuffer kicks;
             thread_local std::vector<uint8_t> dataBackup;
             kicks.clear();
             const VU1State saved = state;

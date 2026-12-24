@@ -86,6 +86,9 @@ namespace ps2vif1async
     // order, one batch per job. Elsewhere returns false and the caller processes the packet itself.
     bool forwardGifPacket(const std::function<void(const uint8_t *, uint32_t)> *processFn, uint8_t path,
                           std::vector<uint8_t> &&data);
+    // The same for a packet that is copied (PATH1, PATH2: many and small). No allocation.
+    bool forwardGifBytes(const std::function<void(const uint8_t *, uint32_t)> *processFn, uint8_t path,
+                         const uint8_t *data, uint32_t sizeBytes);
     // True when the owner has queued or running jobs.
     bool busy(const void *owner);
     // True on any VIF1 async worker thread.

@@ -32,6 +32,12 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
     if (!data || sizeBytes < 16 || !m_processFn)
         return;
 
+    // On the VIF1/VU1 stage (PS2X_VU1_ASYNC=2) a PATH1/PATH2 packet with nothing queued before it goes straight into the
+    // GS stage's batch: the next drain(), which follows at once, would put it there, by way of a buffer of its own.
+    if (pathId != GifPathId::Path3 && m_queue.empty() && !ps2gif::legacyArbiter() &&
+        ps2vif1async::forwardGifBytes(&m_processFn, static_cast<uint8_t>(pathId), data, sizeBytes))
+        return;
+
     GifArbiterPacket pkt;
     pkt.pathId = pathId;
     pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
@@ -43,7 +49,7 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
 
 void GifArbiter::drain()
 {
-    if (!m_processFn)
+    if (!m_processFn || m_queue.empty())
         return;
 
     // Packets reach this queue in the order the GIF grants them: PS2Memory holds PATH3 packets back while

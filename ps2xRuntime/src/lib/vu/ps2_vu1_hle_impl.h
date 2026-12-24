@@ -12,7 +12,10 @@
 #include "ps2_vu1_fast_impl.h"
 #include "ps2_vu1_hle.h"
 
+#include <algorithm>
 #include <cfenv>
+#include <cstring>
+#include <memory>
 
 namespace ps2vu
 {
@@ -36,12 +39,41 @@ namespace hle
         uint32_t extraSticky = 0;
     };
 
+    // PATH1 packets of one run, [u32 size][bytes]... Not cleared when it grows.
+    class KickBuffer
+    {
+    public:
+        // Room for `bytes` more; returns where they go.
+        uint8_t *add(size_t bytes)
+        {
+            const size_t start = m_size;
+            m_size += bytes;
+            if (m_size > m_capacity)
+            {
+                const size_t grown = m_size + m_size / 2u + 65536u;
+                std::unique_ptr<uint8_t[]> larger(new uint8_t[grown]);
+                if (start != 0u)
+                    std::memcpy(larger.get(), m_bytes.get(), start);
+                m_bytes = std::move(larger);
+                m_capacity = grown;
+            }
+            return m_bytes.get() + start;
+        }
+        void clear() { m_size = 0u; }
+        size_t size() const { return m_size; }
+        const uint8_t *data() const { return m_bytes.get(); }
+
+    private:
+        std::unique_ptr<uint8_t[]> m_bytes;
+        size_t m_size = 0u, m_capacity = 0u;
+    };
+
     struct Ctx
     {
         VU1State &s;
         uint8_t *data;
         uint32_t dataSize;
-        std::vector<uint8_t> &kicks; // PATH1 packets, [u32 size][bytes]..., submitted when the run succeeds
+        KickBuffer &kicks; // PATH1 packets, submitted when the run succeeds
         uint64_t cycles = 0;          // estimate
         uint32_t stickyOr = 0;        // status sticky bits (Z S U O) accumulated by flag-tracked FMACs
         bool bulk = false;            // the loops of ps2_vu1_hle_bulk.h may be used
@@ -85,17 +117,15 @@ namespace hle
         // next run). False on a packet the engines would stop on (tag past the 64 KiB kick buffer).
         bool kick(int32_t qword)
         {
+            // dataSize is a multiple of 16 (tryRun), so a qword never wraps.
             const uint32_t source = (static_cast<uint32_t>(qword) * 16u) % dataSize;
-            const size_t base = kicks.size();
-            kicks.resize(base + 4u);
             uint32_t off = 0;
             for (;;)
             {
                 if (off > kKickBuffer - 16u)
                     return false;
-                uint64_t tagLo = 0;
-                for (uint32_t i = 0; i < 8u; ++i)
-                    tagLo |= static_cast<uint64_t>(data[(source + off + i) % dataSize]) << (8u * i);
+                uint64_t tagLo;
+                std::memcpy(&tagLo, data + (source + off) % dataSize, 8);
                 const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
                 const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
                 uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
@@ -110,23 +140,20 @@ namespace hle
                     tagBytes += static_cast<uint64_t>(nloop) * 16u;
                 if (tagBytes > kKickBuffer - off)
                     return false;
-                const uint32_t end = off + static_cast<uint32_t>(tagBytes);
-                kicks.resize(base + 4u + end);
-                uint8_t *dst = kicks.data() + base + 4u;
-                for (uint32_t q = off; q < end; q += 16u)
-                {
-                    const uint32_t src = (source + q) % dataSize;
-                    if (src + 16u <= dataSize)
-                        std::memcpy(dst + q, data + src, 16u);
-                    else
-                        for (uint32_t i = 0; i < 16u; ++i)
-                            dst[q + i] = data[(source + q + i) % dataSize];
-                }
-                off = end;
+                off += static_cast<uint32_t>(tagBytes);
                 if ((tagLo >> 15) & 1u)
                     break;
             }
-            std::memcpy(kicks.data() + base, &off, 4);
+            uint8_t *dst = kicks.add(4u + static_cast<size_t>(off));
+            std::memcpy(dst, &off, 4);
+            dst += 4u;
+            for (uint32_t src = source, left = off; left != 0u; src = 0u)
+            {
+                const uint32_t n = std::min(left, dataSize - src);
+                std::memcpy(dst, data + src, n);
+                dst += n;
+                left -= n;
+            }
             return true;
         }
     };
@@ -525,6 +552,7 @@ namespace hle
     Result runLitFXPasses(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runLitPlain(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runSprites(Ctx &ctx, uint32_t entryPc, bool mscal);
+    Result runGrass(Ctx &ctx, uint32_t entryPc, bool mscal);
 }
 }
 

@@ -125,6 +125,53 @@ namespace
         return s;
     }
 
+    // A recording of the game's VIF1 transfers (PS2X_VIF1_RECORD, vif1_NN.bin): the first kick loads the start state.
+    bool loadRecording(const std::filesystem::path &file, std::vector<std::vector<uint8_t>> &kicks, uint32_t &spanMs)
+    {
+        std::ifstream in(file, std::ios::binary);
+        char magic[8];
+        uint32_t head[6]; // CYCLE, TOP, TOPS, BASE, OFST, STAT
+        Record r;
+        r.header.dataSize = PS2_VU1_DATA_SIZE;
+        r.data.resize(PS2_VU1_DATA_SIZE);
+        std::vector<uint8_t> code(PS2_VU1_CODE_SIZE);
+        if (!in.read(magic, 8) || std::memcmp(magic, "VIF1REC1", 8) != 0 || !in.read(reinterpret_cast<char *>(head), sizeof(head)) ||
+            !in.read(reinterpret_cast<char *>(r.data.data()), PS2_VU1_DATA_SIZE) || !in.read(reinterpret_cast<char *>(code.data()), PS2_VU1_CODE_SIZE))
+            return false;
+        std::vector<uint8_t> first = buildKick(r, &code);
+        first.resize(first.size() & ~size_t(15u));
+        for (size_t o = first.size() - 16u; o < first.size(); o += 4u) // no program: MSCAL and padding become NOP
+        {
+            uint32_t v;
+            std::memcpy(&v, first.data() + o, 4u);
+            if ((v >> 24) == 0x14u || (v >> 24) == 0x17u)
+                std::memset(first.data() + o, 0, 4u);
+        }
+        put32(first, 0x01000000u | (head[0] & 0xFFFFu));
+        put32(first, 0x03000000u | (head[3] & 0x3FFu));
+        put32(first, 0x02000000u | (head[4] & 0x3FFu));
+        put32(first, 0u);
+        kicks.push_back(std::move(first));
+        uint32_t item[2], from = 0u;
+        while (in.read(reinterpret_cast<char *>(item), sizeof(item)))
+        {
+            std::vector<uint8_t> k(item[0]);
+            if (!in.read(reinterpret_cast<char *>(k.data()), item[0]))
+                break;
+            k.resize((k.size() + 15u) & ~size_t(15u), 0u); // each transfer is read on its own: VIF NOPs at its end change nothing
+            if ((item[0] & 3u) != 0u || k.size() > (15u << 20))
+            {
+                std::fprintf(stderr, "transfer of %u bytes: not a DMA transfer this tool can repeat\n", item[0]);
+                return false;
+            }
+            if (kicks.size() == 1u)
+                from = item[1];
+            spanMs = item[1] - from;
+            kicks.push_back(std::move(k));
+        }
+        return kicks.size() > 1u;
+    }
+
     struct Outcome
     {
         std::vector<uint8_t> stream; // [u8 path][u32 size][bytes]...
@@ -140,6 +187,7 @@ namespace
 
     bool g_eeFirst = false;
     bool g_noSyncPoints = false;
+    uint32_t g_warmPasses = 0u; // --warm N: runs of the whole list before the timed one (engine caches filled)
 
     void spinUs(double us)
     {
@@ -233,10 +281,17 @@ namespace
 
         uint64_t vifNs = 0u, gsNs = 0u;
         ps2vif1async::takeBusyNs(vifNs, gsNs);
-        const auto start = std::chrono::steady_clock::now();
+        auto start = std::chrono::steady_clock::now();
         uint32_t ring = 0u;
-        for (size_t i = 0; i < kicks.size(); ++i)
+        for (size_t n = 0; n < kicks.size() * (g_warmPasses + 1u); ++n)
         {
+            const size_t i = n % kicks.size();
+            if (g_warmPasses != 0u && n == kicks.size() * g_warmPasses)
+            {
+                ps2vif1async::sync(mem.get(), ps2vif1async::Reason::External);
+                ps2vif1async::takeBusyNs(vifNs, gsNs);
+                start = std::chrono::steady_clock::now();
+            }
             // --ee-first: each frame does its EE work (game logic) first and kicks its packets after it.
             if (g_eeFirst && vblankEvery != 0u && (i % vblankEvery) == 0u)
                 spinUs(eeUs * vblankEvery);
@@ -245,9 +300,29 @@ namespace
             if (ring + k.size() > (16u << 20))
                 ring = 0u;
             std::memcpy(mem->getRDRAM() + kKickAddr + ring, k.data(), k.size());
-            mem->writeIORegister(0x10009010u, kKickAddr + ring);                    // VIF1 MADR
-            mem->writeIORegister(0x10009020u, static_cast<uint32_t>(k.size() / 16u)); // QWC
-            mem->writeIORegister(0x10009000u, 0x101u);                              // CHCR: from memory, normal, STR
+            if (k.size() / 16u > 0xFFFFu)
+            {
+                // More than one QWC can say: a source chain of REF tags (the last one REFE), as the game's lists.
+                constexpr uint32_t kTagAddr = 0x01E00000u;
+                uint32_t tag = kTagAddr;
+                for (uint32_t o = 0u, left = static_cast<uint32_t>(k.size() / 16u); left != 0u; tag += 16u)
+                {
+                    const uint32_t n16 = std::min(left, 0xF000u);
+                    left -= n16;
+                    const uint32_t t[4] = {n16 | ((left != 0u ? 3u : 0u) << 28), kKickAddr + ring + o, 0u, 0u};
+                    std::memcpy(mem->getRDRAM() + tag, t, sizeof(t));
+                    o += n16 * 16u;
+                }
+                mem->writeIORegister(0x10009020u, 0u);       // QWC
+                mem->writeIORegister(0x10009030u, kTagAddr); // TADR
+                mem->writeIORegister(0x10009000u, 0x105u);   // CHCR: from memory, chain, STR
+            }
+            else
+            {
+                mem->writeIORegister(0x10009010u, kKickAddr + ring);                    // VIF1 MADR
+                mem->writeIORegister(0x10009020u, static_cast<uint32_t>(k.size() / 16u)); // QWC
+                mem->writeIORegister(0x10009000u, 0x101u);                              // CHCR: from memory, normal, STR
+            }
             ring += static_cast<uint32_t>((k.size() + 127u) & ~127u);
             if (!g_noSyncPoints && (i % 16u) == 15u)
             {
@@ -346,6 +421,8 @@ int main(int argc, char **argv)
             g_eeFirst = true;
         else if (a == "--no-gs")
             useGs = false;
+        else if (a == "--warm" && i + 1 < argc)
+            g_warmPasses = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         else if (a == "--engine" && i + 1 < argc)
         {
             const std::string e = argv[++i];
@@ -356,14 +433,29 @@ int main(int argc, char **argv)
     }
 
     std::vector<Record> records;
-    if (!loadRecords(dir, records, limit))
+    std::vector<std::vector<uint8_t>> kicks;
+    uint64_t kickBytes = 0;
+    if (std::filesystem::is_regular_file(dir))
+    {
+        uint32_t spanMs = 0u;
+        if (!loadRecording(dir, kicks, spanMs))
+        {
+            std::fprintf(stderr, "cannot read the recording %s\n", dir.string().c_str());
+            return 1;
+        }
+        for (const auto &k : kicks)
+            kickBytes += k.size();
+        vblankEvery = std::max(1u, static_cast<uint32_t>(kicks.size() * 16.7 / std::max(1u, spanMs)));
+        g_noSyncPoints = true; // the transfers must stay whole; the EE side reads are not in the recording
+        std::printf("recording: %u ms of the game\n", spanMs);
+    }
+    else if (!loadRecords(dir, records, limit))
     {
         std::fprintf(stderr, "cannot read records from %s\n", dir.string().c_str());
         return 1;
     }
     std::map<uint64_t, std::vector<uint8_t>> code;
-    std::vector<std::vector<uint8_t>> kicks;
-    uint64_t lastHash = ~0ull, kickBytes = 0;
+    uint64_t lastHash = ~0ull;
     for (const Record &r : records)
     {
         if (!code.count(r.header.codeHash))
@@ -411,7 +503,18 @@ int main(int argc, char **argv)
         for (int m = 0; m < kModes; ++m)
             o[m] = runOnce(modes[m].async, modes[m].lag, modes[m].poll, kicks, eeUs, useGs, vblankEvery);
         if (it == 0)
+        {
             ref = o[0];
+            // To compare two builds of this tool: the output of the sync mode.
+            const auto hash = [](const std::vector<uint8_t> &v)
+            {
+                uint64_t h = 1469598103934665603ull;
+                for (uint8_t b : v)
+                    h = (h ^ b) * 1099511628211ull;
+                return static_cast<unsigned long long>(h);
+            };
+            std::printf("hashes: stream %016llx vu data %016llx registers %016llx\n", hash(ref.stream), hash(ref.vuData), hash(ref.vuRegs));
+        }
         std::printf("iter %d: packets %llu captures %llu streamMB %.2f vramMB %.1f\n", it, static_cast<unsigned long long>(o[0].packets),
                     static_cast<unsigned long long>(o[0].captures), o[0].stream.size() / 1048576.0, o[0].vram.size() / 1048576.0);
         for (int m = 0; m < kModes; ++m)

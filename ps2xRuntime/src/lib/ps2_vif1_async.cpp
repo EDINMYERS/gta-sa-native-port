@@ -2,11 +2,13 @@
 #include "ThreadNaming.h"
 #include "runtime/ps2_memory.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <string>
 #include <exception>
@@ -51,12 +53,70 @@ namespace ps2vif1async
             return (mb >= 1ull && mb <= 4096ull ? mb : 256ull) << 20u;
         }();
 
-        struct GifForward
+        using ProcessFn = std::function<void(const uint8_t *, uint32_t)>;
+
+        // What the VIF1/VU1 stage hands to the GS stage in one go. Packets lie behind each other in one buffer, and the
+        // batches go round (Worker::takeBatch / giveBatch): a frame has thousands of small packets, and an allocation, a
+        // cleared buffer and a free on the other thread for each cost about 15 % of the VU1 thread.
+        struct GifBatch
         {
-            const std::function<void(const uint8_t *, uint32_t)> *fn = nullptr;
-            uint8_t path = 0u;
-            std::vector<uint8_t> data;
-            std::function<void()> call; // an ordered callback (VBlank marker, display registers) instead of a packet
+            struct Item
+            {
+                const ProcessFn *fn = nullptr; // null: calls[index]
+                size_t offset = 0u;            // in bytes, or index = position in `owned`
+                uint32_t size = 0u;
+                uint32_t index = 0u;
+                bool owned = false;
+                uint8_t path = 0u;
+            };
+            std::vector<Item> items;
+            std::unique_ptr<uint8_t[]> bytes; // not cleared; 16-byte aligned like every packet in it
+            size_t used = 0u;
+            size_t capacity = 0u;
+            std::vector<std::vector<uint8_t>> owned;  // packets that came in their own buffer (PATH3)
+            std::vector<std::function<void()>> calls; // ordered callbacks (VBlank marker, display registers)
+
+            uint8_t *reserve(size_t size)
+            {
+                const size_t start = used;
+                used += (size + 15u) & ~size_t(15u);
+                if (used > capacity)
+                {
+                    const size_t grown = std::max<size_t>(used + used / 2u, size_t(192u) << 10u);
+                    std::unique_ptr<uint8_t[]> larger(new uint8_t[grown]);
+                    if (start != 0u)
+                        std::memcpy(larger.get(), bytes.get(), start);
+                    bytes = std::move(larger);
+                    capacity = grown;
+                }
+                return bytes.get() + start;
+            }
+
+            void clear()
+            {
+                items.clear();
+                owned.clear();
+                calls.clear();
+                used = 0u;
+            }
+
+            void run() const
+            {
+                for (const Item &item : items)
+                {
+                    if (!item.fn)
+                    {
+                        calls[item.index]();
+                        continue;
+                    }
+                    g_ps2GifCurrentPath = item.path;
+                    if (item.owned)
+                        (*item.fn)(owned[item.index].data(), item.size);
+                    else
+                        (*item.fn)(bytes.get() + item.offset, item.size);
+                    g_ps2GifCurrentPath = 0u;
+                }
+            }
         };
 
         thread_local bool t_onWorker = false;
@@ -277,13 +337,65 @@ namespace ps2vif1async
                 return m_submitted;
             }
 
-            // VIF1/VU1 stage thread only.
-            void pushForward(GifForward &&f)
+            // The next three: VIF1/VU1 stage thread only.
+            void pushCall(std::function<void()> call)
             {
-                m_batchBytes += f.data.size();
-                m_batch.push_back(std::move(f));
-                if (m_batch.size() >= kBatchPackets || m_batchBytes >= kBatchBytes)
-                    forwardBatch();
+                GifBatch &b = openBatch();
+                GifBatch::Item item;
+                item.index = static_cast<uint32_t>(b.calls.size());
+                b.calls.push_back(std::move(call));
+                pushItem(item);
+            }
+
+            void pushOwned(const ProcessFn *fn, uint8_t path, std::vector<uint8_t> &&data)
+            {
+                GifBatch &b = openBatch();
+                GifBatch::Item item;
+                item.fn = fn;
+                item.path = path;
+                item.owned = true;
+                item.index = static_cast<uint32_t>(b.owned.size());
+                item.size = static_cast<uint32_t>(data.size());
+                b.owned.push_back(std::move(data));
+                pushItem(item);
+            }
+
+            void pushBytes(const ProcessFn *fn, uint8_t path, const uint8_t *data, uint32_t size)
+            {
+                GifBatch &b = openBatch();
+                GifBatch::Item item;
+                item.fn = fn;
+                item.path = path;
+                item.size = size;
+                item.offset = b.used;
+                std::memcpy(b.reserve(size), data, size);
+                pushItem(item);
+            }
+
+            // Batches of this (GS) stage: taken by the stage before it, given back when run. They belong to the later stage
+            // because it is stopped last.
+            std::unique_ptr<GifBatch> takeBatch()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_spareMutex);
+                    if (!m_spare.empty())
+                    {
+                        std::unique_ptr<GifBatch> b = std::move(m_spare.back());
+                        m_spare.pop_back();
+                        return b;
+                    }
+                }
+                return std::make_unique<GifBatch>();
+            }
+
+            void giveBatch(std::unique_ptr<GifBatch> b)
+            {
+                b->clear();
+                if (b->capacity > (size_t(4u) << 20u))
+                    return; // one huge upload: do not keep it
+                std::lock_guard<std::mutex> lock(m_spareMutex);
+                if (m_spare.size() < 256u)
+                    m_spare.push_back(std::move(b));
             }
 
         private:
@@ -329,7 +441,7 @@ namespace ps2vif1async
                         (m_gsStage ? stats().gsBusyNs : stats().busyNs).fetch_add(nowNs() - start, std::memory_order_relaxed);
                     // Hand this job's GIF packets to the GS stage before the job counts as complete, so a
                     // sync that saw this stage finish also waits for them in the GS stage.
-                    if (m_next && !m_batch.empty())
+                    if (m_next && m_batch)
                         forwardBatch();
 
                     lock.lock();
@@ -348,28 +460,38 @@ namespace ps2vif1async
             uint64_t m_queuedBytes = 0u;
             uint64_t m_submitted = 0u;
             uint64_t m_completed = 0u;
+            GifBatch &openBatch()
+            {
+                if (!m_batch)
+                    m_batch = m_next->takeBatch();
+                return *m_batch;
+            }
+
+            void pushItem(const GifBatch::Item &item)
+            {
+                m_batchBytes += item.size;
+                m_batch->items.push_back(item);
+                if (m_batch->items.size() >= kBatchPackets || m_batchBytes >= kBatchBytes)
+                    forwardBatch();
+            }
+
             void forwardBatch()
             {
-                uint64_t bytes = 0u;
-                for (const GifForward &f : m_batch)
-                    bytes += f.data.size();
-                auto batch = std::make_shared<std::vector<GifForward>>(std::move(m_batch));
-                m_batch.clear();
+                const uint64_t bytes = m_batchBytes;
                 m_batchBytes = 0u;
-                m_next->enqueue([batch]()
-                                {
-                                    for (const GifForward &f : *batch)
-                                    {
-                                        if (f.call)
-                                        {
-                                            f.call();
-                                            continue;
-                                        }
-                                        g_ps2GifCurrentPath = f.path;
-                                        (*f.fn)(f.data.data(), static_cast<uint32_t>(f.data.size()));
-                                        g_ps2GifCurrentPath = 0u;
-                                    } },
-                                bytes, 0u);
+                // A raw pointer keeps the job within std::function's own storage (no allocation).
+                GifBatch *batch = m_batch.release();
+                Worker *stage = m_next;
+                stage->enqueue([stage, batch]()
+                               {
+                                   struct Give // also when a packet throws
+                                   {
+                                       Worker *stage;
+                                       GifBatch *batch;
+                                       ~Give() { stage->giveBatch(std::unique_ptr<GifBatch>(batch)); }
+                                   } give{stage, batch};
+                                   batch->run(); },
+                               bytes, 0u);
             }
 
             std::atomic<bool> m_pending{false};
@@ -377,7 +499,9 @@ namespace ps2vif1async
             Worker *m_next = nullptr;
             const char *m_name = "";
             bool m_gsStage = false;
-            std::vector<GifForward> m_batch; // only touched by this worker's thread
+            std::unique_ptr<GifBatch> m_batch; // being filled; only touched by this worker's thread
+            std::mutex m_spareMutex;
+            std::vector<std::unique_ptr<GifBatch>> m_spare;
             uint64_t m_batchBytes = 0u;
             std::thread m_thread;
         };
@@ -518,7 +642,16 @@ namespace ps2vif1async
     {
         if (!t_stage1 || !processFn)
             return false;
-        t_stage1->pushForward(GifForward{processFn, path, std::move(data)});
+        t_stage1->pushOwned(processFn, path, std::move(data));
+        return true;
+    }
+
+    bool forwardGifBytes(const std::function<void(const uint8_t *, uint32_t)> *processFn, uint8_t path,
+                         const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (!t_stage1 || !processFn)
+            return false;
+        t_stage1->pushBytes(processFn, path, data, sizeBytes);
         return true;
     }
 
@@ -675,7 +808,7 @@ namespace ps2vif1async
             enqueue(owner, [fn = std::move(fn)]()
                     {
                         if (t_stage1)
-                            t_stage1->pushForward(GifForward{nullptr, 0u, {}, fn});
+                            t_stage1->pushCall(fn);
                         else
                             fn(); },
                     0u, 0u);

@@ -3,7 +3,12 @@
 #include "ps2_log.h"
 #include "gs/ps2_gif_path3.h"
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
 
 enum VIFCmd : uint8_t
 {
@@ -100,6 +105,87 @@ namespace
         }
 
         return 0u;
+    }
+
+    inline __m128i loadBytes(const uint8_t *p, uint32_t bytes) // 1..16 bytes, never reads past them
+    {
+        if (bytes == 16u)
+            return _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+        if (bytes >= 8u)
+        {
+            const __m128i low = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(p));
+            if (bytes == 8u)
+                return low;
+            uint32_t high;
+            std::memcpy(&high, p + 8u, 4); // 12: V3-32
+            return _mm_insert_epi32(low, static_cast<int>(high), 2);
+        }
+        uint32_t w = 0u;
+        if (bytes >= 4u)
+        {
+            std::memcpy(&w, p, 4);
+            const __m128i low = _mm_cvtsi32_si128(static_cast<int>(w));
+            if (bytes == 4u)
+                return low;
+            uint16_t high;
+            std::memcpy(&high, p + 4u, 2); // 6: V3-16
+            return _mm_insert_epi16(low, high, 2);
+        }
+        if (bytes == 1u)
+            w = p[0];
+        else
+        {
+            uint16_t low;
+            std::memcpy(&low, p, 2);
+            w = low;
+            if (bytes == 3u) // V3-8
+                w |= static_cast<uint32_t>(p[2]) << 16u;
+        }
+        return _mm_cvtsi32_si128(static_cast<int>(w));
+    }
+
+    // VL: 0 = 32-bit, 1 = 16-bit, 2 = 8-bit components. The lanes a V2 / V3 vector does not have keep their value.
+    template <uint32_t VN, uint32_t VL, bool ZeroExtend>
+    void unpackPlainLoop(uint8_t *vu, uint32_t address, uint32_t cl, uint32_t wl, uint32_t count, const uint8_t *src)
+    {
+        constexpr uint32_t kBytes = (VN + 1u) * (4u >> VL);
+        uint32_t inBlock = 0u;
+        for (uint32_t i = 0; i < count; ++i, src += kBytes)
+        {
+            __m128i v = loadBytes(src, kBytes);
+            if constexpr (VL == 1u)
+                v = ZeroExtend ? _mm_cvtepu16_epi32(v) : _mm_cvtepi16_epi32(v);
+            else if constexpr (VL == 2u)
+                v = ZeroExtend ? _mm_cvtepu8_epi32(v) : _mm_cvtepi8_epi32(v);
+            __m128i *dst = reinterpret_cast<__m128i *>(vu + ((address + inBlock) & 0x3FFu) * 16u);
+            if constexpr (VN == 0u)
+                v = _mm_shuffle_epi32(v, 0);
+            else if constexpr (VN == 1u)
+                v = _mm_blend_epi16(_mm_loadu_si128(dst), v, 0x0F);
+            else if constexpr (VN == 2u)
+                v = _mm_blend_epi16(_mm_loadu_si128(dst), v, 0x3F);
+            _mm_storeu_si128(dst, v);
+            if (++inBlock == wl)
+            {
+                inBlock = 0u;
+                address += cl;
+            }
+        }
+    }
+
+    // UNPACK without mask, row addition or filling writes (CL >= WL): every write takes one source vector.
+    void unpackPlain(uint8_t *vu, uint32_t address, uint32_t cl, uint32_t wl, uint32_t count, const uint8_t *src,
+                     uint32_t vn, uint32_t vl, bool zeroExtend)
+    {
+        using Loop = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t *);
+        static constexpr Loop kLoops[2][3][4] = {
+            {{unpackPlainLoop<0, 0, false>, unpackPlainLoop<1, 0, false>, unpackPlainLoop<2, 0, false>, unpackPlainLoop<3, 0, false>},
+             {unpackPlainLoop<0, 1, false>, unpackPlainLoop<1, 1, false>, unpackPlainLoop<2, 1, false>, unpackPlainLoop<3, 1, false>},
+             {unpackPlainLoop<0, 2, false>, unpackPlainLoop<1, 2, false>, unpackPlainLoop<2, 2, false>, unpackPlainLoop<3, 2, false>}},
+            {{unpackPlainLoop<0, 0, true>, unpackPlainLoop<1, 0, true>, unpackPlainLoop<2, 0, true>, unpackPlainLoop<3, 0, true>},
+             {unpackPlainLoop<0, 1, true>, unpackPlainLoop<1, 1, true>, unpackPlainLoop<2, 1, true>, unpackPlainLoop<3, 1, true>},
+             {unpackPlainLoop<0, 2, true>, unpackPlainLoop<1, 2, true>, unpackPlainLoop<2, 2, true>, unpackPlainLoop<3, 2, true>}}};
+        kLoops[zeroExtend ? 1 : 0][vl][vn](vu, address, cl, wl, count, src);
     }
 }
 
@@ -333,10 +419,69 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
     processVIF1Data(m_rdram + srcPhys, sizeBytes);
 }
 
+namespace
+{
+    // PS2X_VIF1_RECORD=<dir>: what goes into VIF1, for ps2x_vif1_async_check. Every PS2X_VIF1_RECORD_EVERY seconds
+    // (default 10) a new vif1_NN.bin of about PS2X_VIF1_RECORD_MB (default 12): "VIF1REC1", CYCLE, TOP(S)/BASE/OFST/DBF,
+    // the VU1 data and code memory, then per transfer [u32 bytes][u32 ms since the start][data]. Game data: keep it private.
+    void recordVif1(const uint8_t *data, uint32_t sizeBytes, const uint8_t *vuData, const uint8_t *vuCode, const VIFRegisters &regs)
+    {
+        static const char *const dir = std::getenv("PS2X_VIF1_RECORD");
+        if (!dir || !*dir || !vuData || !vuCode)
+            return;
+        using Clock = std::chrono::steady_clock;
+        static const auto number = [](const char *name, uint32_t fallback)
+        {
+            const char *v = std::getenv(name);
+            return v && *v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : fallback;
+        };
+        static const uint32_t every = number("PS2X_VIF1_RECORD_EVERY", 10u);
+        static const uint64_t limit = static_cast<uint64_t>(number("PS2X_VIF1_RECORD_MB", 12u)) << 20u;
+        static std::mutex mutex;
+        static const Clock::time_point start = Clock::now();
+        static Clock::time_point next = start + std::chrono::seconds(every);
+        static std::FILE *file = nullptr;
+        static uint64_t written = 0u;
+        static int index = 0;
+        std::lock_guard<std::mutex> lock(mutex);
+        const Clock::time_point now = Clock::now();
+        if (!file)
+        {
+            if (now < next || index >= 100)
+                return;
+            next = now + std::chrono::seconds(every);
+            char name[32];
+            std::snprintf(name, sizeof(name), "/vif1_%02d.bin", index++);
+            file = std::fopen((std::string(dir) + name).c_str(), "wb");
+            if (!file)
+                return;
+            const uint32_t head[6] = {regs.cycle, regs.top, regs.tops, regs.base, regs.ofst, regs.stat};
+            std::fwrite("VIF1REC1", 1u, 8u, file);
+            std::fwrite(head, 1u, sizeof(head), file);
+            std::fwrite(vuData, 1u, PS2_VU1_DATA_SIZE, file);
+            std::fwrite(vuCode, 1u, PS2_VU1_CODE_SIZE, file);
+            written = 0u;
+        }
+        const uint32_t head[2] = {sizeBytes, static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count())};
+        std::fwrite(head, 1u, sizeof(head), file);
+        std::fwrite(data, 1u, sizeBytes, file);
+        written += sizeBytes;
+        if (written >= limit)
+        {
+            std::fclose(file);
+            file = nullptr;
+        }
+    }
+}
+
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u)
         return;
+
+    static const bool s_record = std::getenv("PS2X_VIF1_RECORD") != nullptr;
+    if (s_record)
+        recordVif1(data, sizeBytes, m_vu1Data, m_vu1Code, vif1_regs);
 
     uint32_t pos = 0;
 
@@ -638,49 +783,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             {
                 // Fast path (the common case: no mask, no row add, no skipping write): the same result as the
                 // general loop below, without its per-lane mask/mode work. Every write consumes one source vector.
-                const uint8_t *srcBase = data + pos;
-                const uint32_t limit = (components > 4) ? 4u : static_cast<uint32_t>(components);
-                for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
-                {
-                    const uint32_t cyclePos = writeIndex % wl;
-                    const uint32_t destVec = (vuAddr + (writeIndex / wl) * cl + cyclePos) & 0x3FFu;
-                    uint8_t *dst = m_vu1Data + destVec * 16u;
-                    const uint8_t *srcVec = srcBase + writeIndex * bytesPerVector;
-                    uint32_t out[4];
-                    std::memcpy(out, dst, sizeof(out));
-                    if (vl == 0u)
-                    {
-                        if (components == 1)
-                        {
-                            uint32_t s;
-                            std::memcpy(&s, srcVec, 4);
-                            out[0] = out[1] = out[2] = out[3] = s;
-                        }
-                        else
-                            std::memcpy(out, srcVec, limit * 4u);
-                    }
-                    else if (vl == 1u)
-                    {
-                        uint16_t raw[4];
-                        std::memcpy(raw, srcVec, (components == 1 ? 1u : limit) * 2u);
-                        if (components == 1)
-                            out[0] = out[1] = out[2] = out[3] =
-                                zeroExtend ? raw[0] : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw[0])));
-                        else
-                            for (uint32_t c = 0; c < limit; ++c)
-                                out[c] = zeroExtend ? raw[c] : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw[c])));
-                    }
-                    else
-                    {
-                        if (components == 1)
-                            out[0] = out[1] = out[2] = out[3] =
-                                zeroExtend ? srcVec[0] : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[0])));
-                        else
-                            for (uint32_t c = 0; c < limit; ++c)
-                                out[c] = zeroExtend ? srcVec[c] : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(srcVec[c])));
-                    }
-                    std::memcpy(dst, out, sizeof(out));
-                }
+                unpackPlain(m_vu1Data, vuAddr, cl, wl, writeVectorCount, data + pos, vn, vl, zeroExtend);
             }
             else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
