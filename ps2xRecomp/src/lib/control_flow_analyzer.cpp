@@ -57,10 +57,12 @@ namespace ps2recomp
     ControlFlowAnalyzer::ControlFlowAnalyzer(
         const std::vector<Section> &sections,
         const std::unordered_map<uint32_t, std::vector<uint32_t>> &configuredJumpTableTargetsByAddress,
-        RecompilerReporter *reporter)
+        RecompilerReporter *reporter,
+        bool jalrEntryFallback)
         : m_sections(sections),
           m_configJumpTableTargetsByAddress(configuredJumpTableTargetsByAddress),
-          m_reporter(reporter)
+          m_reporter(reporter),
+          m_jalrEntryFallback(jalrEntryFallback)
     {
     }
 
@@ -73,6 +75,7 @@ namespace ps2recomp
         std::unordered_set<uint32_t> instructionAddresses;
         instructionAddresses.reserve(instructions.size());
         bool hasIndirectRegisterJump = false;
+        bool hasExceptionReturn = false;
         std::vector<const Instruction *> indirectJumps;
 
         auto isExecutableAddress = [&](uint32_t address) -> bool
@@ -176,6 +179,8 @@ namespace ps2recomp
                 hasIndirectRegisterJump = true;
                 indirectJumps.push_back(&inst);
             }
+            // eret goes to the address in EPC, which the code around it computes.
+            hasExceptionReturn |= inst.opcode == OPCODE_COP0 && inst.rs == COP0_CO && inst.function == COP0_CO_ERET;
         }
 
         for (const auto &inst : instructions)
@@ -235,11 +240,17 @@ namespace ps2recomp
         if (hasIndirectRegisterJump)
         {
             bool needsIndirectFallback = false;
+            bool skippedCall = false;
             for (const Instruction *jrInst : indirectJumps)
             {
                 if (jrInst->function == SPECIAL_JALR)
                 {
                     queueResumeEntryTarget(jrInst->address + 8u);
+                    if (!m_jalrEntryFallback && !hasExceptionReturn)
+                    {
+                        skippedCall = true;
+                        continue; // it goes to the start of a function, never to a label of this one
+                    }
                 }
 
                 bool foundTable = false;
@@ -465,6 +476,17 @@ namespace ps2recomp
                 if (!foundTable)
                 {
                     needsIndirectFallback = true;
+                }
+            }
+
+            if (skippedCall && !needsIndirectFallback)
+            {
+                result.droppedEntryPoints = instructionAddresses;
+                // A copy of a part of this function (an entry_ function) dispatches its switches through the table.
+                for (const auto &[jumpAddress, targets] : result.jumpTableTargets)
+                {
+                    for (uint32_t target : targets)
+                        queueResumeEntryTarget(target);
                 }
             }
 

@@ -53,7 +53,10 @@ namespace ps2recomp
         void setRelocationCallNames(const std::unordered_map<uint32_t, std::string> &callNames);
         void setConfiguredJumpTables(const std::vector<JumpTable> &jumpTables);
         void setResumeEntryTargets(const std::unordered_map<uint32_t, std::vector<uint32_t>> &resumeTargetsByOwner);
+        void setDroppedEntries(std::vector<uint32_t> droppedEntries) { m_droppedEntries = std::move(droppedEntries); }
         void setEmitInstructionComments(bool emitInstructionComments);
+        void setJalrEntryFallback(bool jalrEntryFallback) { m_jalrEntryFallback = jalrEntryFallback; }
+        void setRegisterCache(bool registerCache, bool sinkRegisterStores);
         void setReporter(RecompilerReporter *reporter);
 
         AnalysisResult collectInternalBranchTargets(const Function &function,
@@ -66,9 +69,13 @@ namespace ps2recomp
         std::unordered_map<uint32_t, std::string> m_relocationCallNames;
         std::unordered_map<uint32_t, std::vector<uint32_t>> m_configJumpTableTargetsByAddress;
         std::unordered_map<uint32_t, std::vector<uint32_t>> m_resumeEntryTargetsByOwner;
+        std::vector<uint32_t> m_droppedEntries;
         const std::vector<Section>& m_sections;
         BootstrapInfo m_bootstrapInfo;
         bool m_emitInstructionComments = true;
+        bool m_jalrEntryFallback = true;
+        bool m_registerCache = false;
+        bool m_sinkRegisterStores = false;
         RecompilerReporter *m_reporter = nullptr;
         std::string m_currentFunctionName;
 

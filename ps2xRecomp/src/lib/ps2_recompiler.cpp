@@ -1,6 +1,7 @@
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/types.h"
+#include "ps2recomp/control_flow_utils.h"
 #include "ps2recomp/elf_parser.h"
 #include "ps2recomp/r5900_decoder.h"
 #include "ps2_runtime_calls.h"
@@ -80,7 +81,18 @@ namespace ps2recomp
 
         bool shouldGenerateCodeForFunction(const Function &function)
         {
-            return function.isRecompiled || function.isStub || function.isSkipped;
+            return (function.isRecompiled || function.isStub || function.isSkipped) && !function.isFolded;
+        }
+
+        // Pieces of code that Ghidra or the entry discovery made a function of their own.
+        bool isChunkName(const std::string &name)
+        {
+            for (const char *prefix : {"entry_", "caseD_", "default_", "switchD_"})
+            {
+                if (name.rfind(prefix, 0) == 0)
+                    return true;
+            }
+            return false;
         }
 
         size_t resolveOutputWorkerCount(uint32_t configuredWorkerCount)
@@ -1072,6 +1084,8 @@ namespace ps2recomp
             m_codeGenerator->setBootstrapInfo(m_bootstrapInfo);
             m_codeGenerator->setConfiguredJumpTables(m_config.jumpTables);
             m_codeGenerator->setEmitInstructionComments(true);
+            m_codeGenerator->setJalrEntryFallback(m_config.jalrEntryFallback);
+            m_codeGenerator->setRegisterCache(m_config.registerCache, m_config.sinkRegisterStores);
 
             fs::create_directories(m_config.outputPath);
 
@@ -1301,6 +1315,113 @@ namespace ps2recomp
                     continue;
 
                 m_functionRenames[function.start] = makeName(function);
+            }
+
+            if (m_config.foldNestedEntries)
+            {
+                // A chunk inside exactly one real function that has a resume label there: the address then belongs to that
+                // function, and everything that names the chunk names the function (which starts at the label ctx->pc says).
+                std::unordered_map<uint32_t, const Function *> owners;
+                for (const auto &function : m_functions)
+                {
+                    const auto targets = m_resumeEntryTargetsByOwner.find(function.start);
+                    if (!function.isRecompiled || function.isStub || function.isSkipped || isChunkName(function.name) ||
+                        targets == m_resumeEntryTargetsByOwner.end())
+                        continue;
+                    for (uint32_t target : targets->second)
+                    {
+                        if (target <= function.start || target >= function.end)
+                            continue;
+                        const auto [it, inserted] = owners.emplace(target, &function);
+                        if (!inserted && it->second != &function)
+                            it->second = nullptr;
+                    }
+                }
+                size_t folded = 0;
+                for (auto &function : m_functions)
+                {
+                    if (!function.isRecompiled || function.isStub || function.isSkipped || !isChunkName(function.name))
+                        continue;
+                    const auto owner = owners.find(function.start);
+                    if (owner == owners.end() || owner->second == nullptr)
+                        continue;
+                    m_functionRenames[function.start] = m_functionRenames.at(owner->second->start);
+                    function.isFolded = true;
+                    ++folded;
+                    // Its own resume points are labels of code that is not generated; the function around it has what it needs.
+                    const auto own = m_resumeEntryTargetsByOwner.find(function.start);
+                    if (own != m_resumeEntryTargetsByOwner.end())
+                    {
+                        auto &dropped = m_codeGenerator->m_droppedEntries;
+                        dropped.insert(dropped.end(), own->second.begin(), own->second.end());
+                        m_resumeEntryTargetsByOwner.erase(own);
+                    }
+                }
+                m_codeGenerator->setResumeEntryTargets(m_resumeEntryTargetsByOwner);
+                std::ostringstream msg;
+                msg << "folded " << folded << " entry function(s) into the function around them";
+                m_reporter.progress(msg.str());
+            }
+
+            if (!m_config.jalrEntryFallback && m_codeGenerator)
+            {
+                // A chunk that is still generated leaves through the table; where it leaves to must keep its label.
+                std::vector<const Function *> real;
+                for (const auto &function : m_functions)
+                {
+                    if (function.isRecompiled && !function.isStub && !function.isSkipped && !isChunkName(function.name))
+                        real.push_back(&function);
+                }
+                std::sort(real.begin(), real.end(), [](const Function *a, const Function *b) { return a->start < b->start; });
+                std::unordered_set<uint32_t> dropped(m_codeGenerator->m_droppedEntries.begin(), m_codeGenerator->m_droppedEntries.end());
+                for (const auto &[owner, targets] : m_resumeEntryTargetsByOwner)
+                {
+                    for (uint32_t target : targets)
+                        dropped.erase(target);
+                }
+                for (const auto &function : m_functions)
+                {
+                    if (shouldGenerateCodeForFunction(function))
+                        dropped.erase(function.start);
+                }
+                size_t kept = 0;
+                for (const auto &function : m_functions)
+                {
+                    const auto decoded = m_decodedFunctions.find(function.start);
+                    if (!function.isRecompiled || function.isStub || function.isSkipped || function.isFolded || !isChunkName(function.name) ||
+                        decoded == m_decodedFunctions.end())
+                        continue;
+                    std::vector<uint32_t> leaves;
+                    bool hasRegisterJump = false;
+                    for (const Instruction &inst : decoded->second)
+                    {
+                        if (inst.opcode == OPCODE_J || inst.opcode == OPCODE_JAL)
+                            leaves.push_back(buildAbsoluteJumpTarget(inst.address, inst.target));
+                        else if (inst.isBranch)
+                            leaves.push_back(inst.address + 4u + (static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(inst.simmediate))) << 2));
+                        hasRegisterJump |= inst.opcode == OPCODE_SPECIAL && inst.function == SPECIAL_JR && inst.rs != 31u;
+                    }
+                    if (hasRegisterJump)
+                    {
+                        for (const auto &[jump, targets] : m_codeGenerator->collectInternalBranchTargets(function, decoded->second).jumpTableTargets)
+                            leaves.insert(leaves.end(), targets.begin(), targets.end());
+                    }
+                    for (uint32_t target : leaves)
+                    {
+                        const auto next = std::upper_bound(real.begin(), real.end(), target,
+                                                           [](uint32_t address, const Function *f) { return address < f->start; });
+                        if (!dropped.contains(target) || next == real.begin() || target >= (*std::prev(next))->end)
+                            continue;
+                        auto &targets = m_resumeEntryTargetsByOwner[(*std::prev(next))->start];
+                        if (std::find(targets.begin(), targets.end(), target) == targets.end())
+                        {
+                            targets.push_back(target);
+                            ++kept;
+                        }
+                    }
+                }
+                m_codeGenerator->setResumeEntryTargets(m_resumeEntryTargetsByOwner);
+                m_reporter.progress("kept " + std::to_string(kept) + " entry point(s) that generated chunks leave to");
             }
 
             if (m_codeGenerator)
@@ -2112,6 +2233,7 @@ namespace ps2recomp
             return prefixMaxEnd[idx] > address;
         };
 
+        std::vector<uint32_t> droppedEntries;
         for (const auto &function : m_functions)
         {
             if (!function.isRecompiled || function.isStub || function.isSkipped)
@@ -2141,6 +2263,8 @@ namespace ps2recomp
             ownerTargets.insert(ownerTargets.end(),
                                 analysisResult.indirectFallbackEntryPoints.begin(),
                                 analysisResult.indirectFallbackEntryPoints.end());
+
+            droppedEntries.insert(droppedEntries.end(), analysisResult.droppedEntryPoints.begin(), analysisResult.droppedEntryPoints.end());
 
             for (uint32_t target : analysisResult.externalEntryPoints)
             {
@@ -2186,6 +2310,7 @@ namespace ps2recomp
         }
 
         m_codeGenerator->setResumeEntryTargets(m_resumeEntryTargetsByOwner);
+        m_codeGenerator->setDroppedEntries(std::move(droppedEntries));
 
         if (totalTargets > 0u)
         {

@@ -156,6 +156,12 @@ namespace ps2recomp
         m_emitInstructionComments = emitInstructionComments;
     }
 
+    void CodeGenerator::setRegisterCache(bool registerCache, bool sinkRegisterStores)
+    {
+        m_registerCache = registerCache;
+        m_sinkRegisterStores = sinkRegisterStores;
+    }
+
     void CodeGenerator::setReporter(RecompilerReporter *reporter)
     {
         m_reporter = reporter;
@@ -281,7 +287,7 @@ namespace ps2recomp
     CodeGenerator::AnalysisResult CodeGenerator::collectInternalBranchTargets(
         const Function &function, const std::vector<Instruction> &instructions, const std::vector<Function> *allFunctions)
     {
-        ControlFlowAnalyzer analyzer(m_sections, m_configJumpTableTargetsByAddress, m_reporter);
+        ControlFlowAnalyzer analyzer(m_sections, m_configJumpTableTargetsByAddress, m_reporter, m_jalrEntryFallback);
         return analyzer.analyze(function, instructions, allFunctions);
     }
 

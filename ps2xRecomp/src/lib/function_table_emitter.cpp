@@ -157,9 +157,36 @@ namespace ps2recomp
         ss << "extern const uint32_t g_ps2RecompiledFunctionTableSlotCount = " << std::dec << slotCount << "u;\n";
         ss << "PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[" << std::dec << (slotCount == 0u ? 1u : slotCount) << "u] = {};\n\n";
 
+        // jalrEntryFallback = false: nothing is known to go to these addresses. They stay in the table, so that hasFunction
+        // answers as before, and whatever goes to one after all stops the game with a report instead of being skipped.
+        std::vector<uint32_t> dropped;
+        for (uint32_t address : cg.m_droppedEntries)
+        {
+            if (address >= tableBase && address < tableEnd && !registeredAddresses.contains(address))
+                dropped.push_back(address);
+        }
+        std::sort(dropped.begin(), dropped.end());
+        dropped.erase(std::unique(dropped.begin(), dropped.end()), dropped.end());
+
         ss << "namespace {\n";
+        if (!dropped.empty())
+        {
+            ss << "void droppedEntry(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
+            ss << "    runtime->reportMissingFunction(rdram, ctx, ctx->pc, 0u, PS2Runtime::GuestBranchKind::IndirectJump, \"dropped entry (jalr_entry_fallback)\");\n";
+            ss << "    runtime->requestStop();\n";
+            ss << "}\n";
+            ss << "const uint32_t kDroppedEntries[] = {" << std::hex;
+            for (size_t i = 0; i < dropped.size(); ++i)
+                ss << (i % 16u == 0u ? "\n    " : " ") << "0x" << dropped[i] << "u,";
+            ss << std::dec << "\n};\n";
+        }
         ss << "struct GeneratedFunctionTableInitializer {\n";
         ss << "    GeneratedFunctionTableInitializer() {\n";
+        if (!dropped.empty())
+        {
+            ss << "        for (const uint32_t address : kDroppedEntries)\n";
+            ss << "            g_ps2RecompiledFunctionTable[(address - g_ps2RecompiledFunctionTableBase) >> 2] = droppedEntry;\n";
+        }
         for (const auto &[address, name] : entries)
         {
             const uint32_t slot = (address - tableBase) >> 2;

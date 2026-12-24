@@ -20,6 +20,8 @@ namespace ps2recomp
         std::unordered_set<uint32_t> resumeEntryPoints;
         std::unordered_set<uint32_t> indirectFallbackEntryPoints;
         std::unordered_map<uint32_t, std::vector<uint32_t>> jumpTableTargets;
+        // Addresses that jalrEntryFallback = false left without an entry.
+        std::unordered_set<uint32_t> droppedEntryPoints;
     };
 
     class ControlFlowAnalyzer
@@ -27,7 +29,8 @@ namespace ps2recomp
     public:
         ControlFlowAnalyzer(const std::vector<Section> &sections,
                             const std::unordered_map<uint32_t, std::vector<uint32_t>> &configuredJumpTableTargetsByAddress,
-                            RecompilerReporter *reporter);
+                            RecompilerReporter *reporter,
+                            bool jalrEntryFallback = true);
 
         ControlFlowAnalysisResult analyze(const Function &function,
                                           const std::vector<Instruction> &instructions,
@@ -37,6 +40,7 @@ namespace ps2recomp
         const std::vector<Section> &m_sections;
         const std::unordered_map<uint32_t, std::vector<uint32_t>> &m_configJumpTableTargetsByAddress;
         RecompilerReporter *m_reporter = nullptr;
+        bool m_jalrEntryFallback = true;
     };
 }
 

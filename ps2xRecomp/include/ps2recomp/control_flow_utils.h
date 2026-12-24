@@ -2,6 +2,7 @@
 #define PS2RECOMP_CONTROL_FLOW_UTILS_H
 
 #include "ps2recomp/instructions.h"
+#include "ps2recomp/types.h"
 
 #include <cstdint>
 
@@ -14,6 +15,9 @@ namespace ps2recomp
 
     inline bool isGuestNop(const Instruction &inst) noexcept
     {
+        if (inst.conditionalAlt) // the patched version does something
+            return false;
+
         const bool sllZero =
             inst.opcode == OPCODE_SPECIAL &&
             inst.function == SPECIAL_SLL &&

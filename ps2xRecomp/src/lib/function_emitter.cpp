@@ -1,4 +1,5 @@
 #include "ps2recomp/Emitters/function_emitter.h"
+#include "ps2recomp/Emitters/fast_function_emitter.h"
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/gif_dma_kick_analyzer.h"
 #include "ps2recomp/instructions.h"
@@ -48,7 +49,10 @@ namespace ps2recomp
             ss << "#include <ps2_recompiled_functions.h>\n";
             ss << "#include <ps2_recompiled_stubs.h>\n\n";
             ss << "#include \"ps2_syscalls.h\"\n";
-            ss << "#include \"ps2_stubs.h\"\n\n";
+            ss << "#include \"ps2_stubs.h\"\n";
+            if (cg.m_registerCache)
+                ss << "#include \"ps2_runtime_fast.h\"\n";
+            ss << "\n";
             ss << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
             ss << "#include \"ps2_log.h\"\n";
             ss << "#endif\n\n";
@@ -88,6 +92,19 @@ namespace ps2recomp
         ss << "    PS_LOG_ENTRY(\"" << sanitizedName << "\");\n";
         ss << "#endif\n";
         ss << "\n";
+        if (cg.m_registerCache)
+        {
+            if (!resumeTargets.empty())
+            {
+                // Nearly every call is a fresh one: it costs one compare.
+                ss << std::hex << "    if (ctx->pc != 0x" << function.start << "u)\n    switch (ctx->pc) {\n";
+                for (uint32_t target : resumeTargets)
+                    ss << "        case 0x" << target << "u: goto label_" << target << ";\n";
+                ss << "        default: break;\n    }\n" << std::dec;
+            }
+            ss << FastFunctionEmitter(cg, function, instructions, analysisResult).emitBody() << "}\n";
+            return ss.str();
+        }
         if (!resumeTargets.empty())
         {
             ss << "    switch (ctx->pc) {\n";

@@ -105,6 +105,7 @@ namespace ps2recomp
         bool isRecompiled = false;
         bool isStub = false;
         bool isSkipped = false;
+        bool isFolded = false; // foldNestedEntries: the function around it is entered at this address instead
     };
 
     // Symbol information
@@ -191,6 +192,15 @@ namespace ps2recomp
         bool patchSyscalls = false;
         bool patchCop0 = true;
         bool patchCache = true;
+        // A function with a register call (jalr) gets an entry at every instruction, like one with an unresolved jr. Such a
+        // call always leaves the function, so it needs none: false makes smaller and faster code that also compiles faster.
+        bool jalrEntryFallback = true;
+        // A piece of code that starts inside a real function which can be entered there is not generated a second time.
+        bool foldNestedEntries = false;
+        // Keep guest registers in C++ locals between labels and calls (FastFunctionEmitter): faster code, same results.
+        bool registerCache = false;
+        // With registerCache: store changed registers only on the way out of a branch, not in front of it. Not measured yet.
+        bool sinkRegisterStores = false;
         std::vector<std::string> skipFunctions;
         std::unordered_map<uint32_t, std::string> patches;
         // Runtime-switchable patches: address -> {instruction word, mask bit}. Both versions are emitted.
