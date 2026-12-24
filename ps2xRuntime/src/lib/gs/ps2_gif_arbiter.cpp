@@ -6,9 +6,65 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 // GIF path of the packet being handed to the GS (0 = unknown), read by the GS dump recorder (gs_frontend.cpp).
 extern uint8_t g_ps2GifCurrentPath;
+
+namespace
+{
+    // PATH3 goes into the GS stage's batch with one copy, and the buffers of held packets go round. An allocation, a cleared
+    // buffer and a free on the other thread for each packet took more than a quarter of the VU1 thread in streets full of
+    // textures. PS2X_GIF_PATH3_DIRECT=0: as before.
+    bool path3Direct()
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2X_GIF_PATH3_DIRECT"); return !(v && v[0] == '0'); }();
+        return on;
+    }
+
+    class PacketBuffers
+    {
+    public:
+        std::vector<uint8_t> copyOf(const uint8_t *first, const uint8_t *last)
+        {
+            std::vector<uint8_t> buffer;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_spare.empty())
+                {
+                    buffer = std::move(m_spare.back());
+                    m_spare.pop_back();
+                    m_bytes -= buffer.capacity();
+                }
+            }
+            buffer.assign(first, last);
+            return buffer;
+        }
+
+        void give(std::vector<uint8_t> &&buffer)
+        {
+            const size_t bytes = buffer.capacity();
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (bytes == 0u || m_bytes + bytes > kMaxBytes || m_spare.size() >= kMaxBuffers)
+                return; // the caller's vector frees it
+            m_bytes += bytes;
+            m_spare.push_back(std::move(buffer));
+        }
+
+    private:
+        static constexpr size_t kMaxBytes = size_t(32u) << 20u;
+        static constexpr size_t kMaxBuffers = 4096u;
+        std::mutex m_mutex;
+        std::vector<std::vector<uint8_t>> m_spare;
+        size_t m_bytes = 0u;
+    };
+
+    PacketBuffers &packetBuffers()
+    {
+        static PacketBuffers *buffers = new PacketBuffers; // never destroyed: a worker may still give one back at exit
+        return *buffers;
+    }
+}
 
 GifArbiter::GifArbiter(ProcessPacketFn processFn)
     : m_processFn(std::move(processFn))
@@ -32,9 +88,9 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
     if (!data || sizeBytes < 16 || !m_processFn)
         return;
 
-    // On the VIF1/VU1 stage (PS2X_VU1_ASYNC=2) a PATH1/PATH2 packet with nothing queued before it goes straight into the
-    // GS stage's batch: the next drain(), which follows at once, would put it there, by way of a buffer of its own.
-    if (pathId != GifPathId::Path3 && m_queue.empty() && !ps2gif::legacyArbiter() &&
+    // On the VIF1/VU1 stage (PS2X_VU1_ASYNC=2) a packet with nothing queued before it goes straight into the GS stage's
+    // batch: the next drain() on this thread would put it there, in this order, by way of a buffer of its own.
+    if ((pathId != GifPathId::Path3 || path3Direct()) && m_queue.empty() && !ps2gif::legacyArbiter() &&
         ps2vif1async::forwardGifBytes(&m_processFn, static_cast<uint8_t>(pathId), data, sizeBytes))
         return;
 
@@ -42,8 +98,7 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
     pkt.pathId = pathId;
     pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
     pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(data, sizeBytes);
-    pkt.data.resize(sizeBytes);
-    std::memcpy(pkt.data.data(), data, sizeBytes);
+    pkt.data.assign(data, data + sizeBytes);
     m_queue.push_back(std::move(pkt));
 }
 
@@ -171,6 +226,13 @@ void ps2gif::splitPackets(const uint8_t *data, uint32_t sizeBytes, std::vector<s
 {
     if (!data)
         return;
+    const auto add = [&out](const uint8_t *first, const uint8_t *last)
+    {
+        if (path3Direct())
+            out.push_back(packetBuffers().copyOf(first, last));
+        else
+            out.emplace_back(first, last);
+    };
     sizeBytes &= ~15u;
     uint32_t start = 0u;
     uint32_t pos = 0u;
@@ -183,12 +245,12 @@ void ps2gif::splitPackets(const uint8_t *data, uint32_t sizeBytes, std::vector<s
             break;
         if (eop)
         {
-            out.emplace_back(data + start, data + pos);
+            add(data + start, data + pos);
             start = pos;
         }
     }
     if (start < sizeBytes)
-        out.emplace_back(data + start, data + sizeBytes);
+        add(data + start, data + sizeBytes);
 }
 
 bool ps2gif::endsAtPacketBoundary(const uint8_t *data, uint32_t sizeBytes)
@@ -235,13 +297,15 @@ uint32_t ps2gif::grantPackets(std::vector<std::vector<uint8_t>> &fifo, GifArbite
     const size_t count = std::min<size_t>(fifo.size(), maxPackets);
     for (size_t i = 0; i < count; ++i)
     {
-        const std::vector<uint8_t> &packet = fifo[i];
+        std::vector<uint8_t> &packet = fifo[i];
         if (packet.size() < 16u)
             continue;
         if (arbiter)
             arbiter->submit(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()), false);
         else if (callback)
             callback(packet.data(), static_cast<uint32_t>(packet.size()));
+        if (path3Direct())
+            packetBuffers().give(std::move(packet));
     }
     fifo.erase(fifo.begin(), fifo.begin() + static_cast<std::ptrdiff_t>(count));
     noteGrant(static_cast<uint32_t>(count), reason);

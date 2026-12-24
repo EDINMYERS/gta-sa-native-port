@@ -382,6 +382,7 @@ namespace ps2vif1async
                     {
                         std::unique_ptr<GifBatch> b = std::move(m_spare.back());
                         m_spare.pop_back();
+                        m_spareBytes -= b->capacity;
                         return b;
                     }
                 }
@@ -394,8 +395,11 @@ namespace ps2vif1async
                 if (b->capacity > (size_t(4u) << 20u))
                     return; // one huge upload: do not keep it
                 std::lock_guard<std::mutex> lock(m_spareMutex);
-                if (m_spare.size() < 256u)
+                if (m_spare.size() < 256u && m_spareBytes + b->capacity <= (size_t(96u) << 20u))
+                {
+                    m_spareBytes += b->capacity;
                     m_spare.push_back(std::move(b));
+                }
             }
 
         private:
@@ -502,6 +506,7 @@ namespace ps2vif1async
             std::unique_ptr<GifBatch> m_batch; // being filled; only touched by this worker's thread
             std::mutex m_spareMutex;
             std::vector<std::unique_ptr<GifBatch>> m_spare;
+            size_t m_spareBytes = 0u;
             uint64_t m_batchBytes = 0u;
             std::thread m_thread;
         };
