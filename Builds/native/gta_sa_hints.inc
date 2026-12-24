@@ -182,6 +182,7 @@ namespace gta_sa_hints
     inline int s_force = -1; // -1 follow the active device, 0 keyboard, 1 controller, 2 flip every 4 s (test)
     inline uint32_t s_lastHash = 0;                       // last hint the game looked up (game thread)
     inline Wordings s_wordings;
+    inline std::string s_poolKeys; // PL_H1 (pool, the wager) with PC keys; its PC wording left out how player 2 joins
 
     constexpr uint32_t kHelpText = 0x007C3B20u, kHelpLast = 0x007C3C20u, kHelpDrawn = 0x007C3D20u; // char[256] each
     // s32: 0 nothing shown, 1 fully shown (timed or permanent), 2 just appeared, 3 fading out at the end of its time,
@@ -237,7 +238,16 @@ namespace gta_sa_hints
             at += static_cast<uint32_t>(text.size()) + 1u;
         }
         s_wordings.build(hints);
+        uint32_t pool = 0;
+        if (hashKey(reinterpret_cast<const uint8_t *>("PL_H1"), pool) && hints.count(pool) != 0)
+            s_poolKeys = hints.at(pool).keys;
         std::cout << "[gta_sa:hints] " << s_addr.size() << " hints follow the device in use (" << bytes << " bytes)" << std::endl;
+    }
+
+    // Texts that begin with "Player 2" speak to the one with the controller, whatever player 1 uses.
+    inline bool forSecondPlayer(const char *text)
+    {
+        return std::strncmp(text, "Player 2", 8) == 0 && ps2x::input::secondPlayerPresent();
     }
 
     // Guest address of the controller wording for this text key, or 0 to let the game look it up.
@@ -252,7 +262,7 @@ namespace gta_sa_hints
         if (it == s_addr.end())
             return 0u;
         s_lastHash = hash;
-        if (!padWanted())
+        if (!padWanted() && !forSecondPlayer(reinterpret_cast<const char *>(gta_sa_frontend::ram(rdram, it->second))))
             return 0u;
         static int s_logs = 0;
         if (s_logs < 20)
@@ -289,7 +299,7 @@ namespace gta_sa_hints
         // a change would count as a new message and show it again for its full time.
         if (state == 0u || state == 3u || state > 4u || shown[0] == 0 || std::memchr(shown, 0, 256) == nullptr)
             return;
-        const std::string *want = s_wordings.other(shown, pad, s_lastHash);
+        const std::string *want = s_wordings.other(shown, pad || forSecondPlayer(shown), s_lastHash);
         if (want == nullptr || want->size() > 255u)
             return;
         char text[256] = {};
@@ -322,10 +332,12 @@ namespace gta_sa_hints
         {"NOCNT2", false, "Player 2 has no controller. Press F4 to continue.", 0u},
         {"NOCNT2", true, "Please connect the controller of player 2 to continue.", 0u},
     };
+    inline uint32_t s_poolWager = 0; // s_poolKeys and the line for player 2
 
     inline bool loadSecondPlayer(PS2Runtime &runtime)
     {
-        uint32_t bytes = 0;
+        const std::string pool = s_poolKeys.empty() ? s_poolKeys : s_poolKeys + "~N~Player 2 press the ~h~START~w~ button to play a 2 player game.";
+        uint32_t bytes = static_cast<uint32_t>(pool.size()) + 1u;
         for (const SecondPlayerText &t : s_secondPlayer)
             bytes += static_cast<uint32_t>(std::strlen(t.text)) + 1u;
         const uint32_t size = (bytes + 0x1Fu) & ~0xFu;
@@ -340,6 +352,8 @@ namespace gta_sa_hints
             t.address = at;
             at += length;
         }
+        std::memcpy(gta_sa_frontend::ram(runtime.memory().getRDRAM(), at), pool.c_str(), pool.size() + 1u);
+        s_poolWager = pool.empty() ? 0u : at;
         return true;
     }
 
@@ -348,8 +362,10 @@ namespace gta_sa_hints
         if (key == 0u || s_secondPlayer[0].address == 0u)
             return 0u;
         const char *name = reinterpret_cast<const char *>(gta_sa_frontend::ram(rdram, key));
-        if ((name[0] != 'P' && name[0] != 'N') || ps2x::input::secondPlayerPresent())
+        if (name[0] != 'P' && name[0] != 'N')
             return 0u;
+        if (ps2x::input::secondPlayerPresent())
+            return s_poolWager != 0u && std::strncmp(name, "PL_H1", 8) == 0 && !padWanted() ? s_poolWager : 0u;
         for (const SecondPlayerText &t : s_secondPlayer)
             if (std::strncmp(name, t.key, 8) == 0 && t.switchedOn == ps2x::input::twoPlayers())
                 return t.address;
