@@ -28,6 +28,8 @@ namespace detail
     constexpr uint32_t kMove = 0x44u, kTurn = 0x50u, kMass = 0x8Cu, kAirResistance = 0x98u, kQuietFrames = 0xB8u, kTypeStatus = 0x36u;
 
     bool inRam(uint32_t address, uint32_t bytes = 0x1000u) { return address != 0u && address < PS2_RAM_SIZE - bytes; }
+    // For what a caller hands over by address: the game thread's stack lies in the last 4 KB, which inRam() turns down.
+    bool valueInRam(uint32_t address) { return inRam(address, 0x20u); }
 
     struct Vec
     {
@@ -137,7 +139,7 @@ namespace detail
     void moveForceWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t physical = getRegU32(ctx, 4), force = getRegU32(ctx, 5);
-        if (s_short && inRam(physical) && inRam(force))
+        if (s_short && inRam(physical) && valueInRam(force))
         {
             Vec f = rd<Vec>(rdram, force);
             const float mass = rd<float>(rdram, physical + kMass);
@@ -154,7 +156,7 @@ namespace detail
                 }
                 break;
             case 0x171F14u: // the lift of a planing boat: the force has the step in it twice; the game's own limit stays
-                if (fixOn(kBoat) && inRam(getRegU32(ctx, 19)))
+                if (fixOn(kBoat) && valueInRam(getRegU32(ctx, 19)))
                 {
                     const float size = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
                     const float limit = 0.008f * rd<float>(rdram, getRegU32(ctx, 19) + 0x14u) * mass * s_step;
@@ -251,18 +253,35 @@ namespace detail
         double used = 0.0;
     };
     GuestFn s_drive = nullptr;
+    void driveCorrected(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt);
+    // PS2X_GTA_STEP_TRACE=2: the drive force of the player's vehicle, per step.
     void driveWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        static const bool s_trace = []() { const char *e = std::getenv("PS2X_GTA_STEP_TRACE"); return e && e[0] == '2'; }();
+        const uint32_t gear = getRegU32(ctx, 6), speed = getRegU32(ctx, 8), revs = getRegU32(ctx, 9), inertia = getRegU32(ctx, 10), gas = getRegU32(ctx, 5), wheels = getRegU32(ctx, 11) & 0xFFu, caller = getRegU32(ctx, 31) - 8u;
+        const float revsBefore = s_trace && valueInRam(revs) ? rd<float>(rdram, revs) : 0.0f;
+        driveCorrected(rdram, ctx, rt);
+        if (!s_trace || !valueInRam(revs) || !valueInRam(speed) || !valueInRam(inertia) || !valueInRam(gear) || !valueInRam(gas))
+            return;
+        const uint32_t ped = rd<uint32_t>(rdram, 0x0070A160u), vehicle = inRam(ped) ? rd<uint32_t>(rdram, ped + 0x5CCu) : 0u;
+        if (vehicle != 0u && revs - vehicle < 0xC00u)
+            std::fprintf(stderr, "[drive] t=%.2f c=%x gear=%u gas=%.2f v=%.4f revs=%.4f>%.4f keep=%.4f wheels=%u step=%.3f force/step=%.6f\n", s_time, caller, rdram[gear],
+                         static_cast<double>(rd<float>(rdram, gas)), static_cast<double>(rd<float>(rdram, speed)), static_cast<double>(revsBefore),
+                         static_cast<double>(rd<float>(rdram, revs)), static_cast<double>(rd<float>(rdram, inertia)), wheels, static_cast<double>(s_step),
+                         static_cast<double>(ctx->f[0] / s_step));
+    }
+    void driveCorrected(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t transmission = getRegU32(ctx, 4), gas = getRegU32(ctx, 5), gear = getRegU32(ctx, 6), speed = getRegU32(ctx, 8);
         const uint32_t revs = getRegU32(ctx, 9), inertia = getRegU32(ctx, 10), caller = getRegU32(ctx, 31) - 8u;
         const uint32_t kind = getRegU32(ctx, 29); // the ninth argument, on the stack
         const bool freeWheels = (getRegU32(ctx, 11) & 0xFFu) == 0u; // no wheel on the ground: the revs just rise with the gas
-        if (!s_short || !inRam(transmission) || !inRam(gas) || !inRam(speed))
+        if (!s_short || !inRam(transmission) || !valueInRam(gas) || !valueInRam(speed))
         {
             s_drive(rdram, ctx, rt);
             return;
         }
-        const bool engine = fixOn(kEngine) && inRam(revs) && inRam(inertia) && inRam(gear) && inRam(kind) && !freeWheels;
+        const bool engine = fixOn(kEngine) && valueInRam(revs) && valueInRam(inertia) && valueInRam(gear) && valueInRam(kind) && !freeWheels;
         const float filterBefore = engine ? rd<float>(rdram, inertia) : 0.0f;
         const float gasNow = rd<float>(rdram, gas), speedNow = rd<float>(rdram, speed);
         const uint8_t gearBefore = engine ? rdram[gear] : 0u, weightKind = engine ? rdram[kind] : 0u;
@@ -317,7 +336,7 @@ namespace detail
     void wheel(GuestFn original, uint32_t burnoutFlag, uint32_t slipSpeed, uint32_t burstSpeed, uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t vehicle = getRegU32(ctx, 4), wheelSpeed = getRegU32(ctx, 7);
-        if (!s_short || !inRam(vehicle) || !inRam(wheelSpeed))
+        if (!s_short || !inRam(vehicle) || !valueInRam(wheelSpeed))
         {
             original(rdram, ctx, rt);
             return;
@@ -354,7 +373,7 @@ namespace detail
     void gunMoveWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t task = getRegU32(ctx, 4), stick = getRegU32(ctx, 5);
-        const bool on = fixOn(kAimWalk) && inRam(task) && inRam(stick);
+        const bool on = fixOn(kAimWalk) && inRam(task) && valueInRam(stick);
         const float before = on ? commandSize(rdram, task + 0x14u) : 0.0f;
         const float limit = rd<float>(rdram, 0x00663CCCu);
         const bool pushed = on && commandSize(rdram, stick) >= limit;
@@ -456,7 +475,7 @@ namespace detail
     void flyingWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t fallSpeed = getRegU32(ctx, 4) + kMove + 8u;
-        if (!fixOn(kFly) || !inRam(fallSpeed))
+        if (!fixOn(kFly) || !valueInRam(fallSpeed))
         {
             s_flying(rdram, ctx, rt);
             return;
@@ -528,7 +547,7 @@ namespace detail
     template <size_t N>
     void engineSoundWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
-        const uint32_t params = getRegU32(ctx, 5), vehicle = inRam(params) ? rd<uint32_t>(rdram, params + 0x10u) : 0u;
+        const uint32_t params = getRegU32(ctx, 5), vehicle = valueInRam(params) ? rd<uint32_t>(rdram, params + 0x10u) : 0u;
         if (!inRam(vehicle))
         {
             s_engineSound[N](rdram, ctx, rt);
