@@ -48,6 +48,10 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#if __has_include("raylib.h")
+#include "raylib.h"
+#define GTA_PCMENU_WINDOW 1
+#endif
 
 extern std::atomic<int> g_ps2xGpuMipmap;  // gs_gpu_backend.cpp: 1 = mipmaps on
 extern std::atomic<int> g_ps2xFullscreen; // ps2_runtime.cpp: 1 = borderless fullscreen (F11 flips it too)
@@ -61,6 +65,8 @@ extern std::atomic<int> g_ps2xGsScale;   // gs_gpu_backend.cpp: drawing resoluti
 extern std::atomic<int> g_ps2xGsMaxScale;      // the largest one this graphics card takes
 extern std::atomic<uint32_t> g_ps2xGsOutput;   // larger pictures are shrunk to this size, width << 16 | height; 0 = off
 extern std::atomic<uint32_t> g_ps2xWindowSize; // ps2_runtime.cpp: window size outside fullscreen, width << 16 | height
+extern std::atomic<int> g_ps2xGameWidescreen;  // ps2_runtime.cpp: 1 = the game draws for 16:9
+extern std::atomic<int> g_ps2xLetterboxRows;   // ps2_runtime.cpp: rows of 448 cut off at the top and the bottom; 0 = none
 #endif
 extern std::atomic<int> g_ps2xMouseInvertY; // ps2_pad.cpp: 1 = mouse up/down inverted (F3 flips it)
 
@@ -125,6 +131,40 @@ namespace gta_sa_pcmenu
     {
         return kAaSamples[level] == 1 || drawScale(s_resolution, level) <= g_ps2xGsMaxScale.load(std::memory_order_relaxed);
     }
+    // The size the picture has in the window (as ps2_runtime.cpp places it), width << 16 | height; 0 = not known.
+    uint32_t shownSize()
+    {
+#if GTA_PCMENU_WINDOW
+        const float width = static_cast<float>(GetScreenWidth()), height = static_cast<float>(GetScreenHeight());
+        if (width < 320.0f || height < 240.0f) // no window yet, or minimized
+            return 0u;
+        static const std::string s_forced = []() { const char *e = std::getenv("PS2X_ASPECT"); return std::string(e ? e : ""); }();
+        const bool wide = g_ps2xGameWidescreen.load(std::memory_order_relaxed) == 1;
+        const int cut = s_forced.empty() && wide ? std::clamp(g_ps2xLetterboxRows.load(std::memory_order_relaxed), 0, 111) : 0;
+        const float part = static_cast<float>(448 - 2 * cut) / 448.0f; // of the rows, shown
+        float aspect = 4.0f / 3.0f / part;
+        if (s_forced == "16:9" || (s_forced.empty() && wide && cut == 0))
+            aspect = 16.0f / 9.0f;
+        else if (!s_forced.empty() && s_forced != "4:3")
+            aspect = 640.0f / 448.0f;
+        const float h = std::min(height, width / aspect);
+        return static_cast<uint32_t>(h * aspect + 0.5f) << 16 | static_cast<uint32_t>(h / part + 0.5f);
+#else
+        return 0u;
+#endif
+    }
+    // Every frame: without anti aliasing (or with FXAA) a picture drawn higher or wider than the window shows it is shrunk
+    // to that size with every drawn pixel counted. The window's own filter takes the nearest two rows and passes over the
+    // others: 1344 rows on 1080 gave edges and thin lines that alternate between sharp and soft. The levels from X2 on
+    // shrink to the chosen resolution (applyPicture). PS2X_GS_OUTPUT is left alone until the player changes something.
+    void followWindow()
+    {
+        static const bool s_given = std::getenv("PS2X_GS_OUTPUT") != nullptr;
+        if (kAaSamples[s_antiAlias] > 1 || (s_given && s_scaleGiven))
+            return;
+        if (const uint32_t size = shownSize())
+            g_ps2xGsOutput.store(size, std::memory_order_relaxed);
+    }
     void applyPicture()
     {
         const Resolution &r = kResolutions[s_resolution];
@@ -132,7 +172,7 @@ namespace gta_sa_pcmenu
         g_ps2xAntiAlias.store(s_antiAlias == 1 ? 1 : 0, std::memory_order_relaxed);
         if (s_scaleGiven)
             return;
-        g_ps2xGsOutput.store(kAaSamples[s_antiAlias] > 1 ? size : 0u, std::memory_order_relaxed);
+        g_ps2xGsOutput.store(kAaSamples[s_antiAlias] > 1 ? size : shownSize(), std::memory_order_relaxed);
         g_ps2xGsScale.store(drawScale(s_resolution, s_antiAlias), std::memory_order_relaxed);
     }
 #endif
@@ -481,6 +521,9 @@ namespace gta_sa_pcmenu
 
     void restoreGameFields(uint8_t *rdram) // called on every gameplay frame
     {
+#if GTA_HAVE_GS_SCALE
+        followWindow();
+#endif
         if (s_restored && s_unsaved) // the menu closed before the value rested
             saveSettings(snapshot(rdram));
         else if (s_restored)
@@ -749,6 +792,7 @@ namespace gta_sa_pcmenu
         ensurePatched(rdram);
 #if GTA_HAVE_GS_SCALE
         lowerAntiAlias();
+        followWindow();
 #endif
         if (!s_restored)
             restoreGameFields(rdram);
