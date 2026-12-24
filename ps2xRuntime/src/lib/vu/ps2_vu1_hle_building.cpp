@@ -51,14 +51,14 @@ namespace hle
             const V one = _mm_set1_ps(1.0f);
 
             V &r(uint32_t n) { return g.r[n]; }
-            void set(uint32_t d, V v, uint32_t m) { g.r[d] = blend(g.r[d], v, m); }
-            void setAcc(V v, uint32_t m) { g.acc = blend(g.acc, v, m); }
-            V ldq(int32_t q) { return ctx.load(q); }
-            V ADD(V a, V b, uint32_t m) { return fmac<AR_ADD>(a, b, Z, m); }
-            V SUB(V a, V b, uint32_t m) { return fmac<AR_SUB>(a, b, Z, m); }
-            V MUL(V a, V b, uint32_t m) { return fmac<AR_MUL>(a, b, Z, m); }
-            V MADD(V a, V b, V acc, uint32_t m) { return fmac<AR_MADD>(a, b, acc, m); }
-            V MSUB(V a, V b, V acc, uint32_t m) { return fmac<AR_MSUB>(a, b, acc, m); }
+            VU_INLINE void set(uint32_t d, V v, uint32_t m) { g.r[d] = blend(g.r[d], v, m); }
+            VU_INLINE void setAcc(V v, uint32_t m) { g.acc = blend(g.acc, v, m); }
+            VU_INLINE V ldq(int32_t q) { return ctx.load(q); }
+            VU_INLINE V ADD(V a, V b, uint32_t m) { return fmac<AR_ADD>(a, b, Z, m); }
+            VU_INLINE V SUB(V a, V b, uint32_t m) { return fmac<AR_SUB>(a, b, Z, m); }
+            VU_INLINE V MUL(V a, V b, uint32_t m) { return fmac<AR_MUL>(a, b, Z, m); }
+            VU_INLINE V MADD(V a, V b, V acc, uint32_t m) { return fmac<AR_MADD>(a, b, acc, m); }
+            VU_INLINE V MSUB(V a, V b, V acc, uint32_t m) { return fmac<AR_MSUB>(a, b, acc, m); }
             int32_t &vi(uint32_t n) { return g.vi[n]; }
         };
 

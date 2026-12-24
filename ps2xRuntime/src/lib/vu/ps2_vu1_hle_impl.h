@@ -9,6 +9,7 @@
 // engines do), and the exact-result rules (zero/underflow -> +-0, overflow -> +-max) with their MAC and
 // status flags. Callers apply the instruction's dest mask.
 
+#include "../ps2_vif1_async.h"
 #include "ps2_vu1_fast_impl.h"
 #include "ps2_vu1_hle.h"
 
@@ -39,33 +40,114 @@ namespace hle
         uint32_t extraSticky = 0;
     };
 
-    // PATH1 packets of one run, [u32 size][bytes]... Not cleared when it grows.
+    // PATH1 packets of one run, [u32 size, 12 bytes unused][bytes]... Not cleared when it grows. On the VIF1/VU1 stage of
+    // PS2X_VU1_ASYNC=2 they lie where the GS stage reads them (ps2vif1async::packetRoom), else in memory of its own.
     class KickBuffer
     {
     public:
+        static constexpr size_t kHead = 16u; // keeps the packets 16-byte aligned
+
+        void begin()
+        {
+            m_size = 0u;
+            m_place = ps2vif1async::packetRoom(kRoom, m_capacity);
+            m_shared = m_place != nullptr;
+            if (!m_shared)
+            {
+                m_place = m_own.get();
+                m_capacity = m_ownCapacity;
+            }
+        }
+        // After the packets were submitted: the memory is the GS stage's now.
+        void submitted()
+        {
+            if (m_shared && m_size != 0u)
+                ps2vif1async::packetsUsed(m_size);
+            m_size = 0u;
+        }
+
         // Room for `bytes` more; returns where they go.
         uint8_t *add(size_t bytes)
         {
             const size_t start = m_size;
             m_size += bytes;
             if (m_size > m_capacity)
-            {
-                const size_t grown = m_size + m_size / 2u + 65536u;
-                std::unique_ptr<uint8_t[]> larger(new uint8_t[grown]);
-                if (start != 0u)
-                    std::memcpy(larger.get(), m_bytes.get(), start);
-                m_bytes = std::move(larger);
-                m_capacity = grown;
-            }
-            return m_bytes.get() + start;
+                grow(start);
+            return m_place + start;
         }
         void clear() { m_size = 0u; }
         size_t size() const { return m_size; }
-        const uint8_t *data() const { return m_bytes.get(); }
+        const uint8_t *data() const { return m_place; }
 
     private:
-        std::unique_ptr<uint8_t[]> m_bytes;
+        static constexpr size_t kRoom = 32768u; // a run rarely has more
+
+        void grow(size_t keep)
+        {
+            const size_t wanted = m_size + m_size / 2u + 65536u;
+            if (m_shared)
+            {
+                uint8_t *larger = ps2vif1async::packetRoom(wanted, m_capacity);
+                if (keep != 0u)
+                    std::memcpy(larger, m_place, keep);
+                m_place = larger;
+                return;
+            }
+            std::unique_ptr<uint8_t[]> larger(new uint8_t[wanted]);
+            if (keep != 0u)
+                std::memcpy(larger.get(), m_place, keep);
+            m_own = std::move(larger);
+            m_ownCapacity = m_capacity = wanted;
+            m_place = m_own.get();
+        }
+
+        std::unique_ptr<uint8_t[]> m_own;
+        size_t m_ownCapacity = 0u;
+        uint8_t *m_place = nullptr;
         size_t m_size = 0u, m_capacity = 0u;
+        bool m_shared = false;
+    };
+
+    // The data memory as it was before a run: each block of it is copied at the first write to it (a whole copy for each of
+    // the 90000 runs a second in a busy street took 5 % of the VU1 thread). Every write must go through Ctx::store, Ctx::isw
+    // or be announced with Ctx::willWrite.
+    class DataUndo
+    {
+    public:
+        static constexpr uint32_t kSize = 0x4000u, kBlock = 512u; // 32 blocks
+
+        void begin() { m_saved = 0u; }
+        VU_INLINE void touch(const uint8_t *data, uint32_t byte)
+        {
+            const uint32_t block = byte / kBlock;
+            if (!((m_saved >> block) & 1u))
+                save(data, block);
+        }
+        void restore(uint8_t *data)
+        {
+            for (uint32_t block = 0; block < kSize / kBlock; ++block)
+                if ((m_saved >> block) & 1u)
+                    std::memcpy(data + block * kBlock, m_bytes + block * kBlock, kBlock);
+            m_saved = 0u;
+        }
+        // Diagnostics: the blocks not saved are still as in `before`.
+        bool complete(const uint8_t *data, const uint8_t *before) const
+        {
+            for (uint32_t block = 0; block < kSize / kBlock; ++block)
+                if (!((m_saved >> block) & 1u) && std::memcmp(data + block * kBlock, before + block * kBlock, kBlock) != 0)
+                    return false;
+            return true;
+        }
+
+    private:
+        VU_NOINLINE void save(const uint8_t *data, uint32_t block)
+        {
+            m_saved |= 1u << block;
+            std::memcpy(m_bytes + block * kBlock, data + block * kBlock, kBlock);
+        }
+
+        uint32_t m_saved = 0u;
+        alignas(64) uint8_t m_bytes[kSize];
     };
 
     struct Ctx
@@ -74,6 +156,7 @@ namespace hle
         uint8_t *data;
         uint32_t dataSize;
         KickBuffer &kicks; // PATH1 packets, submitted when the run succeeds
+        DataUndo &undo;    // for a run that is given up
         uint64_t cycles = 0;          // estimate
         uint32_t stickyOr = 0;        // status sticky bits (Z S U O) accumulated by flag-tracked FMACs
         bool bulk = false;            // the loops of ps2_vu1_hle_bulk.h may be used
@@ -83,10 +166,18 @@ namespace hle
         VU_INLINE uint32_t byteAddr(int32_t qword) const { return (static_cast<uint32_t>(qword) * 16u) & (dataSize - 1u); }
         VU_INLINE float *qf(int32_t qword) { return reinterpret_cast<float *>(data + byteAddr(qword)); }
         VU_INLINE uint32_t *qw(int32_t qword) { return reinterpret_cast<uint32_t *>(data + byteAddr(qword)); }
+        // Before writes to data memory past store / isw: the qwords from qword on (no wrap).
+        VU_INLINE void willWrite(int32_t qword, int32_t qwords)
+        {
+            const uint32_t end = static_cast<uint32_t>(qword + qwords) * 16u;
+            for (uint32_t at = (static_cast<uint32_t>(qword) * 16u) & ~(DataUndo::kBlock - 1u); at < end; at += DataUndo::kBlock)
+                undo.touch(data, at);
+        }
         VU_INLINE __m128 load(int32_t qword) const { return _mm_loadu_ps(reinterpret_cast<const float *>(data + byteAddr(qword))); }
         // SQ with dest component mask (bit c = component c).
         VU_INLINE void store(int32_t qword, __m128 v, uint32_t compMask)
         {
+            undo.touch(data, byteAddr(qword));
             float *p = qf(qword);
             if (compMask == 0xFu)
                 _mm_storeu_ps(p, v);
@@ -106,6 +197,7 @@ namespace hle
         // ISW: the 16-bit value zero-extended into the components of compMask.
         VU_INLINE void isw(int32_t qword, int32_t value, uint32_t compMask)
         {
+            undo.touch(data, byteAddr(qword));
             const uint32_t v = static_cast<uint16_t>(value & 0xFFFF);
             uint32_t *p = qw(qword);
             for (uint32_t c = 0; c < 4u; ++c)
@@ -144,9 +236,9 @@ namespace hle
                 if ((tagLo >> 15) & 1u)
                     break;
             }
-            uint8_t *dst = kicks.add(4u + static_cast<size_t>(off));
+            uint8_t *dst = kicks.add(KickBuffer::kHead + static_cast<size_t>(off));
             std::memcpy(dst, &off, 4);
-            dst += 4u;
+            dst += KickBuffer::kHead;
             for (uint32_t src = source, left = off; left != 0u; src = 0u)
             {
                 const uint32_t n = std::min(left, dataSize - src);
@@ -464,28 +556,27 @@ namespace hle
     class RunMode
     {
     public:
-        RunMode() : m_rounding(std::fegetround())
-        {
-            std::fesetround(FE_TOWARDZERO);
 #if !defined(USE_SSE2NEON)
-            m_csr = _mm_getcsr();
-            _mm_setcsr(m_csr | kCsrFtzDaz);
-#endif
-        }
+        // The control register itself: fesetround does the same in ten times the time, twice for each of the many short runs.
+        RunMode() : m_csr(_mm_getcsr()) { _mm_setcsr(m_csr | kCsrFtzDaz | 0x6000u); }
+        ~RunMode() { _mm_setcsr(m_csr); }
+#else
+        RunMode() : m_rounding(std::fegetround()) { std::fesetround(FE_TOWARDZERO); }
         ~RunMode()
         {
-#if !defined(USE_SSE2NEON)
-            _mm_setcsr(m_csr);
-#endif
             if (m_rounding != -1)
                 std::fesetround(m_rounding);
         }
+#endif
         RunMode(const RunMode &) = delete;
         RunMode &operator=(const RunMode &) = delete;
 
     private:
+#if !defined(USE_SSE2NEON)
+        uint32_t m_csr;
+#else
         int m_rounding;
-        uint32_t m_csr = 0;
+#endif
     };
 
     // The ACC forms MADDA/MSUBA use product sticky flags; OPMULA does not (calculateFmacProductSticky).

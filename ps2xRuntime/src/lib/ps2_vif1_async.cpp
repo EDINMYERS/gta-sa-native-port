@@ -55,6 +55,22 @@ namespace ps2vif1async
 
         using ProcessFn = std::function<void(const uint8_t *, uint32_t)>;
 
+        // PATH1 packets of the native programs: written once by the VIF1/VU1 stage and read where they lie by the GS stage.
+        // The first stage fills a block from front to back and counts as one user; each batch with a packet in it is another.
+        struct PacketBlock
+        {
+            static constexpr size_t kBytes = size_t(256u) << 10u;
+            explicit PacketBlock(size_t size) : memory(new uint8_t[size + 64u]), capacity(size)
+            {
+                bytes = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(memory.get()) + 63u) & ~uintptr_t(63u));
+            }
+            std::atomic<uint32_t> users{1u};
+            std::unique_ptr<uint8_t[]> memory; // not cleared
+            uint8_t *bytes = nullptr;          // 64-byte aligned
+            size_t capacity = 0u;
+            size_t used = 0u; // first stage only
+        };
+
         // What the VIF1/VU1 stage hands to the GS stage in one go. Packets lie behind each other in one buffer, and the
         // batches go round (Worker::takeBatch / giveBatch): a frame has thousands of small packets, and an allocation, a
         // cleared buffer and a free on the other thread for each cost about 15 % of the VU1 thread.
@@ -63,6 +79,7 @@ namespace ps2vif1async
             struct Item
             {
                 const ProcessFn *fn = nullptr; // null: calls[index]
+                const uint8_t *place = nullptr; // in one of `blocks`
                 size_t offset = 0u;            // in bytes, or index = position in `owned`
                 uint32_t size = 0u;
                 uint32_t index = 0u;
@@ -75,6 +92,7 @@ namespace ps2vif1async
             size_t capacity = 0u;
             std::vector<std::vector<uint8_t>> owned;  // packets that came in their own buffer (PATH3)
             std::vector<std::function<void()>> calls; // ordered callbacks (VBlank marker, display registers)
+            std::vector<PacketBlock *> blocks;        // one user each; given back by Worker::giveBatch
 
             uint8_t *reserve(size_t size)
             {
@@ -110,7 +128,9 @@ namespace ps2vif1async
                         continue;
                     }
                     g_ps2GifCurrentPath = item.path;
-                    if (item.owned)
+                    if (item.place)
+                        (*item.fn)(item.place, item.size);
+                    else if (item.owned)
                         (*item.fn)(owned[item.index].data(), item.size);
                     else
                         (*item.fn)(bytes.get() + item.offset, item.size);
@@ -276,6 +296,9 @@ namespace ps2vif1async
                 m_ready.notify_all();
                 if (m_thread.joinable())
                     m_thread.join();
+                for (PacketBlock *block : {m_block, m_lastBlock}) // not to m_next: it may be gone already at exit
+                    if (block && block->users.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
+                        delete block;
             }
 
             void enqueue(std::function<void()> &&job, uint64_t bytes, uint32_t fbrst)
@@ -367,9 +390,40 @@ namespace ps2vif1async
                 item.fn = fn;
                 item.path = path;
                 item.size = size;
-                item.offset = b.used;
-                std::memcpy(b.reserve(size), data, size);
+                if (inRoom(data, size))
+                {
+                    item.place = data;
+                    if (b.blocks.empty() || b.blocks.back() != m_block)
+                    {
+                        m_block->users.fetch_add(1u, std::memory_order_relaxed);
+                        b.blocks.push_back(m_block);
+                    }
+                }
+                else
+                {
+                    item.offset = b.used;
+                    std::memcpy(b.reserve(size), data, size);
+                }
                 pushItem(item);
+            }
+
+            uint8_t *packetRoom(size_t bytes, size_t &capacity)
+            {
+                if (!m_block || m_block->capacity - m_block->used < bytes)
+                {
+                    if (m_lastBlock)
+                        m_next->dropBlock(m_lastBlock);
+                    m_lastBlock = m_block; // the caller may still copy out of it
+                    m_block = m_next->takeBlock(bytes);
+                }
+                capacity = m_block->capacity - m_block->used;
+                return m_block->bytes + m_block->used;
+            }
+
+            void packetsUsed(size_t bytes)
+            {
+                if (m_block)
+                    m_block->used = std::min(m_block->capacity, m_block->used + ((bytes + 63u) & ~size_t(63u)));
             }
 
             // Batches of this (GS) stage: taken by the stage before it, given back when run. They belong to the later stage
@@ -391,6 +445,9 @@ namespace ps2vif1async
 
             void giveBatch(std::unique_ptr<GifBatch> b)
             {
+                for (PacketBlock *block : b->blocks)
+                    dropBlock(block);
+                b->blocks.clear();
                 b->clear();
                 if (b->capacity > (size_t(4u) << 20u))
                     return; // one huge upload: do not keep it
@@ -402,7 +459,45 @@ namespace ps2vif1async
                 }
             }
 
+            // Packet blocks belong to this (GS) stage like the batches.
+            PacketBlock *takeBlock(size_t bytes)
+            {
+                if (bytes <= PacketBlock::kBytes)
+                {
+                    std::lock_guard<std::mutex> lock(m_spareMutex);
+                    if (!m_spareBlocks.empty())
+                    {
+                        PacketBlock *block = m_spareBlocks.back().release();
+                        m_spareBlocks.pop_back();
+                        block->users.store(1u, std::memory_order_relaxed);
+                        block->used = 0u;
+                        return block;
+                    }
+                }
+                return new PacketBlock(std::max(bytes, PacketBlock::kBytes));
+            }
+
+            void dropBlock(PacketBlock *block)
+            {
+                if (block->users.fetch_sub(1u, std::memory_order_acq_rel) != 1u)
+                    return;
+                std::unique_ptr<PacketBlock> own(block);
+                if (own->capacity != PacketBlock::kBytes)
+                    return;
+                std::lock_guard<std::mutex> lock(m_spareMutex);
+                if (m_spareBlocks.size() < 64u)
+                    m_spareBlocks.push_back(std::move(own));
+            }
+
         private:
+            bool inRoom(const uint8_t *data, uint32_t size) const
+            {
+                if (!m_block)
+                    return false;
+                const uintptr_t at = reinterpret_cast<uintptr_t>(data), block = reinterpret_cast<uintptr_t>(m_block->bytes);
+                return at >= block + m_block->used && at + size <= block + m_block->capacity;
+            }
+
             struct Job
             {
                 std::function<void()> fn;
@@ -507,6 +602,9 @@ namespace ps2vif1async
             std::mutex m_spareMutex;
             std::vector<std::unique_ptr<GifBatch>> m_spare;
             size_t m_spareBytes = 0u;
+            std::vector<std::unique_ptr<PacketBlock>> m_spareBlocks;
+            PacketBlock *m_block = nullptr;     // being filled; only touched by this worker's thread
+            PacketBlock *m_lastBlock = nullptr; // the one before it
             uint64_t m_batchBytes = 0u;
             std::thread m_thread;
         };
@@ -662,6 +760,19 @@ namespace ps2vif1async
             return false;
         t_stage1->pushBytes(processFn, path, data, sizeBytes);
         return true;
+    }
+
+    uint8_t *packetRoom(size_t bytes, size_t &capacity)
+    {
+        static const bool on = []() { const char *v = std::getenv("PS2X_VU1_PACKETS_IN_PLACE"); return !(v && v[0] == '0'); }();
+        capacity = 0u;
+        return on && t_stage1 ? t_stage1->packetRoom(bytes, capacity) : nullptr;
+    }
+
+    void packetsUsed(size_t bytes)
+    {
+        if (t_stage1)
+            t_stage1->packetsUsed(bytes);
     }
 
     void sync(const void *owner, Reason reason)

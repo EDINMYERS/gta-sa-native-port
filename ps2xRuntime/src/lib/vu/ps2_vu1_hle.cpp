@@ -208,12 +208,17 @@ namespace hle
                 continue;
 
             thread_local KickBuffer kicks;
-            thread_local std::vector<uint8_t> dataBackup;
-            kicks.clear();
+            thread_local DataUndo undo;
+            kicks.begin();
             const VU1State saved = state;
-            dataBackup.assign(data, data + dataSize);
+            undo.begin();
+            // PS2X_VU1_HLE_UNDO_CHECK=1: compare with a whole copy that no write got past the undo blocks.
+            static const bool check = []() { const char *v = std::getenv("PS2X_VU1_HLE_UNDO_CHECK"); return v && v[0] == '1'; }();
+            thread_local std::vector<uint8_t> before;
+            if (check)
+                before.assign(data, data + dataSize);
             static const bool bulk = kHostVuMode && []() { const char *v = std::getenv("PS2X_VU1_HLE_BULK"); return !(v && v[0] == '0'); }();
-            Ctx ctx{state, data, dataSize, kicks};
+            Ctx ctx{state, data, dataSize, kicks, undo};
             Result r;
             {
                 const RunMode mode;
@@ -223,7 +228,7 @@ namespace hle
                 {
                     g_retried.fetch_add(1u, std::memory_order_relaxed);
                     state = saved;
-                    std::memcpy(data, dataBackup.data(), dataSize);
+                    undo.restore(data);
                     kicks.clear();
                     ctx.bulk = ctx.bulkFailed = false;
                     ctx.cycles = 0;
@@ -231,23 +236,30 @@ namespace hle
                     r = p.run(ctx, state.pc, false);
                 }
             }
+            if (check && !undo.complete(data, before.data()))
+            {
+                static std::atomic<uint32_t> reports{0u};
+                if (reports.fetch_add(1u) < 20u)
+                    std::fprintf(stderr, "[vu1 hle] %s: a write to data memory was not announced (pc %#x)\n", p.name, saved.pc);
+            }
             if ((r == Result::Done || r == Result::Continue) && ctx.cycles <= maxCycles)
             {
                 size_t o = 0;
-                while (o + 4u <= kicks.size())
+                while (o + KickBuffer::kHead <= kicks.size())
                 {
                     uint32_t size;
                     std::memcpy(&size, kicks.data() + o, 4);
-                    submitPath1Packet(gs, memory, kicks.data() + o + 4u, size);
-                    o += 4u + size;
+                    submitPath1Packet(gs, memory, kicks.data() + o + KickBuffer::kHead, size);
+                    o += KickBuffer::kHead + size;
                 }
+                kicks.submitted();
                 cyclesOut = ctx.cycles;
                 programEnded = r == Result::Done;
                 (programEnded ? g_runs : g_partial).fetch_add(1u, std::memory_order_relaxed);
                 return true;
             }
             state = saved;
-            std::memcpy(data, dataBackup.data(), dataSize);
+            undo.restore(data);
             (r == Result::Decline ? g_declined : g_rolledBack).fetch_add(1u, std::memory_order_relaxed);
             return false;
         }

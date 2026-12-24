@@ -7,6 +7,7 @@
 #include "Stubs/DMA.h"
 #include "Stubs/GS.h"
 #include "gs/ps2_gif_path3.h"
+#include "ps2_vif1_async.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -1129,6 +1130,78 @@ void register_ps2_memory_tests()
             const std::vector<uint8_t> expected{0x31u, 0xD1u, 0x32u, 0x33u, 0x34u, 0xD2u};
             t.IsTrue(f.order == expected, "PATH3 packets interleave at PATH2 packet ends and FLUSHA drains PATH3");
             ps2gif::setLegacyOverride(-1);
+        });
+
+        tc.Run("GIF path: PATH1 packets in the GS stage's memory go on in place, in order and unchanged", [](TestCase &t)
+        {
+            struct Seen
+            {
+                const uint8_t *data;
+                uint8_t marker;
+                bool whole;
+            };
+            constexpr uint32_t kSize = 9008u; // tag and 562 qwords of image data
+            const auto fill = [](uint8_t *p, uint8_t marker)
+            {
+                const uint64_t tag[2] = {makeGifTag((kSize - 16u) / 16u, 2u, 1u, true), 0u};
+                std::memcpy(p, tag, 16u);
+                std::memset(p + 16u, marker, kSize - 16u);
+            };
+            std::vector<Seen> seen, sent; // seen: GS stage, sent: VIF1/VU1 stage; both read after sync()
+            bool rooms = true, moved = true;
+            ps2vif1async::setEnabledOverride(2);
+            {
+                PS2Memory mem;
+                GifArbiter arbiter([&](const uint8_t *data, uint32_t sizeBytes)
+                {
+                    const uint8_t marker = data[16];
+                    seen.push_back({data, marker, sizeBytes == kSize && std::all_of(data + 16u, data + sizeBytes, [&](uint8_t b) { return b == marker; })});
+                });
+                mem.initialize();
+                mem.setGifArbiter(&arbiter);
+                size_t none = 1u;
+                t.IsTrue(ps2vif1async::packetRoom(16u, none) == nullptr && none == 0u, "no room away from the first stage");
+                ps2vif1async::enqueue(&mem, [&]()
+                {
+                    std::vector<uint8_t> upload(kSize);
+                    for (uint32_t run = 0; run < 80u; ++run)
+                    {
+                        const uint8_t marker = static_cast<uint8_t>(run * 3u);
+                        size_t capacity = 0u;
+                        uint8_t *room = ps2vif1async::packetRoom(2u * kSize, capacity);
+                        rooms = rooms && room && (reinterpret_cast<uintptr_t>(room) & 63u) == 0u && capacity >= 2u * kSize;
+                        if (!rooms)
+                            return;
+                        fill(room, marker);
+                        if (run % 5u == 4u) // the run needs more than the room has
+                        {
+                            const size_t wanted = capacity + 1u;
+                            uint8_t *larger = ps2vif1async::packetRoom(wanted, capacity);
+                            moved = moved && larger != room && capacity >= wanted;
+                            std::memcpy(larger, room, kSize);
+                            room = larger;
+                        }
+                        fill(room + kSize, static_cast<uint8_t>(marker + 2u));
+                        fill(upload.data(), static_cast<uint8_t>(marker + 1u));
+                        mem.submitGifPacket(GifPathId::Path1, room, kSize);
+                        mem.submitGifPacket(GifPathId::Path3, upload.data(), kSize); // copied: another kind of packet in between
+                        mem.submitGifPacket(GifPathId::Path1, room + kSize, kSize);
+                        ps2vif1async::packetsUsed(2u * kSize);
+                        sent.push_back({room, marker, true});
+                        sent.push_back({nullptr, static_cast<uint8_t>(marker + 1u), true});
+                        sent.push_back({room + kSize, static_cast<uint8_t>(marker + 2u), true});
+                    }
+                }, 0u, 0u);
+                ps2vif1async::sync(&mem, ps2vif1async::Reason::External);
+            }
+            ps2vif1async::setEnabledOverride(-1);
+            t.IsTrue(rooms, "a room should be large enough and aligned");
+            t.IsTrue(moved, "a larger room should be other memory");
+            t.Equals(seen.size(), size_t(240u), "every packet should arrive");
+            bool same = seen.size() == sent.size();
+            for (size_t i = 0; same && i < seen.size(); ++i)
+                same = seen[i].whole && seen[i].marker == sent[i].marker && (!sent[i].data || seen[i].data == sent[i].data);
+            t.IsTrue(same, "packets should arrive in order, unchanged, PATH1 at the place it was written");
         });
 
         tc.Run("GIF path: DIRECT vs PATH3 (queued PATH3 first, masked PATH3 held past the transfer)", [](TestCase &t)

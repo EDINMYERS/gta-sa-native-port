@@ -89,6 +89,13 @@ namespace ps2vif1async
     // The same for a packet that is copied (PATH1, PATH2: many and small). No allocation.
     bool forwardGifBytes(const std::function<void(const uint8_t *, uint32_t)> *processFn, uint8_t path,
                          const uint8_t *data, uint32_t sizeBytes);
+    // Memory for the PATH1 packets of a VU1 run on this thread: forwardGifBytes passes a packet on where it lies there,
+    // without a copy. At least `bytes` free bytes, 64-byte aligned (capacity: how many); the same ones again until
+    // packetsUsed. When the room is too small, the caller asks for more and copies; the old room stays readable until
+    // then. Null away from the VIF1/VU1 stage of PS2X_VU1_ASYNC=2. PS2X_VU1_PACKETS_IN_PLACE=0: always null.
+    uint8_t *packetRoom(size_t bytes, size_t &capacity);
+    // The first `bytes` of the room hold packets that were handed over and must not change any more.
+    void packetsUsed(size_t bytes);
     // True when the owner has queued or running jobs.
     bool busy(const void *owner);
     // True on any VIF1 async worker thread.

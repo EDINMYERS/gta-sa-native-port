@@ -95,6 +95,7 @@ namespace bulk
             !inRange(k975, 0x7u, -30, 30) || !inRange(k1020, 0x1u, -30, 30))
             return false;
         Guard guard;
+        ctx.willWrite(qword, verts * 3);
         const __m128 t = blend(_mm_add_ps(zero, bc(k974, 0)), _mm_mul_ps(bc(k974, 1), _mm_set1_ps(1.0f)), 0x8u);
         const __m128 ambient = blend(zero, _mm_mul_ps(k975, bc(k1020, 0)), 0x7u);
         decompressDayNightLoop(ctx.qf(qword), verts, t, ambient, scale);
@@ -120,6 +121,7 @@ namespace bulk
     {
         if (!contiguous(ctx, qword, verts * 4))
             return false;
+        ctx.willWrite(qword, verts * 4);
         decompressLitLoop(ctx.qf(qword), verts); // integers / 2^n: always exact
         return true;
     }
@@ -200,6 +202,7 @@ namespace bulk
         if (!contiguous(ctx, qword, verts * 4))
             return false;
         Guard guard;
+        ctx.willWrite(qword, verts * 4);
         return skinLoop(ctx, qword, verts) && guard.ok();
     }
 
@@ -259,6 +262,7 @@ namespace bulk
         if (!contiguous(ctx, qword, verts * 4) || !inRange(k0, lanes, -60, 60) || !inRange(k1, 0x7u, -60, 60))
             return false;
         Guard guard;
+        ctx.willWrite(qword, verts * 4);
         bool ok = true;
         if (type == Light::Ambient)
             ambientLoop(ctx.qf(qword), verts, k0);
@@ -353,6 +357,7 @@ namespace bulk
         if (!contiguous(ctx, qword, verts * Stride) || !matrixOk(m, 0x7u))
             return false;
         Guard guard;
+        ctx.willWrite(qword, verts * Stride);
         return cullLoop<Stride>(ctx.qf(qword), verts, m, allCulled) && guard.ok();
     }
 
@@ -436,6 +441,9 @@ namespace bulk
             !usable(k.fogMax) || !inRange(k.sub, 0xFu, -60, 60) || !inRange(k.subAdc, 0xFu, -60, 60))
             return false;
         Guard guard;
+        ctx.willWrite(out, verts * 3);
+        if (out2 >= 0)
+            ctx.willWrite(out2, verts * 3);
         if (out2 >= 0)
             projectLoop<Stride, true>(ctx.qf(qword), ctx.qf(out), ctx.qf(out2), verts, k);
         else
