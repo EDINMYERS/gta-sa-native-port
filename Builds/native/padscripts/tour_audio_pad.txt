@@ -1,0 +1,13 @@
+# For tour_audio.txt: X skips the opening cutscene, then CJ walks, shoots in bursts, and holds Cross and the horn in the car.
+4.0 8 CROSS
+16 6 LY=0
+27 0.8 CIRCLE
+29 0.8 CIRCLE
+31 0.8 CIRCLE
+33 0.8 CIRCLE
+35 0.8 CIRCLE
+37 0.8 CIRCLE
+39 0.8 CIRCLE
+92 4 CROSS
+100 1 L3
+103 1 L3

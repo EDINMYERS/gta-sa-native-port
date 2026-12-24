@@ -1,0 +1,10 @@
+# Every kind of sound once, for a recording (PS2X_AUDIO_CAPTURE=<file.wav>) with the pad script tour_audio_pad.txt: steps, gun,
+# explosions left and right of CJ, thunderstorm, car with radio, siren. Commands: 01B2 give a weapon, 020C explosion (x y z type),
+# 041E radio station, 0397 siren; the others as in tour_vehicles.txt.
+# secs     x       y       z   head  hh mm  weather  name | commands
+ 12   2416.0 -1651.4   12.5   270  12 00   1   Steps
+ 16   2416.0 -1651.4   12.5   270  12 00   1   Gun | 0247 i355 038B 01B2 ped i30 i500
+ 14   2416.0 -1651.4   12.5   270  12 00   1   Explosions left then right | w3000 020C f2418.0 f-1636.0 f13.4 i0 w5000 020C f2418.0 f-1667.0 f13.4 i0
+ 16   1502.9 -1309.9   13.3     0  23 00   8   Thunderstorm
+ 40   2416.0 -1651.4   12.5   270  12 00   1   Car with radio | 0247 i411 038B 00A5 i411 f2420.0 f-1657.5 f13.4 v2 0175 v2 f90 036A ped v2 041E i7
+ 14   2416.0 -1651.4   12.5   270  12 00   1   Siren | 0247 i596 038B 00A5 i596 f2420.0 f-1657.5 f13.4 v2 0175 v2 f90 036A ped v2 0397 v2 i1

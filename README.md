@@ -15,7 +15,7 @@ not an emulator.
 3. **Wait.** The first time, your PC builds the game: 1 to 2 hours. You can keep using it.
 4. **Play.** The game starts by itself. From then on the same file starts it directly.
 
-> **New, still being tested (2026-12-23):** the one-file setup has not been through a complete run on a second PC yet. If it stops with
+> **Tested (2026-12-24):** the one-file setup ran from the disc image to the running game on one PC, not on a second one yet. If it stops with
 > an error, please open an issue with the text it shows.
 
 The setup asks before it installs anything. If you stop it, open the file again: it goes on where it was.
