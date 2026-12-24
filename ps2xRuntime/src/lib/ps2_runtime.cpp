@@ -108,6 +108,7 @@ void main()
     {
         static const bool s_nearest = []() { const char *e = std::getenv("PS2X_PRESENT_FILTER"); return e && std::strcmp(e, "nearest") == 0; }();
         SetTextureFilter(tex, s_nearest ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
+        SetTextureWrap(tex, TEXTURE_WRAP_CLAMP); // else the edge rows and columns mix with those of the opposite edge
     }
 
     void fitFrameTexture(Texture2D &tex, int width, int height)
@@ -833,7 +834,12 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                 break;
             }
             std::memcpy(s_uploadBuffer.data() + dstOffset, s_scratch.data() + srcOffset, copyRowBytes);
+            if (copyWidth < FB_WIDTH) // the last column once more: an enlarged picture mixes the texel beside it into its edge
+                std::memcpy(s_uploadBuffer.data() + dstOffset + copyRowBytes, s_uploadBuffer.data() + dstOffset + copyRowBytes - 4u, 4u);
         }
+        if (copyHeight < FB_HEIGHT) // and the last row
+            std::memcpy(s_uploadBuffer.data() + static_cast<size_t>(copyHeight) * dstRowBytes,
+                        s_uploadBuffer.data() + static_cast<size_t>(copyHeight - 1u) * dstRowBytes, dstRowBytes);
     }
 
     UpdateTexture(tex, s_uploadBuffer.data());
