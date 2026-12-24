@@ -135,10 +135,9 @@ namespace
     static_assert(sizeof(SectionHeader) == 40u);
     static_assert(sizeof(Relocation) == 8u);
 
-    void writeMinimalIrx(TestHost &host, uint32_t address)
+    void writeMinimalIrx(TestHost &host, uint32_t address, uint32_t loadAddress = 0x00010000u)
     {
         constexpr uint32_t codeOffset = 0x100u;
-        constexpr uint32_t loadAddress = 0x00010000u;
 
         ElfHeader header{};
         header.ident[0] = 0x7Fu;
@@ -1052,6 +1051,127 @@ namespace
         std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
     }
 
+    // Registers an RPC server and a thread that sleeps. The server function wakes the thread and waits 100 us with DelayThread;
+    // the thread then does what writeCriticalSectionDmaIrx's does: it starts a sound transfer inside CpuSuspendIntr and stays
+    // in there (marker 0x102F0 = 1) for about 5 ms, far longer than the transfer and the wait. Marker = 2, interrupts back on.
+    // The transfer's interrupt handler copies the marker to 0x102F4. The reply is both words.
+    void writeWaitingRpcDmaIrx(TestHost &host, uint32_t address, uint32_t sid)
+    {
+        constexpr uint32_t codeOffset = 0x100u;
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t registerRpcStub = loadAddress + 0x114u;
+        constexpr uint32_t createThreadStub = loadAddress + 0x144u;
+        constexpr uint32_t startThreadStub = loadAddress + 0x14Cu;
+        constexpr uint32_t sleepThreadStub = loadAddress + 0x154u;
+        constexpr uint32_t wakeupThreadStub = loadAddress + 0x15Cu;
+        constexpr uint32_t delayThreadStub = loadAddress + 0x164u;
+        constexpr uint32_t registerHandlerStub = loadAddress + 0x194u;
+        constexpr uint32_t enableIntrStub = loadAddress + 0x19Cu;
+        constexpr uint32_t suspendIntrStub = loadAddress + 0x1A4u;
+        constexpr uint32_t resumeIntrStub = loadAddress + 0x1ACu;
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = 0x400u; program.memsz = 0x500u; program.flags = 7u; program.align = 4u;
+
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const uint32_t entry[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,                 // addiu sp, -0x20; sw ra, 0x1c(sp)
+            0x3C040001u, 0x34840480u,                 // a0 = server data
+            0x3C050000u | (sid >> 16u), 0x34A50000u | (sid & 0xFFFFu),
+            0x3C060001u, 0x34C60300u,                 // a2 = server function
+            0x3C070001u, 0x34E70400u,                 // a3 = server buffer
+            0xAFA00010u, 0xAFA00014u, 0xAFA00018u,
+            jal(registerRpcStub), 0x00000000u,
+            0x3C040001u, 0x348401D0u,                 // a0 = thread parameters
+            jal(createThreadStub), 0x00000000u,
+            0x3C080001u, 0xAD0202FCu,                 // keep the thread id for the server function
+            0x00402021u, 0x00002821u,                 // a0 = thread id, a1 = 0
+            jal(startThreadStub), 0x00000000u,
+            0x8FBF001Cu, 0x00001021u, 0x27BD0020u, 0x03E00008u, 0x00000000u,
+        };
+        const uint32_t thread[] = {
+            0x24040024u, 0x24050001u,                 // a0 = SPU2 core 0 transfer done (0x24), a1 = 1
+            0x3C060001u, 0x34C602C0u, 0x00003821u,    // a2 = interrupt handler, a3 = 0
+            jal(registerHandlerStub), 0x00000000u,
+            0x24040024u, jal(enableIntrStub), 0x00000000u,
+            jal(sleepThreadStub), 0x00000000u,        // until the server function wakes it
+            0x3C040001u, 0x348402F8u,                 // a0 = &state
+            jal(suspendIntrStub), 0x00000000u,
+            0x3C080001u, 0x24090001u, 0xAD0902F0u,    // marker = 1
+            0x3C0B1F80u, 0x3C090004u, 0xAD6910C0u,    // channel 4: from 0x40000,
+            0x3C090004u, 0x35290010u, 0xAD6910C4u,    // 4 blocks of 16 words,
+            0x3C090100u, 0x35290201u, 0xAD6910C8u,    // to the SPU2, start
+            0x3C0A0001u,                              // t2 = 0x10000
+            0x254AFFFFu, 0x1540FFFEu, 0x00000000u,    // spin until t2 reaches zero
+            0x3C080001u, 0x24090002u, 0xAD0902F0u,    // marker = 2
+            0x3C040001u, 0x8C8402F8u, 0x00000000u,    // a0 = state
+            jal(resumeIntrStub), 0x00000000u,
+            jal(sleepThreadStub), 0x00000000u,
+            0x1000FFFDu, 0x00000000u,                 // sleep again if woken
+        };
+        const uint32_t handler[] = {
+            0x3C020001u, 0x8C4802F0u, 0x00000000u,    // t0 = marker
+            0xAC4802F4u, 0x03E00008u, 0x24020001u,    // seen = t0; return 1
+        };
+        const uint32_t server[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,                 // addiu sp, -0x20; sw ra, 0x1c(sp)
+            0x3C040001u, 0x8C8402FCu, 0x00000000u,    // a0 = thread id
+            jal(wakeupThreadStub), 0x00000000u,
+            0x24040064u,                              // a0 = 100 us
+            jal(delayThreadStub), 0x00000000u,
+            0x8FBF001Cu, 0x3C020001u, 0x344202F0u,    // v0 = &marker: the reply
+            0x27BD0020u, 0x03E00008u, 0x00000000u,
+        };
+        static_assert(sizeof(entry) <= 0x100u && sizeof(thread) <= 0xC0u && sizeof(handler) <= 0x30u && sizeof(server) <= 0x100u);
+        const uint32_t rpcImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x63666973u, 0x0000646Du, // "sifcmd"
+            0x03E00008u, 0x24000011u,                                 // sceSifRegisterRpc
+            0u, 0u,
+        };
+        const uint32_t threadImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x61626874u, 0x00006573u, // "thbase"
+            0x03E00008u, 0x24000004u,                                 // CreateThread
+            0x03E00008u, 0x24000006u,                                 // StartThread
+            0x03E00008u, 0x24000018u,                                 // SleepThread
+            0x03E00008u, 0x24000019u,                                 // WakeupThread
+            0x03E00008u, 0x24000021u,                                 // DelayThread
+            0u, 0u,
+        };
+        const uint32_t interruptImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x72746E69u, 0x006E616Du, // "intrman"
+            0x03E00008u, 0x24000004u,                                 // RegisterIntrHandler
+            0x03E00008u, 0x24000006u,                                 // EnableIntr
+            0x03E00008u, 0x24000011u,                                 // CpuSuspendIntr
+            0x03E00008u, 0x24000012u,                                 // CpuResumeIntr
+            0u, 0u,
+        };
+        const uint32_t threadParameters[] = {0x02000000u, 0u, loadAddress + 0x200u, 0x800u, 0x40u};
+
+        std::vector<uint8_t> segment(program.filesz, 0u);
+        const auto put = [&](uint32_t offset, const void *data, size_t size)
+        { std::memcpy(segment.data() + offset, data, size); };
+        put(0x000u, entry, sizeof(entry));
+        put(0x100u, rpcImports, sizeof(rpcImports));
+        put(0x130u, threadImports, sizeof(threadImports));
+        put(0x180u, interruptImports, sizeof(interruptImports));
+        put(0x1D0u, threadParameters, sizeof(threadParameters));
+        put(0x200u, thread, sizeof(thread));
+        put(0x2C0u, handler, sizeof(handler));
+        put(0x300u, server, sizeof(server));
+        std::memset(host.guest.data() + address, 0, codeOffset + segment.size());
+        std::memcpy(host.guest.data() + address, &header, sizeof(header));
+        std::memcpy(host.guest.data() + address + sizeof(header), &program, sizeof(program));
+        std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+    }
+
     void writeCdvdLifecycleIrx(TestHost &host, uint32_t address)
     {
         constexpr uint32_t codeOffset = 0x100u;
@@ -1711,6 +1831,41 @@ int main()
         iop.runEeCycles(8u * 800000u);
         if (!expect(word(0x000102F0u) == 2u, "The thread should have left its critical section")) return 1;
         if (!expect(word(0x000102F4u) == 2u, "The held-back interrupt must run once interrupts are back on")) return 1;
+
+        // A module's start function runs outside any thread, with interrupts on. If it started in the middle of the section,
+        // the finished transfer's interrupt handler would run there too.
+        iop.reset();
+        writeCriticalSectionDmaIrx(host, 0x100u);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 0, "Critical-section DMA module did not start again")) return 1;
+        iop.runEeCycles(8u * 20000u);
+        if (!expect(word(0x000102F0u) == 1u && word(0x000102F4u) == 0u,
+                    "The thread should be inside its critical section before the second module")) return 1;
+        writeMinimalIrx(host, 0x100u, 0x00011000u);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 7, "The module loaded meanwhile did not start")) return 1;
+        if (!expect(word(0x000102F4u) == 2u, "A module start let an interrupt handler into a critical section")) return 1;
+    }
+
+    iop.reset();
+    {
+        // An RPC server function that waits lets the threads run meanwhile. When its wait is over, one of them can be inside
+        // CpuSuspendIntr: the server function must stay out until that ends, or it takes a finished transfer's interrupt
+        // handler in with it.
+        constexpr uint32_t waitingSid = 0x0001234Fu;
+        writeWaitingRpcDmaIrx(host, 0x100u, waitingSid);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 0, "Waiting RPC module did not start")) return 1;
+        iop.runEeCycles(8u * 2000u); // the thread gets to its SleepThread
+        RpcRequest waitingRequest{};
+        waitingRequest.sid = waitingSid;
+        waitingRequest.receive = {0xA00u, 2u * sizeof(uint32_t)};
+        const uint64_t cyclesBefore = iop.debugSnapshot().emulatorCycles;
+        const RpcResult waitingResult = iop.handleRpc(waitingRequest);
+        const uint64_t cyclesWaited = iop.debugSnapshot().emulatorCycles - cyclesBefore;
+        uint32_t reply[2] = {}; // the thread's marker and what the interrupt handler saw of it
+        std::memcpy(reply, host.guest.data() + 0xA00u, sizeof(reply));
+        if (!expect(waitingResult.handled && reply[0] != 0u, "The waiting RPC server did not let the thread run")) return 1;
+        if (!expect(reply[1] == 2u, "An RPC server that waited let an interrupt handler into a critical section")) return 1;
+        if (!expect(reply[0] == 2u, "An RPC server went on while a thread was inside its critical section")) return 1;
+        if (!expect(cyclesWaited < 400'000u, "The RPC server waited far longer than the critical section")) return 1;
     }
 
     iop.reset();

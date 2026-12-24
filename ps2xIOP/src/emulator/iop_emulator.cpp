@@ -715,12 +715,18 @@ namespace ps2x::iop::detail
             else
                 return;
 
-            // The waiting handler's instruction budget must not be spent by the code that runs meanwhile.
+            // The waiting handler's instruction budget must not be spent by the code that runs meanwhile, and its own
+            // interrupt state must come back: every thread slice ends with interrupts on.
             const uint64_t instructionsBefore = totalInstructions;
+            const uint32_t interruptsBefore = memory.interruptControl();
             const uint64_t giveUp = totalCycles + kGiveUpCycles;
-            while (!ready() && totalCycles < giveUp)
-                runCycles(wakeCycle != 0u ? std::min(kSliceCycles, std::max<uint64_t>(wakeCycle - totalCycles, 1u)) : kSliceCycles);
+            // As in handleRpc, a thread stopped inside CpuSuspendIntr finishes that section first, also when the wait is
+            // over (a delay then runs past wakeCycle). The handler has interrupts on: a DMA that completed meanwhile would
+            // run its interrupt handler in the middle of the section.
+            while ((!ready() || kernel.hasCriticalSectionInProgress()) && totalCycles < giveUp)
+                runCycles(wakeCycle > totalCycles ? std::min(kSliceCycles, wakeCycle - totalCycles) : kSliceCycles);
             totalInstructions = instructionsBefore;
+            memory.setInterruptControl(interruptsBefore);
         }
 
         // The handler stands in for the server's own thread, which only gets the CPU once every ready
@@ -986,6 +992,11 @@ namespace ps2x::iop::detail
             {
                 argc = 0u;
             }
+            // The start function runs outside any thread, like an RPC handler, so the same rule holds: not while a thread is
+            // stopped inside CpuSuspendIntr (see handleRpc, also for the limit).
+            const uint64_t giveUp = totalCycles + kIopClockHz;
+            while (kernel.hasCriticalSectionInProgress() && totalCycles < giveUp)
+                runCycles(2048u);
             const uint32_t startResult = callFunction(module.entry, argc, args, 0u, 0u, module.gp);
             if (args)
                 freeAllocation(args);
