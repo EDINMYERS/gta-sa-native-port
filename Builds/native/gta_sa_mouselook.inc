@@ -64,6 +64,7 @@ namespace detail
         {0x0020DEE0u, false, false, 0, "rocket scope", nullptr},
     };
     inline bool s_log = false, s_direct = true, s_hold = true;
+    inline bool s_wheelOpen = false; // the weapon or radio wheel is open: the mouse picks there, the camera stays (gta_sa_wheels.inc)
     inline float s_lastTargetZ = 0.0f;
     inline uint32_t s_lastCam = 0u, s_lastEntity = 0u;
     inline const View *s_lastView = nullptr;
@@ -129,7 +130,7 @@ namespace detail
     inline void look(uint8_t *m, uint32_t cam, uint32_t target, const View &view)
     {
         float dx = 0.0f, dy = 0.0f;
-        const bool moved = s_direct && ps2x::input::takeMouseLook(dx, dy); // always taken: motion made while blocked is not kept
+        const bool moved = s_direct && ps2x::input::takeMouseLook(dx, dy) && !s_wheelOpen; // always taken: motion made while blocked is not kept
         const float targetZ = rdf(m, target + 8u);
         // The game looks at a point above the target; last frame's height above it is close enough.
         const bool sameCam = s_lastCam == cam;

@@ -1,0 +1,9 @@
+# The same few seconds of movement in quiet places, for comparing speeds at different frame rates (PS2X_GTA_FPS_CAP with
+# PS2X_GTA_STEP_TRACE=1 and -Pad speed_pad.txt). Format as in tour_stops.txt, commands as in tour_vehicles.txt.
+# secs     x       y       z   head  hh mm  weather  name | commands
+ 12    400.0  2502.0   16.5    90  12 00   1   Run
+ 14    400.0  2502.0   16.5    90  12 00   1   Car | 0247 i411 038B 00A5 i411 f395.0 f2502.0 f17.2 v2 0175 v2 f90 036A ped v2
+ 14    400.0  2502.0   16.5    90  12 00   1   Motorcycle | 0247 i522 038B 00A5 i522 f395.0 f2502.0 f17.2 v2 0175 v2 f90 036A ped v2
+ 14    400.0  2502.0   16.5    90  12 00   1   Bicycle | 0247 i481 038B 00A5 i481 f395.0 f2502.0 f17.2 v2 0175 v2 f90 036A ped v2
+ 14    720.0 -1700.0    0.0   180  12 00   1   Boat | 0247 i446 038B 00A5 i446 f721.0 f-1720.0 f0.5 v2 0175 v2 f180 036A ped v2
+ 14    400.0  2502.0   16.5    90  12 00   1   Helicopter | 0247 i487 038B 00A5 i487 f395.0 f2502.0 f17.8 v2 0175 v2 f90 036A ped v2

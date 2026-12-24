@@ -36,6 +36,7 @@
 #include "gta_sa_cheats.inc" // cheat words typed on the keyboard, as on the PC (turned on in apply() below)
 #include "gta_sa_mouselook.inc" // the mouse turns the camera directly (turned on in apply() below)
 #include "gta_sa_tour.inc" // PS2X_GTA_TOUR=<stop list>: unattended world tour (ticked in updatePadsWrap)
+#include "gta_sa_framerate.inc" // PS2X_GTA_FPS_CAP=<n>: more than 60 frames a second (ticked in updatePadsWrap)
 
 #include <atomic>
 #include <chrono>
@@ -426,6 +427,7 @@ namespace detail
                 rdram[0x66804Cu] = 2u;
             s_fps60Set = false;
         }
+        gta_sa_framerate::tick(rdram);
         // PS2X_GTA_NO_GHOSTING=1: the PCSX2 "Remove Ghosting Effects" patch (Silent, PeterDelta; SLUS-20946 2C6BE434).
         // Once: CPostEffects::m_bSeamRemover (0x668C5C, u8) and m_RadiosityFilterPasses (0x668CE4) = 0. Every frame
         // (the init overlay reads them from stream.ini): m_colour{Left,Right}UOffset, m_colour{Top,Bottom}VOffset = 0.
@@ -531,6 +533,7 @@ inline void apply(PS2Runtime &runtime)
     if (ok)
     {
         ps2x::input::setPcKeysEnabled(true); // only with a context source: otherwise keep the generic map
+        gta_sa_framerate::apply(runtime);
         gta_sa_hints::apply(runtime);
         gta_sa_cheats::apply(runtime);
         gta_sa_mouselook::apply(runtime);

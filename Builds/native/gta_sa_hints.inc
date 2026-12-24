@@ -308,12 +308,61 @@ namespace gta_sa_hints
         }
     }
 
+    // Two players: the PS2 texts ask for a controller in "port 2". While player 2 has none, say what to do here.
+    struct SecondPlayerText
+    {
+        const char *key;
+        bool switchedOn; // F4: two players are on, only the controller is missing
+        const char *text;
+        uint32_t address;
+    };
+    inline SecondPlayerText s_secondPlayer[] = {
+        {"PU_2PLN", false, "Two players: press ~h~F4~w~, then any button on the second player's controller.", 0u},
+        {"PU_2PLN", true, "Two players: connect a controller for player 2 and press any button on it.", 0u},
+        {"NOCNT2", false, "Player 2 has no controller. Press F4 to continue.", 0u},
+        {"NOCNT2", true, "Please connect the controller of player 2 to continue.", 0u},
+    };
+
+    inline bool loadSecondPlayer(PS2Runtime &runtime)
+    {
+        uint32_t bytes = 0;
+        for (const SecondPlayerText &t : s_secondPlayer)
+            bytes += static_cast<uint32_t>(std::strlen(t.text)) + 1u;
+        const uint32_t size = (bytes + 0x1Fu) & ~0xFu;
+        const uint32_t top = runtime.reserveAsyncCallbackStack(size, 16u); // as in load()
+        if (top == 0u)
+            return false;
+        uint32_t at = top + 0x10u - size;
+        for (SecondPlayerText &t : s_secondPlayer)
+        {
+            const uint32_t length = static_cast<uint32_t>(std::strlen(t.text)) + 1u;
+            std::memcpy(gta_sa_frontend::ram(runtime.memory().getRDRAM(), at), t.text, length);
+            t.address = at;
+            at += length;
+        }
+        return true;
+    }
+
+    inline uint32_t secondPlayerText(uint8_t *rdram, uint32_t key)
+    {
+        if (key == 0u || s_secondPlayer[0].address == 0u)
+            return 0u;
+        const char *name = reinterpret_cast<const char *>(gta_sa_frontend::ram(rdram, key));
+        if ((name[0] != 'P' && name[0] != 'N') || ps2x::input::secondPlayerPresent())
+            return 0u;
+        for (const SecondPlayerText &t : s_secondPlayer)
+            if (std::strncmp(name, t.key, 8) == 0 && t.switchedOn == ps2x::input::twoPlayers())
+                return t.address;
+        return 0u;
+    }
+
     constexpr uint32_t kTheText = 0x0069FA10u; // the game's one CText (a0 of every CText::Get)
     inline PS2Runtime::RecompiledFunction s_textGet = nullptr;  // 0x18ED90 CText::Get(this, key)
     inline void textGetWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
+        uint32_t hint = 0u;
         if (getRegU32(ctx, 4) == kTheText)
-            if (const uint32_t hint = lookup(rdram, getRegU32(ctx, 5)))
+            if (hint = secondPlayerText(rdram, getRegU32(ctx, 5)); hint != 0u || (hint = lookup(rdram, getRegU32(ctx, 5))) != 0u)
             {
                 setReturnU32(ctx, hint);
                 ctx->pc = getRegU32(ctx, 31);
@@ -335,7 +384,7 @@ namespace gta_sa_hints
         if (!runtime.hasFunction(kTextGet))
             return; // checked before load() reserves guest memory for the controller wordings
         load(runtime);
-        if (s_addr.empty())
+        if (!loadSecondPlayer(runtime) && s_addr.empty())
             return;
         s_textGet = runtime.hasFunction(kTextGet) ? runtime.lookupFunction(kTextGet) : nullptr;
         if (s_textGet == nullptr || !runtime.replaceFunction(kTextGet, &textGetWrap))
@@ -344,6 +393,8 @@ namespace gta_sa_hints
             s_addr.clear();
             return;
         }
+        if (s_addr.empty())
+            return;
         s_drawHelp = runtime.hasFunction(kDrawHelp) ? runtime.lookupFunction(kDrawHelp) : nullptr;
         if (s_drawHelp == nullptr || !runtime.replaceFunction(kDrawHelp, &drawHelpWrap))
             std::cerr << "[gta_sa:hints] could not wrap DrawHelpText; only new hints follow the device" << std::endl;

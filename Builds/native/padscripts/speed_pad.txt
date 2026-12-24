@@ -1,0 +1,4 @@
+# For tour_speed.txt: X skips the opening cutscene, then forward and X for good: CJ runs, vehicles accelerate, helicopters climb.
+# start dur  buttons/sticks
+4.0   8     CROSS
+16    1200  CROSS LY=0

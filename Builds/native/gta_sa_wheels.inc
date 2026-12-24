@@ -1109,6 +1109,7 @@ namespace detail
 
         // -- Selection while open.
         const bool engaged = g.machine.state == State::Opening || g.machine.state == State::Open;
+        gta_sa_mouselook::detail::s_wheelOpen = engaged; // or the mouse would turn the camera while it picks
         if (engaged)
         {
             const bool mouseMoved = host.mouseDx != 0.0f || host.mouseDy != 0.0f;
