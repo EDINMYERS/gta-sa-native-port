@@ -56,7 +56,7 @@ The setup asks before it installs anything. If you stop it, open the file again:
 - 16 GB of memory for building. With less it compiles fewer parts at once, but one part alone was seen taking about 7 GB, so 8 GB may
   not be enough. Close other programs while it builds.
 - A graphics card with OpenGL 4.5 and its newest driver. Without it the game runs, but slowly.
-- A fast processor: on a Ryzen 7 3700X it holds 30 fps everywhere, and with the Frame Limiter off 60 in most places, about 50 on the busiest
+- A fast processor: on a Ryzen 7 3700X it holds 30 fps everywhere, and with the Frame Limiter off 60 in most places, about 55 on the busiest
   street. With four cores it stays close to 30.
 
 ## Features
