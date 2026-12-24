@@ -342,11 +342,37 @@ namespace
             out.reserve(bytes);
             return out;
         }
+        // May this buffer be queued although it is far bigger than its data? Counted until it comes back through give().
+        bool keepOversized(const std::vector<uint8_t> &buffer)
+        {
+            static const bool enabled = []()
+            {
+                const char *v = std::getenv("PS2X_DMA_KEEP_BIG"); // 0: always copy into a smaller buffer
+                return !v || v[0] != '0';
+            }();
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const size_t unused = buffer.capacity() - buffer.size();
+            if (!enabled || m_oversized.size() >= kMaxOversized || m_unusedQueued + unused > kMaxUnusedQueued)
+                return false;
+            m_oversized.push_back({buffer.data(), unused});
+            m_unusedQueued += unused;
+            return true;
+        }
         void give(std::vector<uint8_t> &&buffer)
         {
             std::vector<uint8_t> old = std::move(buffer);
             old.clear();
             std::lock_guard<std::mutex> lock(m_mutex);
+            for (size_t i = 0; i < m_oversized.size(); ++i)
+            {
+                if (m_oversized[i].data == old.data())
+                {
+                    m_unusedQueued -= m_oversized[i].unused;
+                    m_oversized[i] = m_oversized.back();
+                    m_oversized.pop_back();
+                    break;
+                }
+            }
             if (old.capacity() < kMinBytes || m_free.size() >= kMaxBuffers || m_bytes + old.capacity() > kMaxBytes)
                 return; // freed after the lock
             m_bytes += old.capacity();
@@ -355,8 +381,17 @@ namespace
 
     private:
         static constexpr size_t kMinBytes = 4u << 10, kMaxBuffers = 32u, kMaxBytes = static_cast<size_t>(48u) << 20u;
+        // A buffer that is freed instead of given back stays in the list; at worst its room is gone and the copy is back.
+        struct Oversized
+        {
+            const uint8_t *data;
+            size_t unused;
+        };
+        static constexpr size_t kMaxOversized = 32u, kMaxUnusedQueued = static_cast<size_t>(32u) << 20u;
         std::mutex m_mutex;
         std::vector<std::vector<uint8_t>> m_free;
+        std::vector<Oversized> m_oversized;
+        size_t m_unusedQueued = 0u;
         size_t m_bytes = 0u;
     };
 
@@ -1906,8 +1941,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     {
                         size_t &recent = g_recentChainBytes[chainSlot];
                         recent = std::max(chainBuf.size(), recent - recent / 64u);
-                        // A small chain after a big one: don't keep the big buffer queued (bounds the waste to 2x).
-                        if (chainBuf.capacity() > 2u * chainBuf.size() && chainBuf.capacity() > (64u << 10))
+                        // A small chain after a big one: the big buffer goes along as it is while the unused part of all queued
+                        // buffers stays small, else into a smaller one.
+                        if (chainBuf.capacity() > 2u * chainBuf.size() && chainBuf.capacity() > (64u << 10) &&
+                            !chainBuffers().keepOversized(chainBuf))
                         {
                             std::vector<uint8_t> fitting = chainBuffers().take(chainBuf.size());
                             fitting.assign(chainBuf.begin(), chainBuf.end());

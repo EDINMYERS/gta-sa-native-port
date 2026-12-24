@@ -428,6 +428,13 @@ namespace
     // (a TLS read) on each call, so the switches it reads are file-level constants set once at startup.
     // PS2X_CHECKPOINT_STATS=1: every 2^22 checks, print why checkpoints were due.
     const bool g_checkpointStats = std::getenv("PS2X_CHECKPOINT_STATS") != nullptr;
+    // PS2X_EE_QUICK_EVENTS=0: processPendingEvents always looks at every queue, with its locks and clock reads.
+    const bool g_quickEvents = []()
+    {
+        const char *e = std::getenv("PS2X_EE_QUICK_EVENTS");
+        return !e || e[0] != '0';
+    }();
+    uint32_t g_quickEventCalls = 0u; // EE thread only
     // PS2X_EE_CYCLE_RATE=<percent> (100..1000, default 100): the PCSX2 "EE Cycle Rate" overclock. Guest work
     // (loop back-edges, dispatches) counts 100/rate of its cycles, so a busy frame reaches the next VBlank's cycle
     // later and is not held to the host clock while it still has work to do. VBlanks stay on real time (catch-up
@@ -2370,6 +2377,19 @@ void EeScheduler::processPendingEvents()
     assertExecutor();
     if (ps2x_eeprof::g_enabled)
         ps2x_eeprof::report(m_vsyncTick, m_eeCycle, m_rdram);
+    // The guest comes back here ~100,000 times a second, before and after each piece of guest code, and nearly always nothing
+    // has happened: everything below sets m_checkpointPending when it has work. A VBlank that is overdue in host time only
+    // (PS2X_VSYNC_CATCHUP) is seen by checkpointDueSlow and by every 32nd call here.
+    if (g_quickEvents && (++g_quickEventCalls & 31u) != 0u && !m_checkpointPending.load(std::memory_order_acquire) &&
+        !m_stopRequested.load(std::memory_order_acquire) && !m_dmacDrainPending && m_pendingEeTimerInterrupts == 0u)
+    {
+        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (nextEventCycle == 0u || m_eeCycle < nextEventCycle)
+        {
+            applyPendingPreemption();
+            return;
+        }
+    }
     processDueDeadlines();
     if (m_dmacDrainPending)
     {

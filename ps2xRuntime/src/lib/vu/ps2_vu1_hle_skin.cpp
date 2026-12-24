@@ -935,15 +935,14 @@ namespace hle
                 s.pc = 0x1270u;
                 return Result::Continue;
             }
-            int32_t path = vi15;
-            if (stripCull(ctx, top, s.vi[10]) != 0)
-                path = 0x5E5; // 0x1428: everything culled -> 0x2f28
+            const bool allCulled = stripCull(ctx, top, s.vi[10]) != 0;
             if (ctx.bulkFailed)
                 return Result::Rollback;
-            // 0x1430: jr vi15, xtop vi11 in the slot
-            s.vi[15] = path;
+            // 0x1428: everything culled -> vi15 = 0x5e5 (0x2f28, the end). But the jr vi15 at 0x1430 comes right behind that
+            // write and still reads the old value: the packet goes out all the same, with every vertex marked not to draw.
+            s.vi[15] = allCulled ? 0x5E5 : vi15;
             s.vi[11] = top;
-            const uint32_t next = (static_cast<uint32_t>(static_cast<uint16_t>(path)) * 8u) & 0x3FFFu;
+            const uint32_t next = (static_cast<uint32_t>(static_cast<uint16_t>(vi15)) * 8u) & 0x3FFFu;
             if (next == 0x2F28u)
             {
                 s.vi[15] = 0x28;

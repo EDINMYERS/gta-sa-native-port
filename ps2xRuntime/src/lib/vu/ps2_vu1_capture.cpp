@@ -137,6 +137,16 @@ bool ps2vu::capture::enabled()
     return on;
 }
 
+bool ps2vu::capture::ofVu0()
+{
+    static const bool on = []()
+    {
+        const char *v = std::getenv("PS2X_VU0_CAPTURE");
+        return v && *v == '1';
+    }();
+    return on;
+}
+
 bool ps2vu::capture::begin(uint32_t kind, const VU1State &state, const uint8_t *code, uint32_t codeSize,
                            const uint8_t *data, uint32_t dataSize, const PS2Memory *memory, uint32_t startPC,
                            uint32_t maxCycles, uint64_t cycleAtStart, uint32_t engine)
@@ -218,7 +228,7 @@ bool ps2vu::capture::begin(uint32_t kind, const VU1State &state, const uint8_t *
 void ps2vu::capture::onPath1(const uint8_t *data, uint32_t sizeBytes)
 {
     CaptureState &c = cs();
-    if (!c.active)
+    if (!c.active || ofVu0()) // these packets are VU1's, from another thread
         return;
     ++c.gifPackets;
     c.gifBytes += sizeBytes;

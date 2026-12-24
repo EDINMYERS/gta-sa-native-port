@@ -38,7 +38,7 @@ namespace
     void gifDrop(void *, const uint8_t *, uint32_t) {}
 
     // Replays one capture directory (same record format as ps2x_vu1_replay) on `vu`.
-    size_t replayDir(const std::filesystem::path &dir, VU1Interpreter &vu, PS2Memory &mem, GS &gs, size_t limit)
+    size_t replayDir(const std::filesystem::path &dir, VU1Interpreter &vu1, VU1Interpreter &vu0, PS2Memory &mem, GS &gs, size_t limit)
     {
         std::ifstream in(dir / "vu1_capture.bin", std::ios::binary);
         if (!in)
@@ -69,6 +69,10 @@ namespace
             gif.resize(t.gifStoredBytes);
             if (!gif.empty() && !in.read(reinterpret_cast<char *>(gif.data()), gif.size()))
                 break;
+            const bool isVu0 = h.codeSize == PS2_VU0_CODE_SIZE; // PS2X_VU0_CAPTURE
+            VU1Interpreter &vu = isVu0 ? vu0 : vu1;
+            uint8_t *const vuCode = isVu0 ? mem.getVU0Code() : mem.getVU1Code();
+            uint8_t *const vuData = isVu0 ? mem.getVU0Data() : mem.getVU1Data();
             if (h.codeHash != loadedHash)
             {
                 auto it = code.find(h.codeHash);
@@ -81,17 +85,17 @@ namespace
                     if (it->second.empty())
                         std::fprintf(stderr, "warning: missing %s\n", name);
                 }
-                std::memcpy(mem.getVU1Code(), it->second.data(), std::min<size_t>(it->second.size(), PS2_VU1_CODE_SIZE));
-                mem.markVU1CodeModified();
+                std::memcpy(vuCode, it->second.data(), std::min<size_t>(it->second.size(), h.codeSize));
+                isVu0 ? mem.markVU0CodeModified() : mem.markVU1CodeModified();
                 loadedHash = h.codeHash;
             }
-            std::memcpy(mem.getVU1Data(), data.data(), std::min<size_t>(data.size(), PS2_VU1_DATA_SIZE));
+            std::memcpy(vuData, data.data(), std::min<size_t>(data.size(), PS2_VU1_DATA_SIZE));
             std::memcpy(&vu.state(), state.data(), sizeof(VU1State));
             ps2vu::setGifSinkOverride(gifDrop, nullptr);
             if (h.kind == 0u)
-                vu.execute(mem.getVU1Code(), h.codeSize, mem.getVU1Data(), h.dataSize, gs, &mem, h.startPC, h.top, h.itop, h.maxCycles);
+                vu.execute(vuCode, h.codeSize, vuData, h.dataSize, gs, &mem, h.startPC, h.top, h.itop, h.maxCycles);
             else
-                vu.resume(mem.getVU1Code(), h.codeSize, mem.getVU1Data(), h.dataSize, gs, &mem, h.top, h.itop, h.maxCycles);
+                vu.resume(vuCode, h.codeSize, vuData, h.dataSize, gs, &mem, h.top, h.itop, h.maxCycles);
             ps2vu::setGifSinkOverride(nullptr, nullptr);
             ++n;
         }
@@ -137,11 +141,12 @@ int main(int argc, char **argv)
     GS gs; // never reached: PATH1 goes to the sink
     // One interpreter for every capture, so its trace cache (the blocks to emit) holds them all.
     ps2vu::setEngineOverride(ps2vu::Engine::Trace);
-    auto vu = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
+    auto vu1 = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
+    auto vu0 = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU0);
     size_t runs = 0;
     for (const auto &dir : dirs)
     {
-        const size_t n = replayDir(dir, *vu, mem, gs, limit);
+        const size_t n = replayDir(dir, *vu1, *vu0, mem, gs, limit);
         std::printf("%s: %zu runs\n", dir.string().c_str(), n);
         runs += n;
     }

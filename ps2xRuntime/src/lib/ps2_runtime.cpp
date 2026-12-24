@@ -18,6 +18,8 @@
 #include "runtime/host_overlay.h"
 #include "ps2_iop_host.h"
 #include "ps2_audio_stream.h"
+#include "vu/ps2_vu0_native.h"
+#include "vu/ps2_vu1_capture.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "ps2_vif1_async.h"
 #include "ps2_present_upscale.h"
@@ -29,6 +31,7 @@
 #include <fstream>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <chrono>
@@ -355,7 +358,7 @@ namespace
         bool wrapped = false;
     };
 
-    thread_local DispatchHistory g_dispatchHistory;
+    DispatchHistory g_dispatchHistory; // guest code runs on the EE thread only
 
     bool computeFileCrc32(const std::string &path, uint32_t &crcOut)
     {
@@ -397,6 +400,25 @@ namespace
         }
         crcOut = ~crc;
         return true;
+    }
+
+    // PS2X_UNWIND_STATS=1: why guest code goes back to the scheduler (kind of jump, or a return to another pc than the caller's),
+    // the most frequent places first. EE thread only.
+    const bool g_unwindStats = std::getenv("PS2X_UNWIND_STATS") != nullptr;
+    void noteUnwind(char why, uint32_t sourcePc, uint32_t targetPc)
+    {
+        static std::unordered_map<uint64_t, uint64_t> s_counts;
+        static uint64_t s_total = 0u;
+        ++s_counts[(static_cast<uint64_t>(static_cast<uint8_t>(why)) << 32u) | sourcePc];
+        if ((++s_total % 500000u) != 0u)
+            return;
+        std::vector<std::pair<uint64_t, uint64_t>> top(s_counts.begin(), s_counts.end());
+        std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        std::fprintf(stderr, "[unwind:why] total=%llu places=%zu last target 0x%x top:", static_cast<unsigned long long>(s_total), top.size(), targetPc);
+        for (size_t i = 0; i < std::min<size_t>(top.size(), 24u); ++i)
+            std::fprintf(stderr, " %c%x=%llu", static_cast<char>(top[i].first >> 32u), static_cast<uint32_t>(top[i].first),
+                         static_cast<unsigned long long>(top[i].second));
+        std::fputc('\n', stderr);
     }
 
     void pushDispatchPc(uint32_t pc)
@@ -1894,19 +1916,68 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
 // root 0x88F520 continued at 0x88F538 with the child's $sp and returned through a garbage $ra).
 namespace ps2x_unwind
 {
-    thread_local bool g_guestUnwinding = false;
+    bool g_guestUnwinding = false; // EE thread only, like the guest code itself
     void clear() noexcept { g_guestUnwinding = false; }
     void request() noexcept { g_guestUnwinding = true; }
     bool active() noexcept { return g_guestUnwinding; }
 }
 
-bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
-                                     R5900Context *ctx,
-                                     uint32_t targetPc,
-                                     uint32_t sourcePc,
-                                     uint32_t fallthroughPc,
-                                     GuestBranchKind kind,
-                                     const char *debugName)
+#if !defined(PS2X_GUEST_CALL_SHORT) // ps2_runtime.h without the short call: generated code comes here directly
+#define dispatchGuestBranchLong dispatchGuestBranch
+#else
+// The usual call: a function of the main program that returns behind the call. Everything else goes the long way below, which
+// does the same in the same order.
+bool PS2Runtime::dispatchGuestCall(uint8_t *rdram, R5900Context *ctx, uint64_t targetAndReturnPc)
+{
+    const uint32_t targetPc = static_cast<uint32_t>(targetAndReturnPc);
+    const uint32_t returnPc = static_cast<uint32_t>(targetAndReturnPc >> 32);
+    // A target below the table or between two instructions gives a slot far beyond its end.
+    const uint32_t tableSlot = std::rotr(targetPc - g_ps2RecompiledFunctionTableBase, 2);
+    RecompiledFunction targetFn = tableSlot < g_ps2RecompiledFunctionTableSlotCount ? g_ps2RecompiledFunctionTable[tableSlot] : nullptr;
+    if (targetFn == nullptr || g_countLookups || !m_eeScheduler) [[unlikely]]
+    {
+        uint32_t instruction = 0u; // JAL or JALR, for the report of a missing function
+        if (rdram != nullptr && returnPc - 8u <= PS2_RAM_SIZE - 4u)
+            std::memcpy(&instruction, rdram + (returnPc - 8u), sizeof(instruction));
+        const bool direct = (instruction >> 26) == 3u;
+        return dispatchGuestBranchLong(rdram, ctx, targetPc, returnPc - 8u, returnPc,
+                                       direct ? GuestBranchKind::DirectCall : GuestBranchKind::IndirectCall, direct ? "JAL" : "JALR");
+    }
+
+    ctx->pc = targetPc;
+    if (m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles)) [[unlikely]]
+    {
+        ps2x_unwind::g_guestUnwinding = true;
+        if (g_unwindStats)
+            noteUnwind('c', returnPc - 8u, targetPc);
+        return false;
+    }
+    pushDispatchPc(targetPc);
+    targetFn(rdram, ctx, this);
+
+    if (ctx->pc == returnPc && !ps2x_unwind::g_guestUnwinding && !isStopRequested()) [[likely]]
+        return true;
+    if (isStopRequested() || ctx->pc == 0u || ps2x_unwind::g_guestUnwinding)
+        return false;
+    if (ctx->pc == targetPc) // a host stub that never sets pc
+    {
+        ctx->pc = returnPc;
+        return true;
+    }
+    if (g_unwindStats)
+        noteUnwind('r', returnPc - 8u, ctx->pc);
+    ps2x_unwind::g_guestUnwinding = true;
+    return false;
+}
+#endif
+
+bool PS2Runtime::dispatchGuestBranchLong(uint8_t *rdram,
+                                         R5900Context *ctx,
+                                         uint32_t targetPc,
+                                         uint32_t sourcePc,
+                                         uint32_t fallthroughPc,
+                                         GuestBranchKind kind,
+                                         const char *debugName)
 {
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
@@ -1917,6 +1988,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
     {
         ps2x_unwind::g_guestUnwinding = true;
+        if (g_unwindStats)
+            noteUnwind('c', sourcePc, targetPc);
         return false;
     }
 
@@ -1933,6 +2006,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 
         ctx->pc = targetPc;
         ps2x_unwind::g_guestUnwinding = true;
+        if (g_unwindStats)
+            noteUnwind('j', sourcePc, targetPc);
         return false;
     }
 
@@ -1994,6 +2069,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     if (ctx->pc != fallthroughPc)
     {
         ps2x_unwind::g_guestUnwinding = true;
+        if (g_unwindStats)
+            noteUnwind('r', sourcePc, ctx->pc);
         return false;
     }
     return true;
@@ -2026,12 +2103,27 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     }
 
     EeProfileScope eeProfile(ps2x_eeprof::kVu0);
+    const uint32_t nativeMode = ps2vu::vu0NativeMode();
+    static VU1State s_native; // one guest thread runs at a time
+    bool native = false;
+    if (nativeMode != 0u && !(ps2vu::capture::enabled() && ps2vu::capture::ofVu0()))
+    {
+        copyVu0ContextToState(ctx, s_native);
+        native = ps2vu::runVu0Native(s_native, vu0Code, PS2_VU0_CODE_SIZE, startPC);
+        if (native && nativeMode == 1u)
+        {
+            copyVu0StateToContext(s_native, ctx);
+            return;
+        }
+    }
     m_vu0.reset();
     copyVu0ContextToState(ctx, m_vu0.state());
     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                   vu0Data, PS2_VU0_DATA_SIZE,
                   m_gs, &m_memory,
                   startPC, 0u, ctx->vu0_itop, 4096);
+    if (native)
+        ps2vu::compareVu0Runs(m_vu0.state(), s_native, startPC);
     copyVu0StateToContext(m_vu0.state(), ctx);
 }
 
@@ -2912,6 +3004,8 @@ bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
     if (due)
     {
         ps2x_unwind::g_guestUnwinding = true;
+        if (g_unwindStats)
+            noteUnwind('l', 0u, 0u);
     }
     return due;
 }

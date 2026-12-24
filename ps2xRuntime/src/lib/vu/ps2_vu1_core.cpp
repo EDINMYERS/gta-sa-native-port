@@ -1815,9 +1815,9 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_state.vf[0][3] = 1.0f;
     if (m_unit == Unit::VU1 && vu1StatsEnabled())
         vu1Stats().executes.fetch_add(1u, std::memory_order_relaxed);
-    if (m_unit == Unit::VU1 && ps2vu::capture::enabled())
+    if (ps2vu::capture::enabled() && ps2vu::capture::ofVu0() == (m_unit == Unit::VU0))
     {
-        const uint64_t before = ps2vu::fastEngineSelected() ? fastFor(this, true, m_state).cycle() : m_cycle;
+        const uint64_t before = ps2vu::fastEngineSelected() ? fastFor(this, m_unit == Unit::VU1, m_state).cycle() : m_cycle;
         const bool recording = ps2vu::capture::begin(0u, m_state, vuCode, codeSize, vuData, dataSize, memory,
                                                      m_state.pc, maxCycles, before, ps2vu::fastEngineSelected() ? 1u : 0u);
         const auto t0 = std::chrono::steady_clock::now();
@@ -1848,7 +1848,7 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     m_stopRequested = false;
     if (ps2vu::fastEngineSelected())
         fastFor(this, m_unit == Unit::VU1, m_state).clearStop();
-    if (m_unit == Unit::VU1 && ps2vu::capture::enabled())
+    if (m_unit == Unit::VU1 && ps2vu::capture::enabled() && !ps2vu::capture::ofVu0())
     {
         const uint64_t before = ps2vu::fastEngineSelected() ? fastFor(this, true, m_state).cycle() : m_cycle;
         const bool recording = ps2vu::capture::begin(1u, m_state, vuCode, codeSize, vuData, dataSize, memory,

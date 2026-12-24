@@ -11,6 +11,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
+#include "vu/ps2_vu0_native.h"
 #include "vu/ps2_vu1_aot.h"
 #include "vu/ps2_vu1_capture.h"
 #include "vu/ps2_vu1_fast.h"
@@ -112,6 +113,7 @@ namespace
         const char *name;
         ps2vu::Engine kind;
         bool hle = false; // the engine plus PS2X_VU1_HLE
+        bool vu0Native = false; // native VU0 programs (ps2_vu0_native.h)
         double totalNs = 0.0;
         std::vector<double> recordNs; // per record, summed over the timed passes (--profile)
         ps2vu::AotStats aot{}; // aot engine: counters of the first (warm-up) pass
@@ -128,7 +130,8 @@ namespace
             ps2vu::hle::resetStats();
         if (engine.kind == ps2vu::Engine::Aot)
             ps2vu::aotResetStats();
-        auto vu = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
+        auto vu1 = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
+        auto vu0 = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU0);
         uint64_t loadedHash = ~0ull;
         std::vector<uint8_t> gifOut;
         if (keepResults)
@@ -136,29 +139,36 @@ namespace
         for (size_t idx = 0; idx < records.size(); ++idx)
         {
             const Record &r = records[idx];
+            const bool isVu0 = r.header.codeSize == PS2_VU0_CODE_SIZE; // PS2X_VU0_CAPTURE
+            VU1Interpreter *const vu = isVu0 ? vu0.get() : vu1.get();
+            uint8_t *const vuCode = isVu0 ? mem.getVU0Code() : mem.getVU1Code();
+            uint8_t *const vuData = isVu0 ? mem.getVU0Data() : mem.getVU1Data();
             if (r.header.codeHash != loadedHash)
             {
                 const auto it = code.find(r.header.codeHash);
                 if (it != code.end())
                 {
-                    std::memcpy(mem.getVU1Code(), it->second.data(), std::min<size_t>(it->second.size(), PS2_VU1_CODE_SIZE));
-                    mem.markVU1CodeModified();
+                    std::memcpy(vuCode, it->second.data(), std::min<size_t>(it->second.size(), r.header.codeSize));
+                    isVu0 ? mem.markVU0CodeModified() : mem.markVU1CodeModified();
                 }
                 loadedHash = r.header.codeHash;
             }
             // Records need not follow each other (PS2X_VU1_CAPTURE_EVERY): drop what the last one left in the pipelines.
             vu->reset();
-            std::memcpy(mem.getVU1Data(), r.data.data(), std::min<size_t>(r.data.size(), PS2_VU1_DATA_SIZE));
+            std::memcpy(vuData, r.data.data(), std::min<size_t>(r.data.size(), PS2_VU1_DATA_SIZE));
             std::memcpy(&vu->state(), r.state.data(), sizeof(VU1State));
             gifOut.clear();
             ps2vu::setGifSinkOverride(gifSink, &gifOut);
             const uint64_t before = vu->state().cycles;
             const auto t0 = std::chrono::steady_clock::now();
-            if (r.header.kind == 0u)
-                vu->execute(mem.getVU1Code(), r.header.codeSize, mem.getVU1Data(), r.header.dataSize, gs, &mem,
+            uint64_t nativeCycles = 0u;
+            if (engine.vu0Native && isVu0 && ps2vu::runVu0Native(vu->state(), vuCode, r.header.codeSize, r.header.startPC, &nativeCycles))
+                vu->state().cycles += nativeCycles;
+            else if (r.header.kind == 0u)
+                vu->execute(vuCode, r.header.codeSize, vuData, r.header.dataSize, gs, &mem,
                             r.header.startPC, r.header.top, r.header.itop, r.header.maxCycles);
             else
-                vu->resume(mem.getVU1Code(), r.header.codeSize, mem.getVU1Data(), r.header.dataSize, gs, &mem,
+                vu->resume(vuCode, r.header.codeSize, vuData, r.header.dataSize, gs, &mem,
                            r.header.top, r.header.itop, r.header.maxCycles);
             const auto t1 = std::chrono::steady_clock::now();
             ps2vu::setGifSinkOverride(nullptr, nullptr);
@@ -169,14 +179,14 @@ namespace
             if (keepResults)
             {
                 Result &res = engine.results[idx];
-                res.dataHash = ps2vu::hash64(mem.getVU1Data(), r.header.dataSize);
+                res.dataHash = ps2vu::hash64(vuData, r.header.dataSize);
                 res.regsHash = ps2vu::hashVuRegs(vu->state());
                 res.cycles = vu->state().cycles - before;
                 res.gif = gifOut;
                 if (engine.hle || engine.kind == ps2vu::Engine::Reference)
                 {
                     res.state = vu->state();
-                    res.data.assign(mem.getVU1Data(), mem.getVU1Data() + r.header.dataSize);
+                    res.data.assign(vuData, vuData + r.header.dataSize);
                 }
             }
         }
@@ -343,6 +353,11 @@ int main(int argc, char **argv)
         engines.push_back({"aot", ps2vu::Engine::Aot});
     if (has("hle"))
         engines.push_back({"hle", ps2vu::Engine::Aot, true});
+    if (has("vu0")) // native VU0 programs (PS2X_VU0_CAPTURE records), the rest on the trace engine
+    {
+        engines.push_back({"vu0", ps2vu::Engine::Trace});
+        engines.back().vu0Native = true;
+    }
 
     uint64_t captureGifBytes = 0, resumes = 0;
     for (const Record &r : records)
@@ -513,8 +528,8 @@ int main(int argc, char **argv)
             if (a.dataHash != b.dataHash || a.regsHash != b.regsHash || a.cycles != b.cycles || a.gif != b.gif)
             {
                 if (mismatches < 10u || verbose)
-                    std::printf("  %s/%s mismatch #%zu: data %d regs %d cycles %llu/%llu gif %zu/%zu bytes%s\n",
-                                engines[0].name, engines[e].name, i, a.dataHash != b.dataHash, a.regsHash != b.regsHash,
+                    std::printf("  %s/%s mismatch #%zu (pc %04x to %04x): data %d regs %d cycles %llu/%llu gif %zu/%zu bytes%s\n",
+                                engines[0].name, engines[e].name, i, records[i].header.startPC, a.state.pc, a.dataHash != b.dataHash, a.regsHash != b.regsHash,
                                 static_cast<unsigned long long>(a.cycles), static_cast<unsigned long long>(b.cycles),
                                 a.gif.size(), b.gif.size(), a.gif == b.gif ? "" : " (differ)");
                 ++mismatches;

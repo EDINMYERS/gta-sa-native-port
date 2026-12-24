@@ -11,6 +11,7 @@
 //
 // PS2X_VU1_CAPTURE_MAX=N   records to write (default 2000)
 // PS2X_VU1_CAPTURE_SKIP=N  VU1 runs to skip before the first record (default 0)
+// PS2X_VU0_CAPTURE=1       records VU0 programs instead of VU1 programs
 
 #include <cstddef>
 #include <cstdint>
@@ -65,6 +66,7 @@ namespace ps2vu
     namespace capture
     {
         bool enabled();
+        bool ofVu0(); // PS2X_VU0_CAPTURE=1: record the VU0 programs (VCALLMS) instead; same files, 4 KB of code and of data
         // True when this run is recorded; then end() must follow.
         bool begin(uint32_t kind, const VU1State &state, const uint8_t *code, uint32_t codeSize, const uint8_t *data,
                    uint32_t dataSize, const PS2Memory *memory, uint32_t startPC, uint32_t maxCycles, uint64_t cycleAtStart,

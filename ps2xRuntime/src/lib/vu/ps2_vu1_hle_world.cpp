@@ -21,9 +21,7 @@ namespace hle
     namespace
     {
         constexpr uint32_t kCodeEnd = 0x2648u;
-        // WIP: the native strip cull below matches the reference on airport (3000/3000) but not on 8 cutscene2
-        // runs (it reports "all culled" where the reference does not), so it stays off until that is found.
-        constexpr bool kStripCullNative = false;
+        constexpr bool kStripCullNative = true;
 
         VU_INLINE __m128 vfReg(const Ctx &ctx, uint32_t r) { return _mm_loadu_ps(ctx.s.vf[r]); }
 
@@ -192,6 +190,15 @@ namespace hle
         const __m128 vf05x = bc(fmac<AR_ADD>(vf00, _mm_set1_ps(1.0f / 4096.0f), _mm_setzero_ps(), 0x1u), 0);
 
         decompress(ctx, top, itop, vf01, vf03, vf04, vf05x);
+        // The loop does 4 vertices a round and keeps the position of the 4th in vf22 (0x288). A round that ends at its 2nd or 3rd
+        // vertex has read the 4th already, from behind the strip. One path of the projection leaves vf22 as it is until the end.
+        if (itop >= 2)
+        {
+            const int32_t k = ((itop - 2) >> 2) * 4 + 3;
+            const __m128 raw = ctx.load(top + 3 * k);
+            const __m128 pos = k < itop ? raw : fmac<AR_MUL>(itof(raw, 0), _mm_set1_ps(1.0f / 128.0f), _mm_setzero_ps(), 0x7u);
+            wr(s.vf[22], pos, 0x7u);
+        }
 
         // Registers live at the hand-off (vf01.xw; vi09-vi15), plus the loop constants for good measure.
         st(s.vf[1], vf01);
@@ -217,10 +224,11 @@ namespace hle
             next = (static_cast<uint32_t>(static_cast<uint16_t>(s.vi[15])) * 8u) & 0x3FFFu; // jr vi15
         else if (kStripCullNative && s.vi[4] == 0 && itop >= 3)
         {
-            // Strip cull, then 0x798: all culled -> vi15 = 0x48b (0x2458, end); jr vi15 (xtop vi11 in the slot).
+            // Strip cull, then 0x798: all culled -> vi15 = 0x48b (0x2458, end); jr vi15 (xtop vi11 in the slot). The jr comes
+            // right behind the write of vi15 and still reads the old value, so the packet goes out in either case.
+            next = (static_cast<uint32_t>(static_cast<uint16_t>(s.vi[15])) * 8u) & 0x3FFFu;
             if (stripCull(ctx, top, vi10) != 0)
                 s.vi[15] = 0x48B;
-            next = (static_cast<uint32_t>(static_cast<uint16_t>(s.vi[15])) * 8u) & 0x3FFFu;
         }
         else
             next = s.vi[4] == 0 ? 0x5F0u : 0x388u;
