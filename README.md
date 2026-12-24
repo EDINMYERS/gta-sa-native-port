@@ -56,14 +56,15 @@ The setup asks before it installs anything. If you stop it, open the file again:
 - 16 GB of memory for building. With less it compiles fewer parts at once, but one part alone was seen taking about 7 GB, so 8 GB may
   not be enough. Close other programs while it builds.
 - A graphics card with OpenGL 4.5 and its newest driver. Without it the game runs, but slowly.
-- A fast processor: on a Ryzen 7 3700X it runs at 30 fps almost everywhere, 27 in the busiest places.
+- A fast processor: on a Ryzen 7 3700X it holds 30 fps everywhere, and with the Frame Limiter off 60 in most places, 48 to 57 on the busiest
+  street. With four cores it stays close to 30.
 
 ## Features
 
 - Keyboard and mouse as in the 2005 PC version, with the mouse turning the camera directly, or a controller. Switch at any
   time. The hints on screen name PS2 buttons; if the 2005 PC game is installed in its usual folder, they name PC keys and follow the
   device you use.
-- **Two players** (new, not played yet): F4 switches it on and off. With one controller, that is player 2, and keyboard and mouse stay
+- **Two players** (new): F4 switches it on and off. With one controller, that is player 2, and keyboard and mouse stay
   player 1. With two controllers, each player has one.
 - Display menu with an **Advanced** page: resolution from 640 x 480 to 3840 x 2160 (4:3 and 16:9), upscaling (FSR 1), anti aliasing
   (FXAA or X2 to X16), widescreen, 60 fps, mip mapping, fullscreen. F11 switches fullscreen too.
@@ -75,7 +76,8 @@ All keys: [controls](Documentation/controls_2026-12-15.md).
 ## Status
 
 Work in progress. The game boots, plays the intro, cutscenes and missions, saves and loads. All cities and the countryside have been
-visited in a test tour; most missions have not been played yet. What changed last and what is next: [changes](Documentation/changes_2026-12-23.md).
+visited in test tours (214 places); every mission has been started, most have not been played to the end yet. What changed last and what is
+next: [changes](Documentation/changes_2026-12-24.md).
 
 ## For developers
 
