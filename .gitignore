@@ -18,6 +18,7 @@
 !/Builds/native/*.cpp
 !/Builds/native/*.manifest
 !/Builds/native/CMakeLists.txt
+!/Builds/native/hot_functions.txt
 !/Builds/native/padscripts/
 /Builds/config/rendered/
 /Tools/strata/opencode-home/opencode/service.json

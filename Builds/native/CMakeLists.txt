@@ -158,6 +158,14 @@ if(MSVC)
     target_compile_options(gta_sa_native PRIVATE /FS /bigobj /MP)
     # Linker map: lets Tools\Resolve-SamplerRvas.ps1 name runtime functions from PS2X_EE_SAMPLER output.
     target_link_options(gta_sa_native PRIVATE "/MAP:$<TARGET_FILE_DIR:gta_sa_native>/gta_sa_native.map")
+    # The functions that profiles saw running are linked side by side; they lay all over 150 MB of code, on a page each.
+    # The linker skips names that no longer exist. Only the link step changes, nothing is compiled again.
+    set(GTA_ORDER_FILE "${CMAKE_CURRENT_SOURCE_DIR}/hot_functions.txt")
+    option(GTA_ORDER "Link the often used functions side by side (hot_functions.txt)" ON)
+    if(GTA_ORDER AND EXISTS "${GTA_ORDER_FILE}")
+        target_link_options(gta_sa_native PRIVATE "/ORDER:@${GTA_ORDER_FILE}")
+        set_property(TARGET gta_sa_native APPEND PROPERTY LINK_DEPENDS "${GTA_ORDER_FILE}")
+    endif()
     # UTF-8 as the program's code page: names in any alphabet work. Link step only, nothing is compiled again.
     target_sources(gta_sa_native PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/utf8.manifest")
 endif()
