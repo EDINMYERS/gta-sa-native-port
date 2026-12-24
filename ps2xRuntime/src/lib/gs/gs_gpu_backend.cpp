@@ -59,8 +59,9 @@ std::atomic<int> g_ps2xGsScale{[]() {
 }()};
 // The largest drawing resolution this graphics card can take (its texture size and memory); 12 until the renderer has started.
 std::atomic<int> g_ps2xGsMaxScale{12};
-// Anti-aliasing: a picture drawn larger than this size (width << 16 | height) is shrunk to it on the graphics card, every
-// drawn pixel counted. 0 (default) = frames keep the drawn size. PS2X_GS_OUTPUT=<width>x<height> sets the start value.
+// A picture drawn wider or higher than this size (width << 16 | height) is shrunk to it on the graphics card, every drawn
+// pixel counted: anti-aliasing, and an even picture where the size drawn is no multiple of the size shown. 0 (default) =
+// frames keep the drawn size. PS2X_GS_OUTPUT=<width>x<height> sets the start value.
 std::atomic<uint32_t> g_ps2xGsOutput{[]() -> uint32_t {
     const char *e = std::getenv("PS2X_GS_OUTPUT");
     unsigned w = 0u, h = 0u;
@@ -71,6 +72,21 @@ std::atomic<uint32_t> g_ps2xGsOutput{[]() -> uint32_t {
 
 namespace
 {
+    // PS2X_GS_TV_FILTER=1, for comparison: above the PS2's drawing size, too, show the picture as the PS2's video output makes
+    // it for a TV: the flicker filter (two display circuits, one a line lower) and a 5-bit front buffer with a 4 x 4 dither.
+    bool tvFilter()
+    {
+        static const bool on = []() { const char *e = std::getenv("PS2X_GS_TV_FILTER"); return e && e[0] == '1'; }();
+        return on;
+    }
+
+    // PS2X_GS_SHARP_MIPS=1 (default off): choose mipmap levels for the size drawn, not for the PS2's 640 x 448.
+    bool sharpMips()
+    {
+        static const bool on = []() { const char *e = std::getenv("PS2X_GS_SHARP_MIPS"); return e && e[0] == '1'; }();
+        return on;
+    }
+
 #include "gs_gpu_shaders.inl"
 
     // ---------------------------------------------------------------- GL loader (private to this file)
@@ -926,7 +942,13 @@ struct GSGpuBackend::Impl
     static std::string forScale(const std::string &body, uint32_t res)
     {
         if (res > 1u)
-            return "#define RES " + std::to_string(res) + "\n" + body;
+        {
+            const bool deep = !tvFilter(); // see newTexture
+            return "#define RES " + std::to_string(res) + "\n#define DEEP " + (deep ? "true" : "false") +
+                   "\nuvec4 from16(vec4 t) { return " +
+                   (deep ? "uvec4(uvec3(round(t.rgb * 255.0)) >> 3u, uint(round(t.a)))" : "uvec4(round(t * vec4(31.0, 31.0, 31.0, 1.0)))") +
+                   "; }\n" + body;
+        }
         std::string out;
         bool skip = false;
         for (size_t at = 0; at < body.size();)
@@ -1217,7 +1239,9 @@ struct GSGpuBackend::Impl
         }
         GLuint tex = 0;
         p_glCreateTextures(GL_TEXTURE_2D, 1, &tex);
-        p_glTextureStorage2D(tex, 1, kind == 2u ? kGL_DEPTH_COMPONENT32F : (kind == 1u ? kGL_RGB5_A1 : kGL_RGBA8),
+        // 16-bit targets have room for 8 bits per colour at scale > 1: the dithered copy to the displayed buffer keeps them
+        // (DEEP in the shaders). Everything else still writes 5-bit values, v / 31, and v / 31 * 255 rounded, >> 3, is v again.
+        p_glTextureStorage2D(tex, 1, kind == 2u ? kGL_DEPTH_COMPONENT32F : (kind == 1u && (scale == 1u || tvFilter()) ? kGL_RGB5_A1 : kGL_RGBA8),
                              static_cast<GLsizei>(width * scale), static_cast<GLsizei>(rows * scale));
         p_glTextureParameteri(tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         p_glTextureParameteri(tex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -2134,9 +2158,11 @@ struct GSGpuBackend::Impl
                 p.p[9] = batchDirect->rows | (batchDirect->fbw << 12u) | (is16(batchDirect->psm) ? 1u << 31u : 0u);
                 statDirect.fetch_add(1, std::memory_order_relaxed);
             }
-            const GpuLod lod = decodeGpuLod(c);
+            GpuLod lod = decodeGpuLod(c);
             if (lod.on)
             {
+                if (scale > 1u && lod.levels > 1u && (lod.control & 2u) == 0u && sharpMips())
+                    lod.k -= std::log2(static_cast<float>(scale)); // LOD = K - log2(|Q|): Q does not know the drawn size
                 p.p[16] = lod.control;
                 std::memcpy(&p.p[17], &lod.k, sizeof(float));
                 for (uint32_t level = 1u; level <= 6u; ++level)
@@ -2738,10 +2764,20 @@ struct GSGpuBackend::Impl
     bool captureScaled(const GSPresentationRequest &display, bool always)
     {
         const bool lineDouble = (display.smode2 & 3u) == 3u; // interlaced, frame mode: every line is shown twice
-        const Circuit c1 = decodeCircuit((display.pmode & 1u) != 0u, display.dispfb1, display.display1, lineDouble);
-        const Circuit c2 = decodeCircuit((display.pmode & 2u) != 0u, display.dispfb2, display.display2, lineDouble);
+        Circuit c1 = decodeCircuit((display.pmode & 1u) != 0u, display.dispfb1, display.display1, lineDouble);
+        Circuit c2 = decodeCircuit((display.pmode & 2u) != 0u, display.dispfb2, display.display2, lineDouble);
         if (!c1.on && !c2.on)
             return false;
+        // Both circuits show the same buffer, one of them a line lower, mixed with a fixed factor: the flicker filter for an
+        // interlaced TV. At S times the lines it is a second picture S rows lower, and the one circuit's shorter picture
+        // leaves the last line half black. One circuit is the picture (PCSX2's "anti-blur", on by default there, does this).
+        if (c1.on && c2.on && !tvFilter() && ((display.pmode >> 5) & 1u) != 0u && c1.fbp == c2.fbp && c1.fbw == c2.fbw &&
+            c1.psm == c2.psm && c1.x == c2.x && c1.w == c2.w && (c1.y > c2.y ? c1.y - c2.y : c2.y - c1.y) <= 1u)
+        {
+            if (c2.y < c1.y)
+                c1 = c2;
+            c2.on = false;
+        }
         // The CPU presenter shows a draw buffer in place of page 0 until that page has had a picture (boot). It has to see
         // that picture, or it would do so later, during a fade.
         if (!always && !pictureSeen.load(std::memory_order_relaxed) && ((c1.on && c1.fbp == 0u) || (c2.on && c2.fbp == 0u)))
@@ -2760,8 +2796,10 @@ struct GSGpuBackend::Impl
         kick();
         const uint32_t w = std::max(c1.on ? c1.w : 0u, c2.on ? c2.w : 0u), h = std::max(c1.on ? c1.h : 0u, c2.on ? c2.h : 0u);
         const uint32_t drawnW = w * scale, drawnH = h * scale;
-        const bool shrink = output != 0u && drawnW > output >> 16 && drawnH > (output & 0xFFFFu);
-        const uint32_t pw = shrink ? output >> 16 : drawnW, ph = shrink ? output & 0xFFFFu : drawnH;
+        // Each direction for itself: 1920 x 1344 drawn for 1920 x 1080 has too many rows only.
+        const uint32_t pw = output >> 16 != 0u ? std::min(output >> 16, drawnW) : drawnW;
+        const uint32_t ph = (output & 0xFFFFu) != 0u ? std::min(output & 0xFFFFu, drawnH) : drawnH;
+        const bool shrink = pw != drawnW || ph != drawnH;
         ShownFrame *frame = nullptr;
         for (int attempt = 0; attempt < 2 && !frame; ++attempt)
         {

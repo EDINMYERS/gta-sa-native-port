@@ -116,6 +116,8 @@ void main()
 //  p5: levels 3-6
 // RES (kDrawFsBody, kLoadFsBody, kFlushCsBody): render-target pixels per GS pixel and axis, a #define put in front of the
 // body (see resDefine in gs_gpu_backend.cpp). RES 1 compiles exactly the text without the scaled parts.
+// RES > 1: forScale() in gs_gpu_backend.cpp puts DEEP (the copy to the displayed 16-bit buffer keeps 8 bits per colour) and
+// from16() (what a 16-bit target's pixel holds, 5 bits per colour) in front of the text.
 // RES > 1 and p1.x bit 12: the texture is a render target, sampled at its own resolution (uDirect); then
 //  p2.y: its rows in GS pixels | its width / 64 << 12 | 16-bit target << 31
 static const char *kDrawFsBody = R"GLSL(
@@ -266,6 +268,10 @@ uvec4 sampleScaled(vec2 tc, float q, Params P)
             if (direct)
             {
                 c = ivec2(wrapDirect(c.x, W, wrapU, minU, maxU), wrapDirect(c.y, H, wrapV, minV, maxV));
+                // A filtered sample on the target's last column or row: its outer neighbour is not in the target. It is
+                // the edge pixel again, not what local memory holds there (old pictures: a line along the screen's edge).
+                ivec2 past = ivec2(int((P.p2.y >> 12u) & 0x3Fu) * 64, int(P.p2.y & 0xFFFu)) * RES;
+                c -= ivec2(equal(c, past)) * o;
                 g = uvec2(c) / uint(RES);
                 inside = g.y < (P.p2.y & 0xFFFu) && g.x < ((P.p2.y >> 12u) & 0x3Fu) * 64u;
             }
@@ -275,7 +281,7 @@ uvec4 sampleScaled(vec2 tc, float q, Params P)
             {
                 vec4 t = clamp(texelFetch(uDirect, c, 0), 0.0, 1.0);
                 bool sixteen = (P.p2.y >> 31u) != 0u;
-                uvec4 b = uvec4(round(t * (sixteen ? vec4(31.0, 31.0, 31.0, 1.0) : vec4(255.0))));
+                uvec4 b = sixteen ? from16(t) : uvec4(round(t * 255.0));
                 raw = sixteen ? b.r | (b.g << 5u) | (b.b << 10u) | (b.a << 15u) : b.r | (b.g << 8u) | (b.b << 16u) | (b.a << 24u);
                 if (packedBits(psm) == 24u)
                     raw &= 0xFFFFFFu;
@@ -466,7 +472,11 @@ void main()
         uint fpsm = ctl & 0x3Fu;
         bool f16 = ((ctl >> 25u) & 1u) != 0u;
         vec4 d = texelFetch(uFrame, ivec2(gl_FragCoord.xy), 0);
+#if RES > 1
+        uvec4 cd = f16 ? from16(d) * uvec4(8u, 8u, 8u, 128u) : uvec4(round(d * 255.0));
+#else
         uvec4 cd = f16 ? uvec4(round(d * vec4(31.0, 31.0, 31.0, 1.0))) * uvec4(8u, 8u, 8u, 128u) : uvec4(round(d * 255.0));
+#endif
         uint rawDstA = cd.a;
         bool rgb24 = fpsm == 1u || fpsm == 49u;
         if (rgb24)
@@ -485,7 +495,12 @@ void main()
             int C = sc == 0u ? int(c.a) : (sc == 1u ? int(cd.a) : int(fix));
             res = ((A - B) * C >> 7) + D;
         }
+#if RES > 1
+        // At a larger size the 4 x 4 pattern is fine lines over every flat area, so the dithered copy keeps 8 bits instead.
+        if (((ctl >> 27u) & 1u) != 0u && !DEEP)
+#else
         if (((ctl >> 27u) & 1u) != 0u)
+#endif
         {
             uvec2 q = uvec2(gl_FragCoord.xy) & 3u;
             uint word = q.y < 2u ? P.p3.x : P.p3.y;
@@ -505,6 +520,12 @@ void main()
             pixel = (pixel & ~m) | (dpix & m);
         }
         uvec4 o = uvec4(pixel & 0xFFu, (pixel >> 8u) & 0xFFu, (pixel >> 16u) & 0xFFu, pixel >> 24u);
+#if RES > 1
+        // The mean of the PS2's 16 dithered values (matrix -4 .. 3, cut to 5 bits, shown as v * 255 / 31): the same brightness.
+        if (f16 && DEEP && ((ctl >> 27u) & 1u) != 0u)
+            oColor = vec4(round(clamp((vec3(o.rgb) - 4.0) * (255.0 / 248.0), 0.0, 255.0)) / 255.0, float(o.a >> 7u));
+        else
+#endif
         if (f16)
             oColor = vec4(vec3(o.rgb >> 3u) / 31.0, float(o.a >> 7u));
         else
@@ -598,7 +619,11 @@ void main()
     }
     else if (uRt.w == 1u)
     {
+#if RES > 1
+        uvec4 c = from16(t);
+#else
         uvec4 c = uvec4(round(t * vec4(31.0, 31.0, 31.0, 1.0)));
+#endif
         v = c.r | (c.g << 5u) | (c.b << 10u) | (c.a << 15u);
     }
     else
@@ -626,7 +651,9 @@ uvec4 circuit(sampler2D s, uvec4 c, uvec2 at)
     vec4 t = clamp(texelFetch(s, ivec2(c.xy * uint(RES) + uvec2(at.x, c.w != 0u ? at.y / 2u : at.y)), 0), 0.0, 1.0);
     if (c.z == 3u)
     {
-        uvec4 v = uvec4(round(t * vec4(31.0, 31.0, 31.0, 1.0)));
+        if (DEEP)
+            return uvec4(uvec3(round(t.rgb * 255.0)), uint(round(t.a)) << 7u);
+        uvec4 v = from16(t);
         return uvec4((v.rgb << 3u) | (v.rgb >> 2u), v.a << 7u);
     }
     uvec4 v = uvec4(round(t * 255.0));
