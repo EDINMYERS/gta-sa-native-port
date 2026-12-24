@@ -17,6 +17,7 @@
 #include "imports/iop_timrman.h"
 #include "imports/iop_vblank.h"
 #include "iop_emulator_const.h"
+#include "ps2x/iop/counted_log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -393,6 +394,7 @@ namespace ps2x::iop::detail
                 const uint32_t callback = cpu.gpr[6];
                 const uint32_t argument = cpu.gpr[7];
                 (void)rpc.dispatchSifManImport(7u, cpu);
+                noteTransferResult(cpu);
                 if (cpu.gpr[2] != 0u && callback != 0u)
                 {
                     pendingGuestCallbacks.emplace(totalCycles + kSifDmaCompletionCycles,
@@ -402,9 +404,10 @@ namespace ps2x::iop::detail
             }
             if (iequals(call.library, "sifman"))
             {
-                return rpc.dispatchSifManImport(call.ordinal, cpu)
-                           ? ImportDisposition::Handled
-                           : ImportDisposition::Missing;
+                const bool known = rpc.dispatchSifManImport(call.ordinal, cpu);
+                if (call.ordinal == 7u)
+                    noteTransferResult(cpu);
+                return known ? ImportDisposition::Handled : ImportDisposition::Missing;
             }
             if (iequals(call.library, "vblank") && vblank.dispatchImport(call.ordinal, cpu, totalCycles))
                 return ImportDisposition::Handled;
@@ -435,12 +438,49 @@ namespace ps2x::iop::detail
                 return ImportDisposition::JumpToGuest;
             }
 
-            std::ostringstream out;
-            out << "[IOP] unhandled import " << call.library << ':' << call.ordinal
-                << " version=0x" << std::hex << call.version << " pc=0x" << cpu.pc;
-            log(LogLevel::Warning, out.str());
             setV0(0);
             return ImportDisposition::Missing;
+        }
+
+        // A module asked for a function that neither we nor a loaded module has: it goes on without the work being done.
+        void noteMissingImport(const IopImportCall &call, const CpuState &cpu)
+        {
+            const uint64_t count = ++missingImports[{call.library, call.ordinal}];
+            if (!countedLogDue(count))
+                return;
+            std::ostringstream out;
+            out << "[IOP] unhandled import " << call.library << ':' << call.ordinal
+                << " version=0x" << std::hex << call.version << " pc=0x" << cpu.pc << " ra=0x" << cpu.gpr[31]
+                << std::dec << " (" << count << " so far)";
+            log(LogLevel::Warning, out.str());
+        }
+
+        // sceSifSetDma answered 0: nothing (or not everything) was copied to the EE.
+        void noteTransferResult(const CpuState &cpu)
+        {
+            if (cpu.gpr[2] != 0u || !countedLogDue(++failedTransfers))
+                return;
+            std::ostringstream out;
+            out << "[IOP] sceSifSetDma failed: list=0x" << std::hex << cpu.gpr[4] << " ra=0x" << cpu.gpr[31]
+                << std::dec << " count=" << cpu.gpr[5];
+            uint32_t first[3]{};
+            if (memory.readRam(cpu.gpr[4], first, sizeof(first)))
+                out << std::hex << " first: src=0x" << first[0] << " dest=0x" << first[1] << " size=0x" << first[2] << std::dec;
+            out << " (" << failedTransfers << " so far)";
+            log(LogLevel::Warning, out.str());
+        }
+
+        // A call into the IOP that did not come back: its instructions ran out, or it stopped at a wait nobody can end here.
+        void noteCutCall(uint32_t address, uint32_t budget, const CpuState &cpu)
+        {
+            const uint64_t count = ++cutCalls[address];
+            if (!countedLogDue(count))
+                return;
+            std::ostringstream out;
+            out << "[IOP] call to 0x" << std::hex << address << (cpu.yielded ? " stopped at a wait" : " cut off")
+                << " at pc=0x" << cpu.pc << " ra=0x" << cpu.gpr[31] << std::dec << ", limit " << budget << " instructions ("
+                << count << " so far)";
+            log(LogLevel::Warning, out.str());
         }
 
         bool step(CpuState &cpu)
@@ -471,6 +511,8 @@ namespace ps2x::iop::detail
                 if (const auto import = imports.decode(cpu.pc))
                 {
                     const ImportDisposition disposition = dispatchImport(*import, cpu);
+                    if (disposition == ImportDisposition::Missing) [[unlikely]]
+                        noteMissingImport(*import, cpu);
                     ++totalInstructions;
                     ++totalCycles;
                     if (disposition == ImportDisposition::JumpToGuest)
@@ -611,6 +653,8 @@ namespace ps2x::iop::detail
             }
             cpu.gpr[31] = kCallReturnSentinel;
             runCpu(cpu, budget);
+            if (!cpu.stopped) [[unlikely]]
+                noteCutCall(address, budget, cpu);
             return cpu.gpr[2];
         }
 
@@ -1251,6 +1295,10 @@ namespace ps2x::iop::detail
         }();
         uint64_t plainChecked = 0u, plainDiffers = 0u, plainReportAt = 1'000'000u;
         uint32_t callDepth = 0u;
+        // How often each of these happened, for the log (see countedLogDue).
+        std::map<std::pair<std::string, uint16_t>, uint64_t> missingImports;
+        std::map<uint32_t, uint64_t> cutCalls;
+        uint64_t failedTransfers = 0u;
         GuestCallback secrMcCommandHandler;
         GuestCallback secrMcDevIdHandler;
         GuestCallback checkKelfPathCallback;

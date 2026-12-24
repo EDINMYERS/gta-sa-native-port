@@ -1,10 +1,12 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/ee_catchup_gate.h"
+#include "runtime/ee_frame_pace.h"
 #include "runtime/ee_checkpoint_hold.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
 #include "../ps2_vif1_async.h"
+#include "ps2x/iop/counted_log.h"
 
 #include <algorithm>
 #include <array>
@@ -439,12 +441,26 @@ namespace
     // (loop back-edges, dispatches) counts 100/rate of its cycles, so a busy frame reaches the next VBlank's cycle
     // later and is not held to the host clock while it still has work to do. VBlanks stay on real time (catch-up
     // advances the clock in full cycles), so timers, the IOP and audio keep real-time rates.
-    const uint32_t g_eeCycleRate = []() -> uint32_t
+    const uint32_t g_eeCycleRateSetting = []() -> uint32_t
     {
         const char *e = std::getenv("PS2X_EE_CYCLE_RATE");
         const unsigned long v = e ? std::strtoul(e, nullptr, 10) : 100ul;
         return static_cast<uint32_t>(std::clamp<unsigned long>(v, 100ul, 1000ul));
     }();
+    uint32_t g_eeCycleRate = g_eeCycleRateSetting; // EE thread only (ps2x_framepace::setCycleRate)
+    bool g_batchingOff = false;                    // PS2X_CHECKPOINT_BATCH=0 or a diagnostic
+    bool g_cycleRateChanged = false;
+
+    constexpr uint32_t kVBlankMask = 1u << 2u;
+    // ps2x_framepace::armTimer. EE thread only.
+    struct
+    {
+        bool armed = false;
+        uint32_t pc = 0u, a0 = 0u, gp = 0u;
+        int64_t hostNs = 0;
+        bool due() const noexcept { return armed && static_cast<int64_t>(ps2x_eeprof::nowNs()) >= hostNs; }
+    } g_frameTimer;
+    std::atomic<int> g_windowRate{0};
 
     constexpr int KE_OK = 0;
     constexpr int KE_ERROR = -1;
@@ -537,6 +553,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_executorThread = std::this_thread::get_id();
     m_rdram = rdram;
     ps2x_catchup::setGate(nullptr); // it was set for guest code that no longer runs
+    g_frameTimer.armed = false;
+    ps2x_framepace::setCycleRate(0u);
     g_heldChecks = 0u;
     m_readyQueues = {};
     m_threads.clear();
@@ -569,8 +587,9 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     {
         // PS2X_CHECKPOINT_BATCH=0: every check takes the long way, as before 2026-12-23.
         const char *batch = std::getenv("PS2X_CHECKPOINT_BATCH");
-        const bool off = (batch != nullptr && batch[0] == '0') || g_checkpointStats || g_eeCycleRate != 100u;
-        m_batchLimit = off ? 0u : kCheckpointBatchCycles;
+        g_batchingOff = (batch != nullptr && batch[0] == '0') || g_checkpointStats;
+        m_batchLimit = g_batchingOff || g_eeCycleRate != 100u ? 0u : kCheckpointBatchCycles;
+        g_cycleRateChanged = false;
     }
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
@@ -850,7 +869,12 @@ bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
                   << m_pendingEeTimerInterrupts << " cycle=" << std::dec << m_eeCycle << " nextDeadline="
                   << m_nextDeadlineCycle.load() << " thread=" << m_currentThreadId << " insideIrq=" << m_insideInterrupt << std::endl;
     }
-    if (g_eeCycleRate != 100u) // PS2X_EE_CYCLE_RATE (see g_eeCycleRate)
+    if (g_cycleRateChanged) // batched checks count full cycles, so there are none while guest work counts less
+    {
+        g_cycleRateChanged = false;
+        m_batchLimit = g_batchingOff || g_eeCycleRate != 100u ? 0u : kCheckpointBatchCycles;
+    }
+    if (g_eeCycleRate != 100u) // PS2X_EE_CYCLE_RATE (see g_eeCycleRateSetting)
         cycles = std::max<uint32_t>(1u, static_cast<uint32_t>((static_cast<uint64_t>(cycles) * 100u) / g_eeCycleRate));
     advanceGuestCycles(cycles);
     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
@@ -901,6 +925,16 @@ bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
         {
             if (ps2x_eeprof::g_enabled)
                 ++ps2x_eeprof::g_checkpointsTaken;
+            m_checkpointPending.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+
+    if (g_frameTimer.armed) // ps2x_framepace: a finished picture waits for its time
+    {
+        static uint32_t s_timerPoll = 0u;
+        if ((m_enabledIntcMask & kVBlankMask) != 0u && (m_batchLimit != 0u || (++s_timerPoll & 0x1Fu) == 0u) && g_frameTimer.due())
+        {
             m_checkpointPending.store(true, std::memory_order_release);
             return true;
         }
@@ -1496,9 +1530,21 @@ int EeScheduler::signalSemaphore(int id, bool interruptSafe)
         publishSnapshot();
         return id;
     }
-    if (object->count == object->maxCount)
+    if (object->count >= object->maxCount)
     {
-        return KE_SEMA_OVF;
+        // The EE kernel only stores max_count (for ReferSemaStatus) and counts on; the IOP's is the one that refuses with
+        // KE_SEMA_OVF. PS2X_SEMA_MAX=1: refuse here too, as before.
+        static const bool s_refuse = []() { const char *v = std::getenv("PS2X_SEMA_MAX"); return v && v[0] == '1'; }();
+        static uint64_t s_past = 0;
+        if (ps2x::iop::countedLogDue(++s_past))
+        {
+            std::fprintf(stderr, "[ee] SignalSema %d past its maximum %d (count %d, thread %d, %llu so far)%s\n", id, object->maxCount,
+                         object->count, m_currentThreadId, static_cast<unsigned long long>(s_past), s_refuse ? ": refused" : "");
+        }
+        if (s_refuse)
+        {
+            return KE_SEMA_OVF;
+        }
     }
     ++object->count;
     publishSnapshot();
@@ -2381,13 +2427,29 @@ void EeScheduler::processPendingEvents()
     // has happened: everything below sets m_checkpointPending when it has work. A VBlank that is overdue in host time only
     // (PS2X_VSYNC_CATCHUP) is seen by checkpointDueSlow and by every 32nd call here.
     if (g_quickEvents && (++g_quickEventCalls & 31u) != 0u && !m_checkpointPending.load(std::memory_order_acquire) &&
-        !m_stopRequested.load(std::memory_order_acquire) && !m_dmacDrainPending && m_pendingEeTimerInterrupts == 0u)
+        !m_stopRequested.load(std::memory_order_acquire) && !m_dmacDrainPending && m_pendingEeTimerInterrupts == 0u &&
+        !((m_enabledIntcMask & kVBlankMask) != 0u && g_frameTimer.due()))
     {
         const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
         if (nextEventCycle == 0u || m_eeCycle < nextEventCycle)
         {
             applyPendingPreemption();
             return;
+        }
+    }
+    if ((m_enabledIntcMask & kVBlankMask) != 0u && g_frameTimer.due()) // the game holds back a flip with the VBlank interrupt
+    {
+        g_frameTimer.armed = false;
+        if (m_runtime.hasFunction(g_frameTimer.pc))
+        {
+            GuestInvocation invocation{};
+            invocation.kind = GuestInvocationKind::Interrupt;
+            invocation.context.pc = g_frameTimer.pc;
+            SET_GPR_U32(&invocation.context, 4, g_frameTimer.a0);
+            SET_GPR_U32(&invocation.context, 28, g_frameTimer.gp);
+            SET_GPR_U32(&invocation.context, 29, 0u);
+            SET_GPR_U32(&invocation.context, 31, 0u);
+            queueInvocation(std::move(invocation));
         }
     }
     processDueDeadlines();
@@ -2729,6 +2791,46 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
     std::memcpy(m_rdram + physical, &value, sizeof(value));
 }
 
+void ps2x_framepace::armTimer(uint32_t pc, uint32_t a0, uint32_t gp, int64_t hostNs) noexcept
+{
+    g_frameTimer.armed = true;
+    g_frameTimer.pc = pc;
+    g_frameTimer.a0 = a0;
+    g_frameTimer.gp = gp;
+    g_frameTimer.hostNs = hostNs;
+}
+
+bool ps2x_framepace::timerArmed() noexcept
+{
+    return g_frameTimer.armed;
+}
+
+int64_t ps2x_framepace::hostNowNs() noexcept
+{
+    return static_cast<int64_t>(ps2x_eeprof::nowNs());
+}
+
+bool ps2x_framepace::present(PS2Runtime &runtime)
+{
+    return ps2vif1async::onFlip(&runtime.memory());
+}
+
+void ps2x_framepace::setCycleRate(uint32_t percent) noexcept
+{
+    g_eeCycleRate = percent == 0u ? g_eeCycleRateSetting : std::clamp<uint32_t>(percent, 100u, 1000u);
+    g_cycleRateChanged = true;
+}
+
+void ps2x_framepace::setWindowRate(int fps) noexcept
+{
+    g_windowRate.store(fps, std::memory_order_relaxed);
+}
+
+int ps2x_framepace::windowRate() noexcept
+{
+    return g_windowRate.load(std::memory_order_relaxed);
+}
+
 void EeScheduler::waitForEvent()
 {
     if (ps2x_eeprof::g_enabled)
@@ -2774,6 +2876,24 @@ void EeScheduler::waitForEvent()
         }
     }
 
+    if (g_frameTimer.armed && (m_enabledIntcMask & kVBlankMask) != 0u) // ps2x_framepace: up to the picture's time, and the EE clock by as much
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const std::chrono::steady_clock::time_point pictureTime{std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::nanoseconds(g_frameTimer.hostNs))};
+        if (pictureTime < hostDeadline)
+        {
+            if (m_eventCv.wait_until(lock, pictureTime, [this]()
+                                     { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); }))
+                return;
+            lock.unlock();
+            const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+            const uint64_t left = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
+            accountCycles(static_cast<uint32_t>(std::min<uint64_t>(left, static_cast<uint64_t>(static_cast<double>(waited) * 0.294912))));
+            m_checkpointPending.store(true, std::memory_order_release);
+            return;
+        }
+    }
     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
                                                { return !m_events.empty() ||
                                                         m_stopRequested.load(std::memory_order_acquire); });

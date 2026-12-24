@@ -309,6 +309,7 @@ namespace
     // Two players: F4 gives a controller to the game's port 2 (PlayerSplit). Off, every device is player 1.
     std::atomic<bool> g_twoPlayers{[]() { const char *e = std::getenv("PS2X_TWO_PLAYERS"); return e && e[0] == '1'; }()};
     VirtualPad g_secondPad; // game thread: read with port 0, handed out with port 1
+    std::atomic<bool> g_secondPresent{false}; // somebody has that controller
     PadScript &secondPadScript()
     {
         static PadScript script("PS2X_PAD2_SCRIPT", false);
@@ -373,6 +374,12 @@ namespace
     constexpr size_t kLatchWords = (kPcKeyCount + 3u + 63u) / 64u; // + 3 mouse buttons
     std::atomic<uint64_t> g_keyLatch[kLatchWords]{};
 
+    uint64_t nowMs()
+    {
+        using namespace std::chrono;
+        return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+    }
+
     bool tapLatchEnabled()
     {
         static const bool on = []() { const char *e = std::getenv("PS2X_PAD_TAP_LATCH"); return !(e && e[0] == '0'); }();
@@ -397,6 +404,24 @@ namespace
         for (size_t w = 0; w < kLatchWords; ++w)
             if (words[w])
                 g_keyLatch[w].fetch_or(words[w], std::memory_order_relaxed);
+    }
+
+    void latchKeyPress(int key) // main thread: pressed since the last host frame, perhaps already up again
+    {
+        if (!tapLatchEnabled())
+            return;
+        for (size_t i = 0; i < kPcKeyCount; ++i)
+            if (kPcKeys[i].key == key)
+                g_keyLatch[i / 64u].fetch_or(1ull << (i % 64u), std::memory_order_relaxed);
+    }
+
+    // After a long gap without reads (loading screens), latched presses are dropped instead of delivered late.
+    bool readIsFresh(uint64_t &lastReadMs) // game thread
+    {
+        const uint64_t now = nowMs();
+        const bool fresh = now - lastReadMs <= 250u;
+        lastReadMs = now;
+        return fresh;
     }
 
     // The keyboard as it is now. IsKeyDown is the state of the last host frame (EndDrawing polls the events), up to
@@ -456,20 +481,15 @@ namespace
         {
             for (size_t w = 0; w < kLatchWords; ++w)
                 latch[w] = g_keyLatch[w].exchange(0u, std::memory_order_relaxed);
-            // After a long gap without reads (loading screens), drop the latch instead of delivering stale taps.
             static uint64_t s_lastReadMs = 0;
-            const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                           std::chrono::steady_clock::now().time_since_epoch())
-                                                           .count());
-            if (now - s_lastReadMs > 250u)
+            if (!readIsFresh(s_lastReadMs))
                 std::fill(std::begin(latch), std::end(latch), 0u);
-            s_lastReadMs = now;
         }
         auto latched = [&latch](size_t i) { return (latch[i / 64u] >> (i % 64u)) & 1u; };
 
         // The latch only stands for a tap no read has seen: a key the last read reported and that is up now was
         // released, and must not stay down for one more game frame.
-        static std::array<bool, kPcKeyCount> s_reported{}; // game thread only
+        static std::array<bool, kPcKeyCount + 3u> s_reported{}; // game thread only
         const LiveKeys live;
         pckeys::KeyState ks;
         for (size_t i = 0; i < kPcKeyCount; ++i)
@@ -481,9 +501,15 @@ namespace
         }
         if (mouseLocked)
         {
-            ks.set(pckeys::MouseLeft, IsMouseButtonDown(MOUSE_BUTTON_LEFT) || latched(kPcKeyCount));
-            ks.set(pckeys::MouseRight, IsMouseButtonDown(MOUSE_BUTTON_RIGHT) || latched(kPcKeyCount + 1u));
-            ks.set(pckeys::MouseMiddle, IsMouseButtonDown(MOUSE_BUTTON_MIDDLE) || latched(kPcKeyCount + 2u));
+            auto mouse = [&](size_t i, int button)
+            {
+                const bool down = IsMouseButtonDown(button) || (latched(i) && !s_reported[i]);
+                s_reported[i] = down;
+                return down;
+            };
+            ks.set(pckeys::MouseLeft, mouse(kPcKeyCount, MOUSE_BUTTON_LEFT));
+            ks.set(pckeys::MouseRight, mouse(kPcKeyCount + 1u, MOUSE_BUTTON_RIGHT));
+            ks.set(pckeys::MouseMiddle, mouse(kPcKeyCount + 2u, MOUSE_BUTTON_MIDDLE));
         }
         return ks;
     }
@@ -496,12 +522,6 @@ namespace
         const uint64_t down = ks.bits & mask;
         g_skipKeyPressed.store((down & ~s_previous) != 0u, std::memory_order_relaxed);
         s_previous = down;
-    }
-
-    uint64_t nowMs()
-    {
-        using namespace std::chrono;
-        return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
     }
 
     // Keyboard digital axis -> PS2 stick byte (full deflection, opposite keys cancel to centre).
@@ -530,6 +550,17 @@ namespace
         pad.rx = padAxis(slot, GAMEPAD_AXIS_RIGHT_X);
         pad.ry = padAxis(slot, GAMEPAD_AXIS_RIGHT_Y);
         return pad;
+    }
+
+    TapLatch g_padLatch[PadSelector::kSlots]; // the controllers' buttons, like g_keyLatch
+
+    void latchPadButtons() // main thread, once per host frame
+    {
+        if (!tapLatchEnabled() || scriptOnly())
+            return;
+        for (int i = 0; i < PadSelector::kSlots; ++i)
+            if (IsGamepadAvailable(i))
+                g_padLatch[i].seen(readGamepad(i).pressed);
     }
 
     VirtualPad readKeyboard()
@@ -603,6 +634,11 @@ namespace ps2x::input
     bool twoPlayers()
     {
         return g_twoPlayers.load(std::memory_order_relaxed);
+    }
+
+    bool secondPlayerPresent()
+    {
+        return g_secondPresent.load(std::memory_order_relaxed) || secondPadScript().enabled();
     }
 
     bool takeMouseLook(float &dx, float &dy)
@@ -734,6 +770,7 @@ namespace ps2x::input
 
         if (g_pcKeys.load(std::memory_order_relaxed))
             latchKeysDown(locked); // keys down this host frame reach the next game read (tap latch)
+        latchPadButtons();
 
         if (!locked)
         {
@@ -754,6 +791,8 @@ namespace ps2x::input
             std::lock_guard<std::mutex> lock(g_typedMutex);
             for (int key = GetKeyPressed(); key != 0; key = GetKeyPressed())
             {
+                if (g_pcKeys.load(std::memory_order_relaxed))
+                    latchKeyPress(key);
                 char c = 0;
                 if (key >= KEY_A && key <= KEY_Z)
                     c = static_cast<char>('A' + (key - KEY_A));
@@ -812,11 +851,14 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     bool connected[PadSelector::kSlots] = {};
     bool significant[PadSelector::kSlots] = {};
     VirtualPad pads[PadSelector::kSlots];
+    static uint64_t s_lastPadReadMs = 0;
+    const bool fresh = readIsFresh(s_lastPadReadMs);
     for (int i = 0; i < PadSelector::kSlots; ++i)
     {
         connected[i] = !scriptOnly() && IsGamepadAvailable(i);
         if (connected[i])
             pads[i] = readGamepad(i);
+        pads[i].pressed = g_padLatch[i].read(pads[i].pressed, fresh);
         significant[i] = connected[i] && padIsSignificant(pads[i], cfg.stickDetectThreshold);
     }
     int slot = g_padSelector.update(connected, significant);
@@ -834,6 +876,7 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     const bool padFocused = s_background || IsWindowFocused();
     const VirtualPad pad = padUsable && padFocused ? pads[slot] : VirtualPad{};
     g_secondPad = players.second >= 0 && padFocused ? pads[players.second] : VirtualPad{};
+    g_secondPresent.store(players.second >= 0, std::memory_order_relaxed);
     const bool locked = g_mouseLocked.load(std::memory_order_relaxed);
     const bool pcKeys = g_pcKeys.load(std::memory_order_relaxed);
     const GameContext ctx = gameContext();

@@ -568,6 +568,13 @@ namespace ps2_stubs
                 state = kPadStateStable;
             }
         }
+        // Port 2 is empty until a second player has a controller. The game relies on it: when that one goes away during a
+        // two-player game, it stops and asks for it. PS2X_PAD2_ALWAYS=1: always connected, nothing pressed (as before).
+        static const bool s_always = []() { const char *v = std::getenv("PS2X_PAD2_ALWAYS"); return v && v[0] == '1'; }();
+        if (getRegU32(ctx, 4) == 1u && !s_always && !ps2x::input::secondPlayerPresent())
+        {
+            state = kPadStateDisconnected;
+        }
         setReturnS32(ctx, state);
     }
 

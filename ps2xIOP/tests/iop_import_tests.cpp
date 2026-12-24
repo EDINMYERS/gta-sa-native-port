@@ -625,6 +625,32 @@ namespace
                expect(static_cast<int32_t>(running->cpu.gpr[2]) == -425, "WaitSema should return KE_WAIT_DELETE");
     }
 
+    bool testSignalSemaPastTheMaximum()
+    {
+        // The IOP kernel refuses with KE_SEMA_OVF and keeps the count (the EE kernel counts on instead).
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+        IopCpuState cpu{};
+        memory.write32(0x3100u, 0u);
+        memory.write32(0x3104u, 0u);
+        memory.write32(0x3108u, 1u); // count 1
+        memory.write32(0x310Cu, 2u); // maximum 2
+        cpu.gpr[4] = 0x3100u;
+        (void)kernel.dispatchSemaphoreImport(4u, cpu); // CreateSema
+        const uint32_t semaphore = cpu.gpr[2];
+        const auto call = [&](uint16_t ordinal)
+        {
+            cpu.gpr[4] = semaphore;
+            (void)kernel.dispatchSemaphoreImport(ordinal, cpu);
+            return static_cast<int32_t>(cpu.gpr[2]);
+        };
+        return expect(call(6u) == 0, "SignalSema up to the maximum should succeed") &&
+               expect(call(6u) == -420 && call(7u) == -420, "SignalSema past the maximum should return KE_SEMA_OVF") &&
+               expect(call(9u) == 0 && call(9u) == 0 && call(9u) == -419, "the refused signals must not count") &&
+               expect(call(7u) == 0 && call(9u) == 0, "it should work again afterwards");
+    }
+
     bool testRpcServerKeepsItsThreadPriority()
     {
         // An RPC handler stands in for its server thread, so the emulator must know that thread's
@@ -1343,7 +1369,7 @@ int main()
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testStreamLockDeadlockFix() || !testSignalSemaSwitchesToTheMoreUrgentThreadAtOnce() ||
         !testWakingAThreadOnlyPreemptsWhenItIsMoreUrgent() || !testInterruptSwitchBelongsToTheThread() ||
-        !testExitDeleteThreadFreesTheThread() || !testDeleteSemaReleasesItsWaiters() ||
+        !testExitDeleteThreadFreesTheThread() || !testDeleteSemaReleasesItsWaiters() || !testSignalSemaPastTheMaximum() ||
         !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testKprintfAndFormatterEdgeCases() ||
         !testLookCtypeTableClassifiesCharacters() || !testPlainRunsMatchSingleSteps())

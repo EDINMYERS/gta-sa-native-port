@@ -415,8 +415,12 @@ namespace ps2x::iop::detail
                 setV0(-1);
                 return true;
             }
-            if (it->second.current < it->second.maximum)
-                ++it->second.current;
+            if (it->second.current >= it->second.maximum) // nobody waits then
+            {
+                setV0(-420); // KE_SEMA_OVF
+                return true;
+            }
+            ++it->second.current;
             wakeOneSemaphore(id);
             setV0(0);
             if (ordinal == 6)

@@ -4,6 +4,7 @@
 #include "../../ps2_iop_transport.h"
 #include "runtime/ps2_address.h"
 #include "runtime/ee_scheduler.h"
+#include "ps2x/iop/counted_log.h"
 
 #include <algorithm>
 #include <cstring>
@@ -778,15 +779,18 @@ namespace ps2_stubs
 
         if (!ok)
         {
-            static uint32_t warnCount = 0;
-            if (warnCount < 32u)
+            static uint64_t s_failed = 0;
+            if (ps2x::iop::countedLogDue(++s_failed))
             {
-                PS2_IF_AGRESSIVE_LOGS({
-                    std::cerr << "sceSifSetDma failed dmat=0x" << std::hex << dmatAddr
-                              << " count=0x" << count
-                              << std::dec << std::endl;
-                });
-                ++warnCount;
+                std::cerr << "[sif] sceSifSetDma failed: list=0x" << std::hex << dmatAddr << " ra=0x" << getRegU32(ctx, 31)
+                          << std::dec << " count=" << count;
+                if (const uint8_t *first = getConstMemPtr(rdram, dmatAddr))
+                {
+                    Ps2SifDmaTransfer xfer{};
+                    std::memcpy(&xfer, first, sizeof(xfer));
+                    std::cerr << std::hex << " first: src=0x" << xfer.src << " dest=0x" << xfer.dest << " size=0x" << xfer.size << std::dec;
+                }
+                std::cerr << " (" << s_failed << " so far)" << std::endl;
             }
             setReturnS32(ctx, 0);
             return;

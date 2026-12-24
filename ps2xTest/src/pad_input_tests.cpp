@@ -2,6 +2,7 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
+#include "runtime/input_manager.h"
 
 #include <cstring>
 #include <vector>
@@ -561,6 +562,19 @@ void register_pad_input_tests()
             ps2_stubs::scePadReqIntToStr(rdram.data(), &ctx, nullptr);
             t.IsTrue(std::string(reinterpret_cast<const char *>(rdram.data() + kPadDataAddr + 128)).find("BUSY") != std::string::npos,
                      "req state 1 should map to BUSY");
+        });
+        tc.Run("a press between two reads lasts one read", [](TestCase &t)
+               {
+            ps2x::input::TapLatch latch;
+            latch.seen(0x40u); // down and up again before the game reads
+            t.Equals(latch.read(0u, true), static_cast<uint16_t>(0x40u), "the tap should reach the next read");
+            t.Equals(latch.read(0u, true), static_cast<uint16_t>(0u), "and only that one");
+            latch.seen(0x40u); // held
+            t.Equals(latch.read(0x40u, true), static_cast<uint16_t>(0x40u), "a held button is down");
+            latch.seen(0x41u); // let go after this host frame, and another one tapped
+            t.Equals(latch.read(0u, true), static_cast<uint16_t>(0x01u), "a button that was reported ends at once");
+            latch.seen(0x40u);
+            t.Equals(latch.read(0u, false), static_cast<uint16_t>(0u), "nothing old after a long gap");
         });
         tc.Run("scePadGetFrameCount increments", [](TestCase &t)
                {

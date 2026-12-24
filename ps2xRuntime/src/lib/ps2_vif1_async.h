@@ -122,4 +122,8 @@ namespace ps2vif1async
     // VBlank start, before the tick moves to `tick`: full drain, or (lag) wait for the previous frame's
     // marker and queue this one.
     void onVBlank(const void *owner, uint64_t tick);
+    // Lag mode: a finished picture between two VBlanks (ps2x_framepace::present). Queues a marker like a VBlank's, with the same
+    // limit on how far the picture may trail; until three VBlanks have passed without one, VBlanks queue none. False without
+    // lag mode: nothing was done.
+    bool onFlip(const void *owner);
 }

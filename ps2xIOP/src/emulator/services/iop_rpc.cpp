@@ -127,7 +127,7 @@ namespace ps2x::iop::detail
             return true;
         default:
             setV0(0u);
-            return true;
+            return false;
         }
     }
 

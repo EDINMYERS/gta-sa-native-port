@@ -846,6 +846,11 @@ void register_ps2_runtime_kernel_tests()
                      "the resumed semaphore waiter should receive the semaphore id");
             t.Equals(signaled.runtime.eeScheduler().semaphore(signalId)->count, 0,
                      "direct semaphore handoff must not increment count");
+            t.IsTrue(signaled.runtime.eeScheduler().signalSemaphore(signalId, false) == signalId &&
+                         signaled.runtime.eeScheduler().signalSemaphore(signalId, false) == signalId &&
+                         signaled.runtime.eeScheduler().pollSemaphore(signalId) == signalId &&
+                         signaled.runtime.eeScheduler().pollSemaphore(signalId) == signalId,
+                     "the EE kernel counts on past max_count (1 here): two signals serve two waits");
 
             TestEnv deleted;
             int deleteId = 0;

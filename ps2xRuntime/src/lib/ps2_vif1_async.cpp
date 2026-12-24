@@ -514,6 +514,10 @@ namespace ps2vif1async
             // PS2X_VU1_ASYNC_VBLANK=lag: display registers and vsync tick as the GS stream has reached them.
             std::unique_ptr<GSRegisters> shadow;
             uint64_t vblanksIssued = 0u;
+            // onFlip (EE thread): the shadow's tick is the VBlank's plus one for each flip.
+            uint64_t lastTick = 0u, flipTicks = 0u;
+            uint32_t vblanksSinceFlip = 0u;
+            bool flipsShown = false;
             // syncPoll(): markers in the GS stream, one per poll that had new work before it.
             uint64_t pollsIssued = 0u;
             uint64_t pollJobs = 0u;
@@ -970,9 +974,16 @@ namespace ps2vif1async
         enqueueOrdered(owner, [shadow, values]() { copyDisplayFields(*shadow, *values); });
     }
 
+    namespace
+    {
+        void queueDisplayMarker(const void *owner, Entry *e, uint64_t tick);
+    }
+
     void onVBlank(const void *owner, uint64_t tick)
     {
         Entry *e = findEntry(owner);
+        if (e)
+            e->lastTick = tick;
         if (!displayLag() || !e || !e->shadow)
         {
             sync(owner, Reason::VBlank);
@@ -980,9 +991,34 @@ namespace ps2vif1async
             // still reads the shadow made while lag was on, so its tick must keep moving or no frame is captured
             // (magenta screen). After the full drain the shadow is at the same stream point as the real registers.
             if (e && e->shadow)
-                e->shadow->vsyncTick.store(tick, std::memory_order_release);
+                e->shadow->vsyncTick.store(tick + e->flipTicks, std::memory_order_release);
             return;
         }
+        if (e->flipsShown)
+        {
+            if (++e->vblanksSinceFlip <= 3u)
+                return;
+            e->flipsShown = false;
+        }
+        queueDisplayMarker(owner, e, tick + e->flipTicks);
+    }
+
+    bool onFlip(const void *owner)
+    {
+        Entry *e = findEntry(owner);
+        if (!displayLag() || !e || !e->shadow)
+            return false;
+        e->flipsShown = true;
+        e->vblanksSinceFlip = 0u;
+        ++e->flipTicks;
+        queueDisplayMarker(owner, e, e->lastTick + e->flipTicks);
+        return true;
+    }
+
+    namespace
+    {
+    void queueDisplayMarker(const void *owner, Entry *e, uint64_t tick)
+    {
         const uint64_t issuedNs = nowNs();
         const bool stat = statsEnabled();
         const uint32_t r = static_cast<uint32_t>(Reason::VBlank);
@@ -1030,5 +1066,6 @@ namespace ps2vif1async
                                e->vblanksDone.fetch_add(1u, std::memory_order_acq_rel);
                            }
                            g_vblankDone.notify_all(); });
+    }
     }
 }

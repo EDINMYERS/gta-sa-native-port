@@ -8,6 +8,7 @@
 // tracking, mouse-to-stick) has no raylib dependency so it can be unit tested; the raylib glue lives in
 // ps2_pad.cpp.
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 
@@ -123,6 +124,31 @@ namespace ps2x::input
         bool m_usable = false;
     };
 
+    // Button presses between two reads by the game. The host sees the controller once per host frame, the game reads it once
+    // per game frame (20-30 per second in heavy scenes): a press that began and ended in between was lost. It now lasts for
+    // one read. A press the last read has reported ends at once when it is let go.
+    class TapLatch
+    {
+    public:
+        void seen(uint16_t down) // every host frame
+        {
+            if (down != 0u)
+                m_seen.fetch_or(down, std::memory_order_relaxed);
+        }
+        // Every read by the game: the buttons to report. fresh = false: long after the last read (a loading screen), what
+        // was pressed meanwhile is forgotten.
+        uint16_t read(uint16_t down, bool fresh)
+        {
+            const uint16_t taps = static_cast<uint16_t>(m_seen.exchange(0u, std::memory_order_relaxed) & ~m_reported);
+            m_reported = static_cast<uint16_t>(fresh ? down | taps : down);
+            return m_reported;
+        }
+
+    private:
+        std::atomic<uint16_t> m_seen{0};
+        uint16_t m_reported = 0; // game thread only
+    };
+
     // Two players (F4): which controller belongs to whom, -1 = none. With one controller it is player 2's, and player 1 has
     // the keyboard and mouse; with more, the first is player 1's (next to the keyboard and mouse) and the second player 2's.
     struct PlayerSlots
@@ -187,6 +213,7 @@ namespace ps2x::input
     const Config &config();               // read once from the environment
     Device activeDevice();                // thread-safe
     bool twoPlayers();                    // F4 toggles: a controller plays on the game's second port. Thread-safe
+    bool secondPlayerPresent();           // player 2 has a controller now (or its test script). Thread-safe
     bool mouseLocked();                   // F2 toggles: cursor captured, mouse drives the right stick + buttons
     // Mouse motion since the last call for a camera hook, scaled so that 1.0 = one pixel at the default sensitivity
     // (3.0), vertical inversion applied, dy > 0 = the mouse moved down. False if there was none. Thread-safe.

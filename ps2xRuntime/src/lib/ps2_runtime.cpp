@@ -9,6 +9,7 @@
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_mc_root.h"
+#include "runtime/ps2_process.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -18,6 +19,7 @@
 #include "runtime/host_overlay.h"
 #include "ps2_iop_host.h"
 #include "ps2_audio_stream.h"
+#include "runtime/ee_frame_pace.h"
 #include "vu/ps2_vu0_native.h"
 #include "vu/ps2_vu1_capture.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -3214,8 +3216,15 @@ void PS2Runtime::run()
         gameThreadFinished.store(true, std::memory_order_release); });
 
     uint64_t tick = 0;
+    int windowRate = 0; // ps2x_framepace::setWindowRate; 0 = the 60 set in initialize()
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
+        if (const int wanted = ps2x_framepace::windowRate(); wanted != windowRate)
+        {
+            windowRate = wanted;
+            const int monitorRate = std::max(60, GetMonitorRefreshRate(GetCurrentMonitor())); // more could not be seen
+            SetTargetFPS(wanted == 0 ? 60 : wanted < 0 ? monitorRate : std::min(wanted, monitorRate));
+        }
         PS2_IF_AGRESSIVE_LOGS({
             tick++;
             if ((tick % 120) == 0)
@@ -3429,6 +3438,13 @@ void PS2Runtime::run()
 
     requestStop();
     ps2x::input::stopVibration();
+    if (!ps2_process::waitForGame(gameThreadFinished))
+    {
+        // The game hangs. Without this the window stays, or the process without a window, until it is ended by hand.
+        std::cerr << "[run] the game did not stop after closing (PC=0x" << std::hex << m_debugPc.load(std::memory_order_relaxed)
+                  << std::dec << "), ending the process" << std::endl;
+        ps2_process::endNow(3);
+    }
     if (gameThread.joinable())
     {
         gameThread.join();

@@ -356,13 +356,34 @@ public:
     void configureOverlayWindow(uint32_t start, uint32_t end, uint32_t magic, uint32_t idOffset);
     void registerOverlayTable(uint32_t overlayId, const OverlayFunctionEntry *entries, size_t count);
     RecompiledFunction lookupOverlayFunction(uint32_t address) const;
+    // A call from generated code (it returns behind the delay slot) goes to dispatchGuestCall: all its arguments travel in
+    // registers, which keeps the ~100,000 call sites small. Every other branch takes the long way.
+#define PS2X_GUEST_CALL_SHORT 1
+#if defined(_MSC_VER)
+    __forceinline
+#else
+    __attribute__((always_inline)) inline
+#endif
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,
                              uint32_t targetPc,
                              uint32_t sourcePc,
                              uint32_t fallthroughPc,
                              GuestBranchKind kind,
-                             const char *debugName);
+                             const char *debugName)
+    {
+        if ((kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall) && fallthroughPc == sourcePc + 8u)
+            return dispatchGuestCall(rdram, ctx, targetPc | (static_cast<uint64_t>(fallthroughPc) << 32));
+        return dispatchGuestBranchLong(rdram, ctx, targetPc, sourcePc, fallthroughPc, kind, debugName);
+    }
+    bool dispatchGuestCall(uint8_t *rdram, R5900Context *ctx, uint64_t targetAndReturnPc);
+    bool dispatchGuestBranchLong(uint8_t *rdram,
+                                 R5900Context *ctx,
+                                 uint32_t targetPc,
+                                 uint32_t sourcePc,
+                                 uint32_t fallthroughPc,
+                                 GuestBranchKind kind,
+                                 const char *debugName);
     void reportMissingFunction(uint8_t *rdram,
                                R5900Context *ctx,
                                uint32_t targetPc,

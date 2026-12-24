@@ -1333,6 +1333,30 @@ namespace
         std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
     }
 
+    // Its start function calls thsemap:99 (no such function) 12 times, gives sceSifSetDma no list, then loops for ever.
+    void writeFaultyIrx(TestHost &host, uint32_t address)
+    {
+        writeMinimalIrx(host, address);
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const uint32_t code[] = {
+            0x27BDFFF0u, 0xAFBF000Cu, 0x2410000Cu,                       // s0 = 12
+            jal(0x00010114u), 0x00000000u, 0x2610FFFFu,                  // thsemap:99, --s0
+            0x1600FFFCu, 0x00000000u,                                    // bne s0, zero, -4
+            0x00002021u, jal(0x00010154u), 0x00000000u,                  // sceSifSetDma(0)
+            0x1000FFFFu, 0x00000000u,                                    // b .
+        };
+        const uint32_t semaphoreImports[] = {0x41E00000u, 0u, 0x00000101u, 0x65736874u, 0x0070616Du, 0x03E00008u, 0x24000063u, 0u, 0u};
+        const uint32_t sifImports[] = {0x41E00000u, 0u, 0x00000101u, 0x6D666973u, 0x00006E61u, 0x03E00008u, 0x24000007u, 0u, 0u};
+        ProgramHeader program{};
+        std::memcpy(&program, host.guest.data() + address + sizeof(ElfHeader), sizeof(program));
+        program.filesz = program.memsz = 0x180u;
+        std::memcpy(host.guest.data() + address + sizeof(ElfHeader), &program, sizeof(program));
+        std::memset(host.guest.data() + address + 0x100u, 0, program.filesz);
+        std::memcpy(host.guest.data() + address + 0x100u, code, sizeof(code));
+        std::memcpy(host.guest.data() + address + 0x200u, semaphoreImports, sizeof(semaphoreImports));
+        std::memcpy(host.guest.data() + address + 0x240u, sifImports, sizeof(sifImports));
+    }
+
     bool expect(bool value, const char *message)
     {
         if (!value)
@@ -1955,6 +1979,21 @@ int main()
     const ModuleLoadResult argvProbe = iop.loadModuleBuffer(0x100u, probeArgs, sizeof(probeArgs));
     if (!expect(argvProbe.handled && argvProbe.startResult == static_cast<int32_t>((3u << 16) | ('a' << 8) | 'b'),
                 "IRX entry did not receive argc/argv built from the SIF arguments")) return 1;
+
+    // Work that is not done must be seen in the log, but not a line for every time.
+    iop.reset();
+    host.logs.clear();
+    writeFaultyIrx(host, 0x100u);
+    (void)iop.loadModuleBuffer(0x100u);
+    const auto logged = [&](const char *text)
+    {
+        return std::count_if(host.logs.begin(), host.logs.end(),
+                             [text](const std::string &message) { return message.find(text) != std::string::npos; });
+    };
+    if (!expect(logged("unhandled import thsemap:99") == 2 && logged("(10 so far)") == 1,
+                "an unknown thsemap import should be logged the 1st and the 10th time")) return 1;
+    if (!expect(logged("sceSifSetDma failed") == 1, "a failed SIF transfer should be logged")) return 1;
+    if (!expect(logged("cut off") == 1, "a call that runs out of instructions should be logged")) return 1;
 
     if (runEeWaitTimingTests(host) != 0)
         return 1;

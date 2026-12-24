@@ -3,11 +3,15 @@
 #include "ps2_syscalls.h"
 #include "runtime/ee_catchup_gate.h"
 #include "runtime/ee_checkpoint_hold.h"
+#include "runtime/ee_frame_pace.h"
 #include "runtime/ee_scheduler.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <string_view>
@@ -434,6 +438,62 @@ namespace
         g_hostCallReturned = ::getRegU32(ctx, 2) == 0x1234u;
         ctx->pc = 0u;
         runtime->requestStop();
+    }
+
+    // ps2x_framepace::armTimer: what the guest function of the timer saw, and when.
+    constexpr uint32_t kFrameTimerPc = 0x001605D0u;
+    constexpr uint32_t kFrameSpinPc = 0x001605E0u;
+    bool g_frameTimerMasked = false;
+    int64_t g_frameTimerRan = 0, g_frameTimerUnmasked = 0;
+    uint32_t g_frameTimerRuns = 0u, g_frameTimerA0 = 0u, g_frameTimerGp = 0u, g_frameSpins = 0u;
+
+    void frameTimerHandler(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_frameTimerRan = ps2x_framepace::hostNowNs();
+        ++g_frameTimerRuns;
+        g_frameTimerA0 = getRegU32(ctx, 4);
+        g_frameTimerGp = getRegU32(ctx, 28);
+        ctx->pc = 0u;
+    }
+
+    // Guest code that is busy until 10 ms after the handler ran, 300 ms at most. It lets the VBlank interrupt through after 30 ms.
+    void frameTimerSpin(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static int64_t s_start = 0;
+        if (g_frameSpins++ == 0u)
+        {
+            s_start = ps2x_framepace::hostNowNs();
+            if (g_frameTimerMasked)
+            {
+                runtime->eeScheduler().setIrqCauseEnabled(false, 2u, false);
+                ps2x_framepace::armTimer(kFrameTimerPc, 0x102u, 0u, 0);
+            }
+        }
+        for (;;)
+        {
+            const int64_t now = ps2x_framepace::hostNowNs();
+            if (g_frameTimerMasked && g_frameTimerUnmasked == 0 && now - s_start > 30'000'000)
+            {
+                g_frameTimerUnmasked = now;
+                runtime->eeScheduler().setIrqCauseEnabled(false, 2u, true);
+            }
+            if ((g_frameTimerRuns != 0u && now - g_frameTimerRan > 10'000'000) || now - s_start > 300'000'000)
+                break;
+            if (runtime->eeCheckpointDue())
+            {
+                ctx->pc = kFrameSpinPc;
+                return;
+            }
+        }
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void resetFrameTimer(bool masked = false)
+    {
+        g_frameTimerMasked = masked;
+        g_frameTimerRan = g_frameTimerUnmasked = 0;
+        g_frameTimerRuns = g_frameTimerA0 = g_frameTimerGp = g_frameSpins = 0u;
     }
 
     bool catchupGateFromGuestWord(const uint8_t *rdram) noexcept
@@ -903,6 +963,81 @@ void register_ps2_runtime_interrupt_tests()
             t.Equals(g_catchupHalfTick, 0ull, "a closed gate must keep the EE clock from jumping to the overdue VBlank");
             t.Equals(g_catchupHalfEntries, 2u, "a closed gate should not cost the guest any checkpoint");
             t.IsTrue(g_catchupEndTick != 0u, "the overdue VBlank should come as soon as the gate opens");
+        });
+
+        tc.Run("a frame timer runs its function once, at its host time, in busy guest code", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kFrameTimerPc, frameTimerHandler);
+            env.runtime.registerFunction(kFrameSpinPc, frameTimerSpin);
+            EeScheduler &scheduler = env.runtime.eeScheduler();
+            R5900Context mainContext{};
+            mainContext.pc = kFrameSpinPc;
+            resetFrameTimer();
+            ps2x_framepace::armTimer(kFrameTimerPc, 1u, 2u, 0);
+            scheduler.reset(env.rdram.data(), mainContext);
+            t.IsFalse(ps2x_framepace::timerArmed(), "a reset should remove the timer");
+            const int64_t due = ps2x_framepace::hostNowNs() + 5'000'000;
+            ps2x_framepace::armTimer(kFrameTimerPc, 0x102u, 0x66B870u, due);
+            scheduler.run();
+
+            t.Equals(g_frameTimerRuns, 1u, "the function should run once");
+            t.Equals(g_frameTimerA0, 0x102u, "a0 should be the one given");
+            t.Equals(g_frameTimerGp, 0x66B870u, "gp should be the one given");
+            t.IsTrue(g_frameTimerRan >= due && g_frameTimerRan < due + 8'000'000, "it should run at its time");
+        });
+
+        tc.Run("a frame timer waits while the guest holds back the VBlank interrupt", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kFrameTimerPc, frameTimerHandler);
+            env.runtime.registerFunction(kFrameSpinPc, frameTimerSpin);
+            EeScheduler &scheduler = env.runtime.eeScheduler();
+            R5900Context mainContext{};
+            mainContext.pc = kFrameSpinPc;
+            resetFrameTimer(true);
+            scheduler.reset(env.rdram.data(), mainContext);
+            scheduler.run();
+
+            t.Equals(g_frameTimerRuns, 1u, "the function should run once");
+            t.IsTrue(g_frameTimerUnmasked != 0 && g_frameTimerRan >= g_frameTimerUnmasked, "it should run after the interrupt is let through");
+        });
+
+        tc.Run("a frame timer wakes an idle guest before the VBlank", [](TestCase &t)
+        {
+            // Without a window nothing here asks Windows for the 1 ms timer, so a wait can end 15.6 ms late: the best of some tries
+            // counts. A timer that waits for the VBlank is 12 ms late in every one.
+            int64_t late = INT64_MAX;
+            for (int attempt = 0; attempt < 12 && late >= 8'000'000; ++attempt)
+            {
+                TestEnv env;
+                t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+                env.runtime.registerFunction(kFrameTimerPc, frameTimerHandler);
+                env.runtime.registerFunction(kIdleVSyncWaitPc, idleVSyncWait);
+                EeScheduler &scheduler = env.runtime.eeScheduler();
+                R5900Context mainContext{};
+                mainContext.pc = kIdleVSyncWaitPc;
+                resetFrameTimer();
+                scheduler.reset(env.rdram.data(), mainContext);
+                const int64_t due = ps2x_framepace::hostNowNs() + 4'000'000;
+                ps2x_framepace::armTimer(kFrameTimerPc, 0x102u, 0u, due);
+                std::thread stop([&]()
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                    env.runtime.requestStop();
+                });
+                scheduler.run();
+                stop.join();
+
+                t.Equals(g_frameTimerRuns, 1u, "the function should run once");
+                t.IsTrue(g_frameTimerRan >= due, "it should not run before its time");
+                late = std::min<int64_t>(late, g_frameTimerRan - due);
+                if (std::getenv("PS2X_TEST_TIMER_TRACE"))
+                    std::fprintf(stderr, "frame timer: %.2f ms late\n", static_cast<double>(g_frameTimerRan - due) / 1e6);
+            }
+            t.IsTrue(late < 8'000'000, "it should run at its time, not at the VBlank");
         });
 
         tc.Run("scheduler reset removes the VSync catch-up gate", [](TestCase &t)

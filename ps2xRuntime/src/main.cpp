@@ -1,5 +1,7 @@
 #include "ps2_runtime.h"
 #include "games_database.h"
+#include "runtime/ps2_mc_root.h"
+#include "runtime/ps2_process.h"
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "ps2_debug_panel.h"
 #endif
@@ -191,6 +193,14 @@ int main(int argc, char *argv[])
 #endif
         {
             windowTitle += elfName;
+        }
+
+        // Before the window opens. The same folder as in PS2Runtime::loadELF; the wait is for a copy that is just closing.
+        const std::filesystem::path saves = ps2_mc_root::resolve(pathObj.parent_path() / "mc0").path;
+        if (!ps2_process::claimSaveFolder(saves, 2000u))
+        {
+            ps2_process::showAlreadyRunning(gameName ? gameName : elfName, saves);
+            std::_Exit(4);
         }
 
         PS2Runtime runtime;
