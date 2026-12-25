@@ -73,7 +73,7 @@ namespace detail
     {
         kWalk = 1u << 0, kSwim = 1u << 1, kEngine = 1u << 2, kJump = 1u << 3, kBoat = 1u << 4, kSpin = 1u << 5, kDamper = 1u << 6,
         kStill = 1u << 7, kRoll = 1u << 8, kBurnout = 1u << 9, kReverse = 1u << 10, kAimWalk = 1u << 11, kSky = 1u << 12, kIdleCam = 1u << 13,
-        kFly = 1u << 14, kLanding = 1u << 15, kHud = 1u << 16, kEngineSound = 1u << 17, kDoors = 1u << 18, kScripts = 1u << 19,
+        kFly = 1u << 14, kLanding = 1u << 15, kHud = 1u << 16, kEngineSound = 1u << 17, kDoors = 1u << 18, kScripts = 1u << 19, kRotor = 1u << 20,
     };
     constexpr struct
     {
@@ -81,7 +81,7 @@ namespace detail
         uint32_t fix;
     } kFixes[] = {{"walk", kWalk}, {"swim", kSwim}, {"engine", kEngine}, {"jump", kJump}, {"boat", kBoat}, {"spin", kSpin}, {"damper", kDamper},
                   {"still", kStill}, {"roll", kRoll}, {"burnout", kBurnout}, {"reverse", kReverse}, {"aimwalk", kAimWalk}, {"sky", kSky}, {"idlecam", kIdleCam},
-                  {"fly", kFly}, {"landing", kLanding}, {"hud", kHud}, {"enginesound", kEngineSound}, {"doors", kDoors}, {"scripts", kScripts}};
+                  {"fly", kFly}, {"landing", kLanding}, {"hud", kHud}, {"enginesound", kEngineSound}, {"doors", kDoors}, {"scripts", kScripts}, {"rotor", kRotor}};
     uint32_t s_fixes = ~0u;
     bool fixOn(Fix fix) { return s_short && (s_fixes & fix) != 0u; }
 
@@ -499,6 +499,23 @@ namespace detail
         s_pow(rdram, ctx, rt);
     }
 
+    // ---- The flight part of a helicopter's control: its rotor (vehicle +0x8A8) comes up to 0.22 by 0.001 a frame, the two toy ones (models 465,
+    // 501) by 0.003, and lifts from 0.15 on. The function gets the speed lowered by what it adds too much. Slowing down goes with the step.
+    GuestFn s_heliFlight = nullptr;
+    void heliFlightWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const uint32_t vehicle = getRegU32(ctx, 4);
+        if (fixOn(kRotor) && inRam(vehicle))
+        {
+            const float speed = rd<float>(rdram, vehicle + 0x8A8u);
+            const uint32_t status = rdram[vehicle + kTypeStatus] >> 3;
+            const int16_t model = rd<int16_t>(rdram, vehicle + 0x22u);
+            if (speed < 0.22f && (rdram[vehicle + 0x41u] & 1u) == 0u && (status == 0u || status == 3u || status == 8u)) // its own conditions
+                wr<float>(rdram, vehicle + 0x8A8u, speed - (model == 465 || model == 501 ? 0.003f : 0.001f) * (1.0f - s_share));
+        }
+        s_heliFlight(rdram, ctx, rt);
+    }
+
     // ---- Hard landings: a wheel pushed in by more than 0.1 m in one frame (CAutomobile's collisions) makes a contact, and that takes 0.4 of
     // the speed a frame (the soft contact of CPhysical, wheel contacts only).
     GuestFn s_carCollision = nullptr, s_softContact = nullptr;
@@ -740,7 +757,7 @@ namespace detail
             {0x00469DD0u, &s_swim, &swimWrap}, {0x00405B80u, &s_gunMove, &gunMoveWrap}, {0x00406770u, &s_gunAnim, &gunAnimWrap},
             {0x002EC260u, &s_clouds, &cloudsWrap}, {0x00550948u, &s_rand, &randWrap}, {0x00207BF0u, &s_idleWait, &idleWaitWrap},
             {0x00228230u, &s_handShake, &handShakeWrap},
-            {0x0016C9F0u, &s_flying, &flyingWrap}, {0x0053BA68u, &s_pow, &powWrap}, {0x00154790u, &s_carCollision, &carCollisionWrap},
+            {0x0016C9F0u, &s_flying, &flyingWrap}, {0x0053BA68u, &s_pow, &powWrap}, {0x002FC790u, &s_heliFlight, &heliFlightWrap}, {0x00154790u, &s_carCollision, &carCollisionWrap},
             {0x002544B0u, &s_softContact, &softContactWrap}, {kFlashing[0], &s_flashing[0], &flashingWrap<0>}, {kFlashing[1], &s_flashing[1], &flashingWrap<1>},
             {kFlashing[2], &s_flashing[2], &flashingWrap<2>}, {kFlashing[3], &s_flashing[3], &flashingWrap<3>}, {kFlashing[4], &s_flashing[4], &flashingWrap<4>},
             {kFlashing[5], &s_flashing[5], &flashingWrap<5>}, {0x00570B20u, &s_engineSound[0], &engineSoundWrap<0>},

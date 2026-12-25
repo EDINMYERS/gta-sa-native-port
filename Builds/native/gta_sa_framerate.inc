@@ -250,9 +250,10 @@ inline void trace(const uint8_t *rdram)
     const uint32_t vehicle = (rdram[ped + 0x4A5u] & 1u) != 0u ? rd<uint32_t>(rdram, ped + 0x5CCu) : 0u, entity = inRam(vehicle) ? vehicle : ped;
     const uint32_t matrix = rd<uint32_t>(rdram, entity + 0x14u);
     const Vec at = rd<Vec>(rdram, inRam(matrix) ? matrix + 0x30u : entity + 4u), speed = rd<Vec>(rdram, entity + kMove);
-    std::fprintf(stderr, "[gta_sa:trace] ms=%u host=%.4f vehicle=%d at=%.3f,%.3f,%.3f speed=%.5f,%.5f,%.5f step=%.4f\n", ms,
+    std::fprintf(stderr, "[gta_sa:trace] ms=%u host=%.4f vehicle=%d at=%.3f,%.3f,%.3f speed=%.5f,%.5f,%.5f step=%.4f rotor=%.5f up=%.3f\n", ms,
                  static_cast<double>(ps2x_framepace::hostNowNs()) / 1e9, inRam(vehicle) ? rd<int16_t>(rdram, vehicle + 0x22u) : 0, at.x, at.y, at.z,
-                 speed.x, speed.y, speed.z, static_cast<double>(rd<float>(rdram, kStep)));
+                 speed.x, speed.y, speed.z, static_cast<double>(rd<float>(rdram, kStep)),
+                 inRam(vehicle) ? static_cast<double>(rd<float>(rdram, vehicle + 0x8A8u)) : 0.0, inRam(vehicle) ? static_cast<double>(rd<float>(rdram, vehicle + 0xA00u)) : 0.0);
 }
 
 // Once per frame (updatePadsWrap).

@@ -38,6 +38,7 @@
 #include "gta_sa_tour.inc" // PS2X_GTA_TOUR=<stop list>: unattended world tour (ticked in updatePadsWrap)
 #include "gta_sa_framerate.inc" // PS2X_GTA_FPS_CAP=<n>: more than 60 frames a second (ticked in updatePadsWrap)
 #include "gta_sa_fps.inc" // the frame rate in the corner of the picture (F5; ticked in updatePadsWrap)
+#include "gta_sa_mods.inc" // sleep, buy vehicles, weapons on the body, jail, livelier streets, fresher look (F6, F7, F8; ticked in updatePadsWrap)
 
 #include <atomic>
 #include <chrono>
@@ -530,6 +531,7 @@ namespace detail
 #if GTA_TEST_HOOKS
         autopilotTick(rdram, c.ctx);
 #endif
+        gta_sa_mods::tick(rdram, c.ctx == Ctx::OnFoot, c.ctx == Ctx::Vehicle);
         gta_sa_tour::tick(rdram, rt, c.ctx == Ctx::OnFoot); // nothing unless PS2X_GTA_TOUR is set
         if (s_log && c.ctx != s_lastLogged)
         {
