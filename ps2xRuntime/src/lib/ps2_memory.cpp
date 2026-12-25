@@ -4,6 +4,8 @@
 #include "ps2_log.h"
 #include "gs/ps2_gif_path3.h"
 #include "ps2_dma_chain.h"
+#include "ee_time_batch.h"
+#include "runtime/ee_scheduler.h"
 #include "ps2_vif1_async.h"
 #include <chrono>
 #include <atomic>
@@ -280,6 +282,28 @@ namespace
 // GIF_STAT (0x10003020) FQC bits may be non-zero: advanceEeTimers clears them, which costs a register-map lookup on every
 // guest dispatch (~1M/s); this flag skips it while nothing has set them (GIF DMA FQC, a GIF_STAT write).
 static std::atomic<bool> s_gifFqcMaybeSet{true};
+
+// What ps2x_eetime::quietCycles answers. EE thread only. Everything that changes a timer, the IPU or the flag above calls
+// EeScheduler::settle first (the cycles until then belong to the old state) and forgets the answer.
+static struct
+{
+    const PS2Memory *owner = nullptr;
+    uint64_t cycles = 0u;
+    uint64_t ipuUntouchedFor = 0u; // cycles since something was written to the IPU; its output comes at most one macroblock later
+} s_eeQuiet;
+
+uint64_t ps2x_eetime::quietCycles() noexcept
+{
+    return s_eeQuiet.cycles;
+}
+
+static void breakEeBatch(const PS2Memory *memory, bool ipu)
+{
+    EeScheduler::settle(memory);
+    s_eeQuiet.cycles = 0u;
+    if (ipu)
+        s_eeQuiet.ipuUntouchedFor = 0u;
+}
 // Finished DMA channels waiting in any m_completedDmacCauses. Every hardware register write asks for them, nearly always in
 // vain: with 0 here that needs no lock and no new vector.
 static std::atomic<uint64_t> s_completedDmacWaiting{0u};
@@ -625,6 +649,7 @@ uint32_t PS2Memory::flushEeTimers() noexcept
 
 void PS2Memory::flushEeTimersForAccess() noexcept
 {
+    breakEeBatch(this, false);
     if (m_eeTimerPendingCycles != 0u)
         m_eeTimerIrqStash |= flushEeTimers();
 }
@@ -654,12 +679,20 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
             *gifStat &= ~kGifFqcMask;
     }
 
+    if (s_eeQuiet.owner != this)
+    {
+        s_eeQuiet.owner = this;
+        s_eeQuiet.ipuUntouchedFor = 0u;
+    }
+    s_eeQuiet.ipuUntouchedFor += eeCycles;
+    // By then Ps2Ipu::advance has released all output. With less than a quadword of it there is nothing to drain either.
+    const bool ipuQuiet = s_eeQuiet.ipuUntouchedFor > Ps2Ipu::kEeCyclesPerMacroblock && m_ipu.outputBytes() < 16u;
+
     m_eeTimerPendingCycles += eeCycles;
-    if (m_eeTimerPendingCycles < m_eeTimerFlushAt && m_eeTimerIrqStash == 0u)
-        return 0u;
     uint32_t interruptMask = std::exchange(m_eeTimerIrqStash, 0u);
     if (m_eeTimerPendingCycles >= m_eeTimerFlushAt)
         interruptMask |= flushEeTimers();
+    s_eeQuiet.cycles = ipuQuiet && m_eeTimerFlushAt > m_eeTimerPendingCycles ? m_eeTimerFlushAt - m_eeTimerPendingCycles : 0u;
     return interruptMask;
 }
 
@@ -1389,6 +1422,7 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     {
         alignas(16) uint8_t fifoData[16];
         _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
+        breakEeBatch(this, true);
         m_ipu.writeInputFifo(fifoData);
         return;
     }
@@ -1492,6 +1526,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (address >= Ps2Ipu::kRegCmd && address < Ps2Ipu::kRegTop + 0x10u)
     {
+        breakEeBatch(this, true);
         m_ipu.writeRegister(address, value);
         return true;
     }
@@ -1529,7 +1564,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     m_ioRegisters[address] = value;
     if (address == 0x10003020u)
+    {
+        breakEeBatch(this, false);
         s_gifFqcMaybeSet.store(true, std::memory_order_relaxed);
+    }
 
     if (address >= 0x10003C00u && address < 0x10003E00u)
     {
@@ -2396,6 +2434,7 @@ bool PS2Memory::tryStartIpuDma(uint32_t channelBase, uint32_t chcr)
     const uint32_t tagId = (chcr >> 28u) & 0x7u;
     const bool qwcLeft = (m_ioRegisters[kToIpu + 0x20u] & 0xFFFFu) != 0u;
     m_toIpuLastTag = chain && qwcLeft && (tagId == 0u || tagId == 7u);
+    breakEeBatch(this, true);
     m_ipu.inputAvailable();
     return true;
 }
@@ -2599,6 +2638,7 @@ void PS2Memory::processPendingTransfers()
         constexpr uint32_t kGifStat = 0x10003020u;
         constexpr uint32_t kGifFqcMask = 0x1F000000u;
         uint32_t &gifStat = m_ioRegisters[kGifStat];
+        breakEeBatch(this, false);
         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
         s_gifFqcMaybeSet.store(true, std::memory_order_relaxed);
     }

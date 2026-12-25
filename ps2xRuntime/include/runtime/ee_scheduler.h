@@ -283,27 +283,26 @@ public:
     void requestStop();
     void postEvent(EeEvent event);
     // Called at every guest function call and loop end: counts the cycles and says whether the guest has to return to the
-    // scheduler. Usually only the compares here run; the hardware behind it (IPU, timers, IOP) gets the time in portions
-    // of kCheckpointBatchCycles, so a timer it reads can be that much behind (under 1 microsecond).
-    // A raised flag, a due event and the end of the time slice are still seen at once.
-    static constexpr uint32_t kCheckpointBatchCycles = 256u;
+    // scheduler. Usually only the two compares here run: the long way works out how many cycles later something can happen at
+    // the earliest (timer interrupt, IOP portion, event, end of the time slice), and until then the cycles are only added up.
+    // What looks at the hardware in between (timer, IPU, GIF registers) calls settle first, so the game sees every timer and
+    // interrupt at the same check as with the long way each time (PS2X_CHECKPOINT_BATCH=0).
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
     {
-        const uint32_t batched = m_batchedCycles + cycles;
-        const uint64_t eeCycle = m_eeCycle + cycles;
-        if (batched < m_batchLimit && cycles != 0u && eeCycle < m_sliceEndCycle &&
-            !m_checkpointPending.load(std::memory_order_acquire) && !m_stopRequested.load(std::memory_order_acquire))
+        const uint32_t counted = cycles >> m_rateShift; // PS2X_EE_CYCLE_RATE: 100, 200, 400 or 800 % (else no batches)
+        const uint32_t elapsed = counted != 0u ? counted : 1u;
+        const uint32_t batched = m_batchedCycles + elapsed;
+        if (batched < m_batchLimit && !m_checkpointPending.load(std::memory_order_acquire)) [[likely]]
         {
-            const uint64_t deadline = m_nextDeadlineCycle.load(std::memory_order_acquire);
-            if (deadline == 0u || eeCycle < deadline)
-            {
-                m_batchedCycles = batched;
-                m_eeCycle = eeCycle;
-                return false;
-            }
+            m_batchedCycles = batched;
+            m_eeCycle += elapsed;
+            return false;
         }
         return checkpointDueSlow(cycles);
     }
+    // Hands the cycles added up so far to the timers, the IPU and the IOP, and lets the next check go the long way. Before
+    // anything that reads or changes what depends on them. `memory`: only if this thread runs that machine; nullptr: whichever.
+    static void settle(const PS2Memory *memory = nullptr) noexcept;
     // Advances EE time and runs the IOP up to it immediately.
     void accountCycles(uint32_t cycles) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
@@ -411,6 +410,8 @@ private:
     void assertExecutor() const;
     void advanceGuestCycles(uint32_t cycles) noexcept;
     bool checkpointDueSlow(uint32_t cycles) noexcept;
+    [[nodiscard]] uint32_t cyclesUntilNextWork() const noexcept;
+    void settleBatch() noexcept;
     void flushIopCycles() noexcept;
     [[nodiscard]] int allocateThreadId();
     GuestThread &acquireInvocationThread();
@@ -468,10 +469,11 @@ private:
     bool m_insideInterrupt = false;
     uint32_t m_pendingEeTimerInterrupts = 0;
     bool m_dmacDrainPending = false; // IPU output finished draining: run queued DMAC handlers at the checkpoint
+    uint8_t m_rateShift = 0;         // cycles of a check >> this = cycles of the EE clock
     uint64_t m_eeCycle = 0;
     uint64_t m_iopPendingEeCycles = 0;
     uint32_t m_batchedCycles = 0; // already in m_eeCycle, not yet given to the IPU, the timers and the IOP
-    uint32_t m_batchLimit = 0;    // kCheckpointBatchCycles; 0 = every check takes the long way (diagnostics)
+    uint32_t m_batchLimit = 0;    // nothing can happen before so many (cyclesUntilNextWork); 0 = the next check takes the long way
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};

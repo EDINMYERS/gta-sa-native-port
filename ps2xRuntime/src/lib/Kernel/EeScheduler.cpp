@@ -2,6 +2,7 @@
 #include "runtime/ee_catchup_gate.h"
 #include "runtime/ee_frame_pace.h"
 #include "runtime/ee_checkpoint_hold.h"
+#include "../ee_time_batch.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -416,6 +417,7 @@ namespace
 
 ps2x_checkpoint::Hold::Hold() noexcept : m_before(g_heldChecks)
 {
+    EeScheduler::settle(); // held checks are counted, so each takes the long way
     g_heldChecks = kMaxHeldChecks;
 }
 
@@ -449,6 +451,18 @@ namespace
     }();
     uint32_t g_eeCycleRate = g_eeCycleRateSetting; // EE thread only (ps2x_framepace::setCycleRate)
     bool g_batchingOff = false;                    // PS2X_CHECKPOINT_BATCH=0 or a diagnostic
+    // The shift that does the same as cycles * 100 / rate. Other rates: 0xFF, no batches.
+    constexpr uint8_t rateShift(uint32_t rate) noexcept
+    {
+        return rate == 100u ? 0u : rate == 200u ? 1u : rate == 400u ? 2u : rate == 800u ? 3u : 0xFFu;
+    }
+    uint8_t g_rateShift = rateShift(g_eeCycleRateSetting);
+    // The machine this thread runs (EeScheduler::reset). Other threads have none, so their register accesses settle nothing.
+    thread_local struct
+    {
+        const PS2Memory *memory = nullptr;
+        EeScheduler *scheduler = nullptr;
+    } t_machine;
     bool g_cycleRateChanged = false;
 
     constexpr uint32_t kVBlankMask = 1u << 2u;
@@ -546,11 +560,15 @@ EeScheduler::EeScheduler(PS2Runtime &runtime)
 EeScheduler::~EeScheduler()
 {
     requestStop();
+    if (t_machine.scheduler == this)
+        t_machine = {};
 }
 
 void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 {
     m_executorThread = std::this_thread::get_id();
+    t_machine.memory = &m_runtime.memory();
+    t_machine.scheduler = this;
     m_rdram = rdram;
     ps2x_catchup::setGate(nullptr); // it was set for guest code that no longer runs
     g_frameTimer.armed = false;
@@ -585,10 +603,12 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_iopPendingEeCycles = 0u;
     m_batchedCycles = 0u;
     {
-        // PS2X_CHECKPOINT_BATCH=0: every check takes the long way, as before 2026-12-23.
+        // PS2X_CHECKPOINT_BATCH=0: every check takes the long way.
         const char *batch = std::getenv("PS2X_CHECKPOINT_BATCH");
         g_batchingOff = (batch != nullptr && batch[0] == '0') || g_checkpointStats;
-        m_batchLimit = g_batchingOff || g_eeCycleRate != 100u ? 0u : kCheckpointBatchCycles;
+        m_batchLimit = 0u;
+        g_rateShift = rateShift(g_eeCycleRate);
+        m_rateShift = g_rateShift != 0xFFu ? g_rateShift : 0u;
         g_cycleRateChanged = false;
     }
     m_sliceEndCycle = kDefaultTimeSliceCycles;
@@ -869,14 +889,15 @@ bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
                   << m_pendingEeTimerInterrupts << " cycle=" << std::dec << m_eeCycle << " nextDeadline="
                   << m_nextDeadlineCycle.load() << " thread=" << m_currentThreadId << " insideIrq=" << m_insideInterrupt << std::endl;
     }
-    if (g_cycleRateChanged) // batched checks count full cycles, so there are none while guest work counts less
+    if (g_cycleRateChanged)
     {
         g_cycleRateChanged = false;
-        m_batchLimit = g_batchingOff || g_eeCycleRate != 100u ? 0u : kCheckpointBatchCycles;
+        g_rateShift = rateShift(g_eeCycleRate);
+        m_rateShift = g_rateShift != 0xFFu ? g_rateShift : 0u;
     }
     if (g_eeCycleRate != 100u) // PS2X_EE_CYCLE_RATE (see g_eeCycleRateSetting)
         cycles = std::max<uint32_t>(1u, static_cast<uint32_t>((static_cast<uint64_t>(cycles) * 100u) / g_eeCycleRate));
-    advanceGuestCycles(cycles);
+    advanceGuestCycles(cycles); // m_batchLimit is 0 now
     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
     {
         flushIopCycles();
@@ -887,6 +908,7 @@ bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
         --g_heldChecks;
         return false;
     }
+    m_batchLimit = cyclesUntilNextWork();
 
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
@@ -912,13 +934,13 @@ bool EeScheduler::checkpointDueSlow(uint32_t cycles) noexcept
         return true;
     }
 
-    // PS2X_VSYNC_CATCHUP: look at the host clock every 1024 checks (64 when they are batched; some 10 µs of guest work) and
-    // take a checkpoint once a VBlank is overdue (kCatchupSlack); processDueDeadlines then
+    // PS2X_VSYNC_CATCHUP: look at the host clock every 1024 checks (with batches every 8th time the check gets here, at 400 % every 2nd;
+    // some 10 µs of guest work) and take a checkpoint once a VBlank is overdue (kCatchupSlack); processDueDeadlines then
     // advances the EE clock to it. Not while the gate holds the clock: the checkpoint would do nothing.
     if (ps2x_eeprof::g_vsyncCatchup)
     {
         static uint32_t s_catchupPoll = 0u;
-        if ((++s_catchupPoll & (m_batchLimit != 0u ? 0x3Fu : 0x3FFu)) == 0u &&
+        if ((++s_catchupPoll & (m_batchLimit != 0u ? 7u >> m_rateShift : 0x3FFu)) == 0u &&
             static_cast<int64_t>(ps2x_eeprof::nowNs()) >=
                 ps2x_eeprof::g_catchupHostDeadlineNs.load(std::memory_order_relaxed) &&
             ps2x_eeprof::catchupAllowed(m_rdram))
@@ -982,6 +1004,7 @@ void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
     uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
     elapsed += std::exchange(m_batchedCycles, 0u);
+    m_batchLimit = 0u;
     // fromIPU drains here, as EE time passes. Its completion queues a DMAC cause, but the handler ran only on
     // the next guest Store32, and a decoder spinning on a flag the handler sets (libmpeg's CSC/BDEC waits)
     // stores nothing, so each wait lasted until a timeslice or VBlank: ~6 movie pictures/s instead of 30.
@@ -999,6 +1022,40 @@ void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
     {
         m_checkpointPending.store(true, std::memory_order_release);
     }
+}
+
+// How many cycles from now (nothing is batched) no check has anything to do except count: it would neither hand time to the IOP
+// nor flush a timer, reach an event or the end of the time slice.
+uint32_t EeScheduler::cyclesUntilNextWork() const noexcept
+{
+    if (g_batchingOff || g_rateShift == 0xFFu || t_machine.scheduler != this || m_iopPendingEeCycles >= kIopBatchEeCycles ||
+        m_eeCycle >= m_sliceEndCycle)
+        return 0u;
+    uint64_t left = std::min({kIopBatchEeCycles - m_iopPendingEeCycles, m_sliceEndCycle - m_eeCycle, ps2x_eetime::quietCycles()});
+    if (const uint64_t deadline = m_nextDeadlineCycle.load(std::memory_order_acquire); deadline != 0u)
+        left = std::min(left, deadline > m_eeCycle ? deadline - m_eeCycle : 0u);
+    // ps2x_framepace: look at the host clock at least as often as every 32nd check.
+    if (g_frameTimer.armed)
+        left = std::min<uint64_t>(left, (32u * kGuestDispatchCycles) >> g_rateShift);
+    return static_cast<uint32_t>(left);
+}
+
+void EeScheduler::settleBatch() noexcept
+{
+    m_batchLimit = 0u;
+    const uint64_t batched = std::exchange(m_batchedCycles, 0u);
+    if (batched == 0u)
+        return;
+    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(batched); // none: cyclesUntilNextWork
+    m_iopPendingEeCycles += batched;
+    if (m_pendingEeTimerInterrupts != 0u)
+        m_checkpointPending.store(true, std::memory_order_release);
+}
+
+void EeScheduler::settle(const PS2Memory *memory) noexcept
+{
+    if (t_machine.scheduler != nullptr && (memory == nullptr || memory == t_machine.memory))
+        t_machine.scheduler->settleBatch();
 }
 
 void EeScheduler::flushIopCycles() noexcept
@@ -2796,6 +2853,7 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
 
 void ps2x_framepace::armTimer(uint32_t pc, uint32_t a0, uint32_t gp, int64_t hostNs) noexcept
 {
+    EeScheduler::settle(); // the checks look at the host clock from now on
     g_frameTimer.armed = true;
     g_frameTimer.pc = pc;
     g_frameTimer.a0 = a0;
@@ -2820,6 +2878,7 @@ bool ps2x_framepace::present(PS2Runtime &runtime)
 
 void ps2x_framepace::setCycleRate(uint32_t percent) noexcept
 {
+    EeScheduler::settle(); // the next check takes the long way and the new rate
     g_eeCycleRate = percent == 0u ? g_eeCycleRateSetting : std::clamp<uint32_t>(percent, 100u, 1000u);
     g_cycleRateChanged = true;
 }
@@ -2844,6 +2903,7 @@ void EeScheduler::waitForEvent()
     {
         return;
     }
+    settleBatch();
     const uint64_t timerCycles = m_runtime.memory().cyclesUntilNextEeTimerInterrupt();
     const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
     if (m_deadlines.empty() && !hasTimerDeadline)
@@ -2936,6 +2996,7 @@ void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
 
 void EeScheduler::updateNextDeadline()
 {
+    m_batchLimit = 0u; // the next check works out again how far the next event is
     if (m_deadlines.empty())
     {
         m_nextDeadlineCycle.store(0u, std::memory_order_release);
