@@ -53,6 +53,8 @@ namespace detail
 
     constexpr uint32_t kTimeMs = 0x0066C19Cu, kUserPause = 0x0066C1BCu, kHour = 0x0066BF2Cu, kMinute = 0x0066BF30u;
     constexpr uint32_t kPedWeapons = 0x5E0u, kPedActiveSlot = 0x758u, kPedFlags = 0x4A4u, kDucking = 0x04000000u;
+    constexpr uint32_t kCondition = 0xC5u, kArea = 0x2Fu; // of a script (0x307920 writes it), of an entity (0 = outside)
+    constexpr uint32_t kObjectPool = 0x0066C0A4u, kObjectSize = 0x19Cu, kAttachedTo = 0xFCu, kBrightness = 0x12Cu;
 
     inline int setting(const char *name, int normal)
     {
@@ -67,9 +69,10 @@ namespace detail
     }
 
     // ---- pieces of script code, one after the other ----
-    struct Results // the script's first four variables
+    struct Results // the script's first four variables, and whether its last condition was true
     {
         int32_t i[4];
+        bool yes;
         float f(int n) const { float v; std::memcpy(&v, &i[n], 4); return v; }
     };
     struct Piece
@@ -196,6 +199,7 @@ namespace detail
                 return;
             Results r;
             std::memcpy(r.i, m + s.script + kLocals, sizeof(r.i));
+            r.yes = rd<uint8_t>(m, s.script + kCondition) != 0;
             remove(m, s.script);
             s.script = 0;
             s.notBefore = now + s.after;
@@ -359,11 +363,34 @@ void main()
             keys |= IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) ? kEnter : 0;
             keys |= IsKeyPressed(KEY_BACKSPACE) ? kShop : 0;
         }
+        // Controller: hold the PS button (Guide on an Xbox one; the game has no use for it) and press the D-pad or Triangle.
+        bool lookKey = IsKeyPressed(KEY_F8);
+        for (int pad = 0; pad < 4; ++pad)
+        {
+            if (!IsGamepadAvailable(pad))
+                continue;
+            const auto pressed = [pad](int button) { return IsGamepadButtonPressed(pad, button); };
+            if (s_menuOpen.load(std::memory_order_relaxed))
+            {
+                keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_UP) ? kUp : 0;
+                keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN) ? kDown : 0;
+                keys |= pressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN) ? kEnter : 0;
+                keys |= pressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) || pressed(GAMEPAD_BUTTON_RIGHT_FACE_UP) ? kShop : 0;
+            }
+            else if (IsGamepadButtonDown(pad, GAMEPAD_BUTTON_MIDDLE))
+            {
+                keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_UP) ? kPhone : 0;
+                keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_RIGHT) ? kShop : 0;
+                keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN) ? kSleep : 0;
+                keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_LEFT) ? kView : 0;
+                lookKey = lookKey || pressed(GAMEPAD_BUTTON_RIGHT_FACE_UP);
+            }
+        }
         static const bool test = setting("PS2X_GTA_MODS_TEST", 0) != 0;
-        keys |= test && IsKeyPressed(KEY_PAUSE) ? kTestJail : 0;
+        keys |= test && IsKeyPressed(KEY_END) ? kTestJail : 0;
         if (keys != 0)
             s_keys.fetch_or(keys, std::memory_order_release);
-        if (IsKeyPressed(KEY_F8))
+        if (lookKey)
         {
             const bool on = !s_look.load(std::memory_order_relaxed);
             s_look.store(on, std::memory_order_relaxed);
@@ -491,21 +518,103 @@ void main()
         add(s, [price](Code &c) { c.op(0x0109).i8(0).i32(static_cast<uint32_t>(-price)); c.op(0x010B).i8(0).local(0); },
             [](const Results &r) { s_money.store(r.i[0], std::memory_order_relaxed); });
     }
-    inline int s_lastModel = 0;
-    inline void buyVehicle(State &s, int32_t ped, const Offer &o)
+    // A free place for a vehicle near CJ: level with him, nothing between him and it, no vehicle or object in it. The first
+    // one that is free is taken; without one there is a note and nothing is bought.
+    struct Room
     {
-        const int32_t before = s.bought;
-        s.bought = 0;
-        add(s, [ped, before, o](Code &c) {
-            if (before != 0)
-                c.op(0x01C3).i32(static_cast<uint32_t>(before)); // the last one is the game's again
-            c.op(0x0247).shortest(o.model);
-            c.op(0x038B);
-            c.op(0x0674).shortest(o.model).type(14).raw("\x08GROVE 4L", 9); // his own number plate
-            c.op(0x04C4).i32(static_cast<uint32_t>(ped)).f(0.0f).f(5.5f).f(0.3f).local(0).local(1).local(2);
-        }, [&s, ped, o](const Results &at) {
-            add(s, [at, o](Code &c) {
-                c.op(0x00A5).shortest(o.model).f(at.f(0)).f(at.f(1)).f(at.f(2)).local(3);
+        float at[3], ahead[2]; // CJ's feet and the way he looks; the vehicle will look the same way
+        size_t next = 0;
+    };
+    struct Place { float x, y, z, heading; };
+    inline constexpr float kPlaces[][2] = {{5.5f, 0}, {5.5f, 3.6f}, {5.5f, -3.6f}, {0, 3.6f}, {0, -3.6f}, {-5.5f, 0}, {9.0f, 0}, {9.0f, 4.0f}, {9.0f, -4.0f},
+                                           {0, 7.0f}, {0, -7.0f}, {-9.0f, 0}, {13.0f, 0}, {13.0f, 5.0f}, {13.0f, -5.0f}, {-13.0f, 0}};
+    inline bool roomFor(const uint8_t *m, Room &r)
+    {
+        const uint32_t ped = rd<uint32_t>(m, kPlayerPed), matrix = validPtr(ped) ? rd<uint32_t>(m, ped + 0x14u) : 0u;
+        if (!validPtr(matrix) || rd<uint8_t>(m, ped + kArea) != 0)
+            return false;
+        const float x = rd<float>(m, matrix + 0x10u), y = rd<float>(m, matrix + 0x14u), length = std::hypot(x, y);
+        if (!(length > 0.1f))
+            return false;
+        r.ahead[0] = x / length, r.ahead[1] = y / length;
+        for (uint32_t i = 0; i < 3u; ++i)
+            r.at[i] = rd<float>(m, matrix + 0x30u + 4u * i);
+        r.at[2] -= 1.0f;
+        return true;
+    }
+    inline Code &line(Code &c, const float (&a)[3], const float (&b)[3], bool people) // true when nothing is in between
+    {
+        c.op(0x06BD).f(a[0]).f(a[1]).f(a[2]).f(b[0]).f(b[1]).f(b[2]);
+        return c.i8(1).i8(1).i8(people ? 1 : 0).i8(1).i8(0);
+    }
+    inline void findRoom(State &s, Room r, std::function<void(const Place &)> found)
+    {
+        if (r.next >= sizeof(kPlaces) / sizeof(kPlaces[0]))
+        {
+            closeShop(s);
+            note("No room here");
+            if (logging())
+                std::fprintf(stderr, "[mods] no room\n");
+            return;
+        }
+        const float fx = r.ahead[0], fy = r.ahead[1], ahead = kPlaces[r.next][0], right = kPlaces[r.next][1];
+        const float x = r.at[0] + fx * ahead + fy * right, y = r.at[1] + fy * ahead - fx * right;
+        ++r.next;
+        add(s, [x, y, r](Code &c) { c.op(0x02CE).f(x).f(y).f(r.at[2] + 2.5f).local(0); }, [&s, r, x, y, fx, fy, found](const Results &ground) {
+            const float z = ground.f(0);
+            if (!(std::fabs(z - r.at[2]) < 2.0f))
+                return findRoom(s, r, found);
+            constexpr float kLong = 3.0f, kWide = 1.3f; // half of a large car
+            struct Test { float from[3], middle[3], corner[4][3], low[3], high[3]; } t = {{r.at[0], r.at[1], r.at[2] + 1.2f}, {x, y, z + 0.9f}};
+            for (int i = 0; i < 4; ++i)
+            {
+                const float a = i == 0 || i == 2 ? kLong : -kLong, b = i == 0 || i == 3 ? kWide : -kWide; // 0-1 and 2-3 lie across
+                t.corner[i][0] = x + fx * a + fy * b, t.corner[i][1] = y + fy * a - fx * b, t.corner[i][2] = z + 0.8f;
+            }
+            const float sx = std::fabs(fx) * kLong + std::fabs(fy) * kWide, sy = std::fabs(fy) * kLong + std::fabs(fx) * kWide;
+            t.low[0] = x - sx * 0.8f, t.low[1] = y - sy * 0.8f, t.low[2] = z + 0.3f;
+            t.high[0] = x + sx * 0.8f, t.high[1] = y + sy * 0.8f, t.high[2] = z + 1.8f;
+            add(s, [t](Code &c) { c.op(0x00D6).i8(1); line(c, t.from, t.middle, false); line(c, t.corner[0], t.corner[1], true); },
+                [&s, r, t, x, y, z, fx, fy, found](const Results &clear) {
+                    if (!clear.yes)
+                        return findRoom(s, r, found);
+                    add(s, [t](Code &c) {
+                        c.op(0x00D6).i8(1);
+                        line(c, t.corner[2], t.corner[3], true);
+                        c.op(0x8339).f(t.low[0]).f(t.low[1]).f(t.low[2]).f(t.high[0]).f(t.high[1]).f(t.high[2]).i8(0).i8(1).i8(0).i8(1).i8(0);
+                    }, [&s, r, x, y, z, fx, fy, found](const Results &empty) {
+                        if (!empty.yes)
+                            return findRoom(s, r, found);
+                        if (logging())
+                            std::fprintf(stderr, "[mods] room at place %zu: %.1f %.1f %.1f\n", r.next, x, y, z);
+                        found({x, y, z, std::atan2(-fx, fy) * 57.29578f});
+                    });
+                });
+        });
+    }
+    inline int s_lastModel = 0;
+    inline void buyVehicle(const uint8_t *m, State &s, const Offer &o, std::function<void()> then = {})
+    {
+        Room r;
+        if (!roomFor(m, r))
+        {
+            note("No room here");
+            return;
+        }
+        s_menuOpen.store(false, std::memory_order_release);
+        findRoom(s, r, [&s, o, then](const Place &p) {
+            const int32_t before = s.bought;
+            s.bought = 0;
+            add(s, [before, o](Code &c) {
+                if (before != 0)
+                    c.op(0x01C3).i32(static_cast<uint32_t>(before)); // the last one is the game's again
+                c.op(0x0247).shortest(o.model);
+                c.op(0x038B);
+                c.op(0x0674).shortest(o.model).type(14).raw("\x08GROVE 4L", 9); // his own number plate
+            });
+            add(s, [o, p](Code &c) {
+                c.op(0x00A5).shortest(o.model).f(p.x).f(p.y).f(p.z + 0.1f).local(3);
+                c.op(0x0175).local(3).f(p.heading);
                 c.op(0x0249).shortest(o.model);
             }, [&s, o](const Results &r) {
                 s.bought = r.i[3];
@@ -515,7 +624,9 @@ void main()
             });
             pay(s, o.price);
             closeShop(s);
-            note("It is yours: right in front of you");
+            note("It is yours: right next to you");
+            if (then)
+                then();
         });
     }
     inline void work(State &s, int32_t ped, const Offer &o)
@@ -639,11 +750,31 @@ void main()
                 for (const float v : kPlace[i])
                     c.f(v);
                 c.op(0x0249).shortest(model);
+                c.op(0x0750).local(3).i8(0); // not seen before lightWeapons() has had it
             }, [&s, i, model](const Results &r) {
                 s.objects[i] = r.i[3];
+                add(s, [object = r.i[3]](Code &c) { c.op(0x0750).i32(static_cast<uint32_t>(object)).i8(1); });
                 if (logging())
                     std::fprintf(stderr, "[mods] weapon place %d: model %d object %d\n", i, model, r.i[3]);
             });
+        }
+    }
+
+    // How bright the ground makes an object is worked out by the game (0x1B2B80), but not for one that is fastened to
+    // somebody: it keeps the 1.0 of a new one and shines, twice as bright as anything by day, more at night. So a weapon on
+    // the body gets the value of CJ himself, which is also the one of the weapon in his hand.
+    inline void lightWeapons(uint8_t *m, const State &s)
+    {
+        const uint32_t ped = rd<uint32_t>(m, kPlayerPed), pool = rd<uint32_t>(m, kObjectPool);
+        if (!validPtr(ped) || !validPtr(pool))
+            return;
+        const uint32_t first = rd<uint32_t>(m, pool), flags = rd<uint32_t>(m, pool + 4u), size = rd<uint32_t>(m, pool + 8u);
+        for (const int32_t handle : s.objects)
+        {
+            const uint32_t index = static_cast<uint32_t>(handle) >> 8, object = first + index * kObjectSize;
+            if (handle > 0 && index < size && validPtr(flags) && rd<uint8_t>(m, flags + index) == (handle & 0xFF) && validPtr(object) &&
+                rd<uint32_t>(m, object + kAttachedTo) == ped)
+                wr<float>(m, object + kBrightness, rd<float>(m, ped + kBrightness));
         }
     }
 
@@ -712,10 +843,10 @@ void main()
     }
     inline void money(State &s, int amount) { add(s, [amount](Code &c) { c.op(0x0109).i8(0).i32(static_cast<uint32_t>(amount)); }); }
 
-    // Pizza: five places in Los Santos, one after the other, each with a dot on the radar and a time.
+    // Pizza: five of nine places in Los Santos, one after the other, each with a dot on the radar and a time.
     inline constexpr float kStops[][3] = {{2416.0f, -1651.4f, 13.4f}, {1502.9f, -1309.9f, 14.0f}, {2230.0f, -1720.0f, 13.5f}, {2220.0f, -1150.0f, 25.8f},
                                           {1480.0f, -1735.0f, 13.5f}, {1830.0f, -2030.0f, 13.5f}, {2420.0f, -1250.0f, 24.0f}, {1000.0f, -1310.0f, 13.4f},
-                                          {1970.0f, -1200.0f, 25.5f}, {1388.6f, -928.8f, 34.0f}};
+                                          {1388.6f, -928.8f, 34.0f}};
     inline void endJob(State &s, const char *why)
     {
         if (const int32_t blip = s.blip; blip != 0)
@@ -871,16 +1002,6 @@ void main()
             });
         });
     }
-    inline void view(State &s, int32_t ped, bool first)
-    {
-        s.firstPerson = first;
-        add(s, [ped, first](Code &c) {
-            if (first)
-                c.op(0x067C).i32(static_cast<uint32_t>(ped)).f(0.0f).f(0.16f).f(0.68f).f(0.0f).f(10.0f).f(0.35f).f(0.0f).i8(2);
-            else
-                c.op(0x02EB);
-        });
-    }
 
     // After an arrest: a cell of the police station in Los Santos (interior 6), then back to where the game let CJ out.
     inline void goTo(State &s, int32_t handle, int area, float x, float y, float z, std::function<void()> then)
@@ -962,24 +1083,25 @@ void main()
                 note("You have not bought a vehicle yet");
                 return;
             }
-            close();
-            buyVehicle(s, ped, Offer{"from the mechanic", s_lastModel, o.price}); // closes the menu itself, too
+            buyVehicle(m, s, Offer{"from the mechanic", s_lastModel, o.price}); // closes the menu itself, too
             return;
         case 4:
             pay(s, o.price);
             close();
-            goTo(s, ped, 0, 2495.3f, -1687.2f, 12.5f, [] { note("Home"); });
+            goTo(s, ped, 0, 2495.3f, -1668.0f, 12.5f, [] { note("Home"); });
             return;
         default:
+            if (s.stop < 0 && s.thief == 0)
+            {
+                buyVehicle(m, s, Offer{"Pizzaboy", 448, 0}, [&s, x = at[0], y = at[1], z = at[2]] {
+                    s.stops = 0;
+                    nextStop(s, {x, y, z});
+                });
+                return;
+            }
             close();
             if (s.stop >= 0)
                 endJob(s, "Enough pizza for today");
-            else if (s.thief == 0)
-            {
-                s.stops = 0;
-                buyVehicle(s, ped, Offer{"Pizzaboy", 448, 0});
-                nextStop(s, at);
-            }
             else
                 note("First the thief, then the pizza");
             return;
@@ -1027,6 +1149,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     const double passed = moving ? std::min(now - s.lastTick, 0.25) : 0.0;
     s.lastTick = now;
     advance(m, s, now);
+    lightWeapons(m, s);
 
     const int keys = s_keys.exchange(0, std::memory_order_acquire);
     const uint8_t player = rd<uint8_t>(m, kPlayerState);
@@ -1035,6 +1158,10 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     const int32_t handle = static_cast<int32_t>(playerHandle(m));
     const bool playing = moving && (onFoot || inVehicle) && player == 0u && handle != 0 && rd<uint8_t>(m, kBars) == 0;
     s_playing.store(playing, std::memory_order_relaxed);
+    if (player != 0u)
+        s.firstPerson = false; // dead or arrested
+    if (moving)
+        gta_sa_mouselook::s_firstPerson = s.firstPerson && playing && onFoot; // also off in a vehicle and in a scene
     if (!playing)
     {
         s.freeSince = 0;
@@ -1060,7 +1187,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
             else if (kind == 1)
                 work(s, handle, o);
             else
-                buyVehicle(s, handle, o);
+                buyVehicle(m, s, o);
         }
         else if (keys & (kShop | kPhone))
             closeShop(s);
@@ -1078,6 +1205,8 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     const bool known = position(m, at);
     if (s.stop >= 0 && known)
     {
+        if ((keys & kTestJail) && s.script == 0 && s.pieces.empty()) // tests only: at the customer at once
+            goTo(s, handle, 0, kStops[s.stop][0], kStops[s.stop][1], kStops[s.stop][2] - 1.0f, [] {});
         if (s.script == 0 && s.pieces.empty())
             job(s, at, passed);
     }
@@ -1093,8 +1222,6 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
                 watchRobbery(s);
         }
     }
-    if (s.firstPerson && !onFoot && s.script == 0 && s.pieces.empty())
-        view(s, handle, false);
     // The player must have had the controls for a moment: no scene, no mission text of the first second.
     if (s.busy || s.script != 0 || !s.pieces.empty() || rd<uint16_t>(m, kControlsOff) != 0 || now - s.freeSince < 2.0)
         return;
@@ -1116,7 +1243,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     else if ((keys & kPhone) && onFoot)
         openShop(s, 2);
     else if ((keys & kView) && onFoot)
-        view(s, handle, !s.firstPerson);
+        s.firstPerson = !s.firstPerson;
     else if (known && now >= s.nextLook && s.thief == 0 && !parked().empty() && parkedVehicles(s, at))
         s.nextLook = now + 0.5;
     else if (withWeapons && now >= s.nextWeapons)

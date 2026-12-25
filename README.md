@@ -71,7 +71,7 @@ The setup asks before it installs anything. If you stop it, open the file again:
 - Cheats typed on the keyboard, as on the PC.
 - Saves in `Documents\GTA San Andreas User Files\PS2`; a replaced save is kept next to it.
 
-All keys: [controls](Documentation/controls_2026-12-15.md).
+All keys and buttons: [controls legend](Documentation/controls-legend.md), [details](Documentation/controls_2026-12-15.md).
 
 ### Extras
 
@@ -83,7 +83,7 @@ Not in the PS2 game, made for this port (own code, inspired by well-known PC mod
 | F7 | On foot: buy a vehicle. In a vehicle: colour, wheels, nitro, hydraulics, repair, or park it for good (it is there again after loading) |
 | F8 | Fresher look on or off: contrast, colours, glow, sharpness |
 | F9 | Phone: meals, body armour, mechanic, taxi home, pizza deliveries |
-| F10 | First-person view on foot |
+| F10 | First-person view on foot, with the mouse |
 
 Arrows and Enter work in the lists. Without a key: weapons CJ does not hold hang on his back and hip, people in the street talk, call or fight,
 now and then somebody is robbed (stop the thief for a reward), CJ gasps for breath when he is badly hurt, and after an arrest he waits in a cell (40 seconds).

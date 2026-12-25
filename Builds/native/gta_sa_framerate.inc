@@ -4,6 +4,7 @@
 //                            unset = 60, off = nothing here is on: 60 with the VBlanks, and what the game counts per frame
 //                            (walking, engines, jumps ...) runs up to twice as fast as at its own 30.
 //   PS2X_GTA_STEP_MS=<ms>    test only, with the above: every frame is that much game time, however long it takes.
+//   PS2X_GTA_WHOLE_MS=0      the time step is not made a whole number of ms (see wholeMs).
 //
 // The PS2 game waits for a VBlank with every picture: 59.94, 29.97, 19.98 ... a second. Here a finished picture is shown at the
 // next checkpoint, or when its time has come under a cap. VBlanks go on at 59.94 (sound, IOP, pads, movies). Menus, cutscenes
@@ -175,6 +176,26 @@ namespace detail
 
     float s_ps2StepNow = 0.0f; // a PS2 frame's step at the time scale of this frame
 
+    // Script timers, the delays of weapons and about 100 other places count int(step / 50 * 1000) ms a frame and drop the rest: 16 of the
+    // 16.68 at 60 fps, 4 % slow. So the step is always a whole number of ms, and the rest goes to the next frame.
+    float wholeMs(float step)
+    {
+        static const bool s_off = [] { const char *v = std::getenv("PS2X_GTA_WHOLE_MS"); return v != nullptr && *v == '0'; }();
+        static double s_rest = 0.0;
+        const double ms = static_cast<double>(step) * 20.0 + s_rest;
+        const int whole = static_cast<int>(ms);
+        if (s_off || whole < 2)
+        {
+            s_rest = 0.0;
+            return step;
+        }
+        s_rest = ms - whole;
+        float even = static_cast<float>(whole) / 20.0f;
+        while (static_cast<int>(even / 50.0f * 1000.0f) < whole || static_cast<int>(even * 20.0f) < whole) // rounded down
+            even = std::nextafter(even, 1000.0f);
+        return even;
+    }
+
     // CTimer::Update; the time step if it was made here, else 0.
     float updateTimer(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
@@ -210,6 +231,7 @@ namespace detail
             step = static_cast<float>(own / 20.0) * (timeScale > 0.0f ? used / timeScale : 0.0f);
             if (rdram[kSlowMotion] == 0u)
                 step = std::max(step, kLowestStep);
+            step = wholeMs(step);
             s_ps2StepNow = std::min(used * 5.0f / 3.0f, 3.0f);
             wr<float>(rdram, kStepReal, step);
             wr<float>(rdram, kStep, std::min(step, 3.0f));
@@ -247,13 +269,17 @@ inline void trace(const uint8_t *rdram)
     if (!s_wanted || !inRam(ped) || (ms < s_nextMs && s_nextMs - ms < 1000u))
         return;
     s_nextMs = ms - ms % 100u + 100u;
+    // The first timer of the tour's script, which counts the ms of the time step, against the game's clock above.
+    uint32_t script = rd<uint32_t>(rdram, 0x0066BC88u);
+    for (int n = 0; n < 96 && inRam(script) && std::memcmp(rdram + script + 8u, "tour", 5) != 0; ++n)
+        script = rd<uint32_t>(rdram, script);
     const uint32_t vehicle = (rdram[ped + 0x4A5u] & 1u) != 0u ? rd<uint32_t>(rdram, ped + 0x5CCu) : 0u, entity = inRam(vehicle) ? vehicle : ped;
     const uint32_t matrix = rd<uint32_t>(rdram, entity + 0x14u);
     const Vec at = rd<Vec>(rdram, inRam(matrix) ? matrix + 0x30u : entity + 4u), speed = rd<Vec>(rdram, entity + kMove);
-    std::fprintf(stderr, "[gta_sa:trace] ms=%u host=%.4f vehicle=%d at=%.3f,%.3f,%.3f speed=%.5f,%.5f,%.5f step=%.4f rotor=%.5f up=%.3f\n", ms,
+    std::fprintf(stderr, "[gta_sa:trace] ms=%u host=%.4f vehicle=%d at=%.3f,%.3f,%.3f speed=%.5f,%.5f,%.5f step=%.4f rotor=%.5f up=%.3f timer=%d\n", ms,
                  static_cast<double>(ps2x_framepace::hostNowNs()) / 1e9, inRam(vehicle) ? rd<int16_t>(rdram, vehicle + 0x22u) : 0, at.x, at.y, at.z,
                  speed.x, speed.y, speed.z, static_cast<double>(rd<float>(rdram, kStep)),
-                 inRam(vehicle) ? static_cast<double>(rd<float>(rdram, vehicle + 0x8A8u)) : 0.0, inRam(vehicle) ? static_cast<double>(rd<float>(rdram, vehicle + 0xA00u)) : 0.0);
+                 inRam(vehicle) ? static_cast<double>(rd<float>(rdram, vehicle + 0x8A8u)) : 0.0, inRam(vehicle) ? static_cast<double>(rd<float>(rdram, vehicle + 0xA00u)) : 0.0, inRam(script) ? rd<int32_t>(rdram, script + 0xBCu) : -1);
 }
 
 // Once per frame (updatePadsWrap).

@@ -17,6 +17,11 @@
 // it. In a vehicle it stays relative to the vehicle, and goes back behind it soon after.
 // PS2X_GTA_MOUSE_HOLD=0 keeps the swing.
 //
+// First person (F10, gta_sa_mods.inc): the views of a man on foot stay as they are, with the mouse and everything else; only
+// the place of the finished camera is moved to his eyes, and the game gets its own back before the next frame. That cannot
+// be done after Process_*: its collision code leaves through the dispatcher, so a wrapper never sees its end. CCamera::Process
+// calls 0x226D20 (a zoom in progress) in every frame, between CCam::Process and its first look at the result.
+//
 // CCam (SLUS_209.46 v3.00): +0xAC vertical angle, +0xB0 its speed, +0xB4 FOV, +0xBC horizontal angle, +0xC0 its speed,
 // +0x148 target of the last frame, +0x190 front, +0x19C source, +0x1D8 and +0x1E4 stored positions (follow cameras).
 // front = (-cos(h)cos(v), -sin(h)cos(v), sin(v)); Process_*(this a0, const CVector &target a1, ...).
@@ -33,6 +38,7 @@
 
 namespace gta_sa_mouselook
 {
+inline bool s_firstPerson = false; // wanted now (gta_sa_mods.inc sets it every frame)
 namespace detail
 {
     constexpr float kRadPerPixel = 0.0025f; // at MouseSensitivity 3.0 and FOV 80
@@ -69,6 +75,7 @@ namespace detail
     inline uint32_t s_lastCam = 0u, s_lastEntity = 0u;
     inline const View *s_lastView = nullptr;
     inline long long s_lastMs = 0, s_movedMs = -100000; // the last frame, the last one with mouse motion
+    inline float s_eyePitch = 0.0f; // first person: up and down from the mouse alone. The follow camera looks down when a wall is near it
     inline float s_heldH = 0.0f, s_heldV = 0.0f;         // where the view pointed after the last frame's turn
 
     inline long long nowMs()
@@ -158,6 +165,7 @@ namespace detail
             // Mouse up looks up (the right stick is the other way round: stick up looks down). F3, InvertMouseY and the
             // game's own option each turn it over.
             dv = (m[kInvertLookY] != 0 ? dy : -dy) * scale * kVerticalRatio;
+            s_eyePitch = std::fmin(std::fmax(s_eyePitch + dv, -1.35f), 1.35f);
         }
         const float centre[3] = {rdf(m, target), rdf(m, target + 4u), targetZ + height};
         if (view.follows)
@@ -207,12 +215,80 @@ namespace detail
                         rdf(m, cam + kFov), height);
     }
 
+    // ---- first person ----
+    constexpr uint32_t kZoomStep = 0x00226D20u, kCams = 0x174u, kCamSize = 0x238u, kActiveCam = 0x59u; // of CCamera
+    constexpr uint32_t kSourceForBlend = 0x1A8u; // where a blend to the next view starts
+    constexpr uint32_t kPlayerPed = 0x0070A160u, kPedFlags = 0x4A4u, kDucking = 0x04000000u;
+    constexpr uint32_t kUp = 0x1B4u;
+    constexpr float kEyesUp = 0.66f, kEyesAhead = 0.20f, kDuck = 0.45f;
+    inline PS2Runtime::RecompiledFunction s_zoomStep = nullptr;
+    inline uint32_t s_onFootCam = 0u, s_movedCam = 0u; // seen in this frame; the one with our place in it
+    inline bool s_aiming = false;
+    inline float s_ownSource[3] = {}, s_ownTarget[3] = {}, s_ownFront[3] = {}, s_ownUp[3] = {}, s_duck = 0.0f;
+    inline void giveBack(uint8_t *m)
+    {
+        for (uint32_t i = 0; i < 3u && s_movedCam != 0u; ++i)
+        {
+            wrf(m, s_movedCam + kSource + i * 4u, s_ownSource[i]);
+            wrf(m, s_movedCam + kTarget + i * 4u, s_ownTarget[i]);
+            wrf(m, s_movedCam + kFront + i * 4u, s_ownFront[i]);
+            wrf(m, s_movedCam + kUp + i * 4u, s_ownUp[i]);
+        }
+        s_movedCam = 0u;
+    }
+    inline void toTheEyes(uint8_t *m, uint32_t cam)
+    {
+        const uint32_t ped = rd32(m, kPlayerPed), matrix = validPtr(ped) ? rd32(m, ped + kMatrix) : 0u;
+        const float x = rdf(m, cam + kFront), y = rdf(m, cam + kFront + 4u), length = std::sqrt(x * x + y * y);
+        if (!validPtr(matrix) || !(length > 0.01f))
+            return;
+        s_duck += (rd32(m, ped + kPedFlags) & kDucking) != 0 ? 0.08f : -0.08f;
+        s_duck = std::fmin(std::fmax(s_duck, 0.0f), kDuck);
+        const float eyes[3] = {x / length * kEyesAhead, y / length * kEyesAhead, kEyesUp - s_duck};
+        // Shots go where the game's own camera looks, so while he aims the view keeps its direction.
+        const float ownPitch = std::asin(std::fmin(std::fmax(rdf(m, cam + kFront + 8u), -1.0f), 1.0f));
+        if (s_aiming)
+            s_eyePitch = ownPitch;
+        const float c = std::cos(s_eyePitch), s = std::sin(s_eyePitch), fx = x / length, fy = y / length;
+        const float front[3] = {fx * c, fy * c, s}, up[3] = {-fx * s, -fy * s, c};
+        for (uint32_t i = 0; i < 3u; ++i)
+        {
+            s_ownFront[i] = rdf(m, cam + kFront + i * 4u);
+            s_ownUp[i] = rdf(m, cam + kUp + i * 4u);
+            wrf(m, cam + kFront + i * 4u, front[i]);
+            wrf(m, cam + kUp + i * 4u, up[i]);
+            const float at = rdf(m, matrix + 0x30u + i * 4u) + eyes[i];
+            s_ownSource[i] = rdf(m, cam + kSource + i * 4u);
+            s_ownTarget[i] = rdf(m, cam + kTarget + i * 4u);
+            wrf(m, cam + kSource + i * 4u, at);
+            wrf(m, cam + kSourceForBlend + i * 4u, at);
+            wrf(m, cam + kTarget + i * 4u, at + 3.0f * rdf(m, cam + kFront + i * 4u));
+        }
+        s_movedCam = cam;
+    }
+    inline void zoomStep(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const uint32_t camera = getRegU32(ctx, 4) & 0x01FFFFFFu;
+        s_movedCam = 0u; // given back above, or another view runs now
+        if (ctx->pc == kZoomStep && s_firstPerson && s_onFootCam != 0u && s_onFootCam == camera + kCams + rdram[camera + kActiveCam] * kCamSize)
+            toTheEyes(rdram, s_onFootCam);
+        s_onFootCam = 0u;
+        s_zoomStep(rdram, ctx, rt);
+    }
+
     template <int I>
     void wrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t cam = getRegU32(ctx, 4), target = getRegU32(ctx, 5);
         if (ctx->pc == s_views[I].pc && validPtr(cam) && validPtr(target))
+        {
+            giveBack(rdram);
+            if (!s_firstPerson)
+                s_eyePitch = 0.0f;
             look(rdram, cam & 0x01FFFFFFu, target & 0x01FFFFFFu, s_views[I]);
+            if (I == 0 || I == 2) // on foot, aiming
+                s_onFootCam = cam & 0x01FFFFFFu, s_aiming = I == 2;
+        }
         s_views[I].orig(rdram, ctx, rt);
     }
 } // namespace detail
@@ -242,6 +318,9 @@ inline void apply(PS2Runtime &runtime)
         else
             std::cerr << "[gta_sa:mouselook] could not wrap the " << s_views[i].name << " camera" << std::endl;
     }
+    s_zoomStep = runtime.hasFunction(kZoomStep) ? runtime.lookupFunction(kZoomStep) : nullptr;
+    if (s_zoomStep == nullptr || !runtime.replaceFunction(kZoomStep, &zoomStep))
+        std::cerr << "[gta_sa:mouselook] no first person: could not wrap 0x226D20" << std::endl;
     if (s_direct)
         std::cerr << "[gta_sa:mouselook] the mouse turns the camera directly (" << ok << "/" << std::size(s_views) << " views)" << std::endl;
 }
