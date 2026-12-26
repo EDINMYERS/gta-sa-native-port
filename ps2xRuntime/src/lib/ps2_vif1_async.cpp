@@ -997,7 +997,9 @@ namespace ps2vif1async
             static const int env = []()
             {
                 const char *v = std::getenv("PS2X_VU1_ASYNC_POLL_DEPTH");
-                const long n = v ? std::strtol(v, nullptr, 10) : 1; // 0: wait for all of it (Las Venturas at night: 47 against 55 fps)
+                // Las Venturas at night: 0 (wait for all of it) 47 fps, 1 53 to 57, 2 a steady 60. A heavy frame is made up for by the next
+                // ones instead of stopping the game, and the picture is no further behind than before (1 to 2 ms on average).
+                const long n = v ? std::strtol(v, nullptr, 10) : 2;
                 return static_cast<int>(n < 0 ? 0 : (n > 4 ? 4 : n));
             }();
             return env;
