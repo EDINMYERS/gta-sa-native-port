@@ -35,6 +35,7 @@
 #include "gta_sa_hints.inc" // on-screen hints follow the device in use (turned on in apply() below)
 #include "gta_sa_cheats.inc" // cheat words typed on the keyboard, as on the PC (turned on in apply() below)
 #include "gta_sa_mouselook.inc" // the mouse turns the camera directly (turned on in apply() below)
+#include "gta_sa_clouds.inc" // low clouds along the horizon in every sunny weather (turned on in apply() below)
 #include "gta_sa_tour.inc" // PS2X_GTA_TOUR=<stop list>: unattended world tour (ticked in updatePadsWrap)
 #include "gta_sa_framerate.inc" // PS2X_GTA_FPS_CAP=<n>: more than 60 frames a second (ticked in updatePadsWrap)
 #include "gta_sa_fps.inc" // the frame rate in the corner of the picture (F5; ticked in updatePadsWrap)
@@ -567,6 +568,7 @@ inline void apply(PS2Runtime &runtime)
         gta_sa_hints::apply(runtime);
         gta_sa_cheats::apply(runtime);
         gta_sa_mouselook::apply(runtime);
+        gta_sa_clouds::apply(runtime);
         if (const char *e = std::getenv("PS2X_GTA_WIDESCREEN_SCOPE"); e == nullptr || *e != '0')
         {
             s_origScopeQuarter = runtime.lookupFunction(0x0011DA20u);
