@@ -533,8 +533,6 @@ namespace detail
                     c.op(0x0003).shortest(shake);
                 c.op(0x064B).type(14).raw("\x0F" "EXPLOSION_LARGE", 16).f(b.x).f(b.y).f(b.z + 0.8f).i8(1).local(0);
                 c.op(0x064C).local(0);
-                c.op(0x064B).type(14).raw("\x0E" "PRT_SMOKE_HUGE", 15).f(b.x).f(b.y).f(b.z + 1.5f).i8(1).local(1);
-                c.op(0x064C).local(1);
             }, [&x, b, shake, now](const Results &r) {
                 for (const int k : {0, 1})
                     if (r.i[k] != 0)

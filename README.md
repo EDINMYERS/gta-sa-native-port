@@ -120,9 +120,8 @@ The build tools are listed in Windows under Settings, Apps, as "Visual Studio Bu
 ## Status
 
 Work in progress, playable from start to end of the map: the game boots, plays the intro, cutscenes and missions, saves and loads. 214 places have been visited in test tours; every
-mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in nearly all places, 56 to 60 on the
-Las Venturas Strip at night, and about 27 on the beach of Santa Maria at sunset (the cause is known, the fix is in work). What changed last:
-[changes](Documentation/changes_2026-12-25.md).
+mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in nearly all places,
+also on the Las Venturas Strip at night and at the beach; about 40 inside CJ's house. What changed last: [changes](Documentation/changes_2026-12-26.md).
 
 ## For developers
 
