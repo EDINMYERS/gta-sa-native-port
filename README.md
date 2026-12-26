@@ -1,99 +1,128 @@
 # GTA San Andreas - native PC port of the PS2 version
 
 A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStation 2, made by static recompilation with a fork of
-[PS2Recomp](https://github.com/ran-j/PS2Recomp): the game's PS2 code is translated to C++ and compiled for your PC. It is
-not an emulator.
+[PS2Recomp](https://github.com/ran-j/PS2Recomp): the game's PS2 code is translated to C++ and compiled for your PC. It is not an emulator.
 
-> This repository contains no game data and no code generated from the game. You need your own copy of the game. Your PC
-> builds the game from your own disc, once.
+> **There is no game in here.** You need your own disc of the PS2 game. Your PC builds the game from it, once. Please do not ask for the game, an
+> `.iso` or a finished `.exe`: the `.exe` contains the game's own code and may not be passed on.
 
-## Play
+**Contents:** [What you need](#1-what-you-need) · [Install](#2-install-step-by-step) · [Play](#3-play) · [Controls](#4-controls) · [Mods](#5-mods) ·
+[Settings](#6-settings) · [Update](#7-update-to-a-new-version) · [Another PC](#8-play-on-another-pc-of-yours) · [Problems](#9-problems-and-answers) · [Remove](#10-remove-it)
 
-1. **Download:** the green **Code** button above, then **Download ZIP**. Right-click the file, **Extract All**, to a short path such as
-   `C:\Games` (not into OneDrive).
-2. **Open `Play GTA San Andreas.cmd`** and choose the `.iso` of your disc. (Dropping the `.iso` on that file works too.)
-3. **Wait.** The first time, your PC builds the game: 1 to 2 hours. You can keep using it.
-4. **Play.** The game starts by itself. From then on the same file starts it directly.
+## 1. What you need
 
-> **Tested (2026-12-24):** the one-file setup ran from the disc image to the running game on one PC, not on a second one yet. If it stops with
-> an error, please open an issue with the text it shows.
-
-The setup asks before it installs anything. If you stop it, open the file again: it goes on where it was.
-
-<details>
-<summary><b>Questions and problems</b></summary>
-
-- **Which disc?** See the table below. The setup checks it before anything else.
-- **No `.iso`, but the disc or its files?** Put the disc in the drive, or drop the folder with the files on the `.cmd` file.
-- **"Windows protected your PC" or "unknown publisher":** the file came from the internet. "More info", then "Run anyway".
-- **Smart App Control** (some PCs with Windows 11) blocks programs without a known signature. It may block this file or the finished
-  game, because your own PC made it. The setup tells you if it is on.
-- **It says the disc is another version, or not complete:** it needs the USA disc, version 3.00. An image that is too short was not
-  copied or made completely: make it again from your disc.
-- **It wants to install tools:** building needs Microsoft's free Visual Studio 2022 Build Tools (about 7 GB) and Git. Say Y and
-  they are installed with winget, the package manager of Windows, or install them yourself; it tells you where. Windows asks for
-  the administrator password of the PC for that.
-- **The memory ran out while building:** close other programs, above all the browser, and open the file again.
-- **The first start stands still:** the graphics driver prepares itself. Usually a second or two, on some graphics cards up to a minute. Please wait.
-- **A new version:** download the ZIP again, unpack it over the old folder and drop your `.iso` on the `.cmd` file. What did
-  not change is not built again; after a big change it takes as long as the first time.
-- **On another PC of yours:** a script makes a folder that runs there without building. It is for your own PCs only, because it
-  contains code made from the game: do not share it. Open PowerShell in this folder and enter
-  `powershell -ExecutionPolicy Bypass -File Tools\port\Make-Portable.ps1 -Out D:\GTASA -WithMyGameFiles`
-
-</details>
-
-## Supported editions
-
-| Edition | Status |
+| | |
 |---|---|
-| PS2, USA, v3.00, Greatest Hits (SLUS-20946) | Supported |
-| Other PS2 versions, PC, Xbox | No |
+| **The game** | PS2, **USA**, version **3.00**, Greatest Hits (SLUS-20946), as an `.iso` made from your own disc, or the disc in a drive. No other version works: not PAL, not the PC or Xbox game |
+| **Windows** | 10 or 11, 64-bit |
+| **Free space** | 15 GB for the game and about 7 GB for Microsoft's free build tools |
+| **Memory** | 16 GB. With 8 GB the build may stop |
+| **Graphics card** | OpenGL 4.5 with its newest driver |
+| **Processor** | The faster the better. A Ryzen 7 3700X holds 30 fps everywhere and 60 in nearly all places |
+| **Internet** | Only for the installation |
+| **Time** | 30 minutes to 2 hours once, depending on your processor. The PC works by itself |
 
-## What your PC needs
+## 2. Install, step by step
 
-- Windows 10 or 11, 64-bit, 15 GB free for the game and about 7 GB for the tools.
-- 16 GB of memory for building. With less it compiles fewer parts at once, but one part alone was seen taking about 7 GB, so 8 GB may
-  not be enough. Close other programs while it builds.
-- A graphics card with OpenGL 4.5 and its newest driver. Without it the game runs, but slowly.
-- A fast processor: on a Ryzen 7 3700X it holds 30 fps everywhere, and with the Frame Limiter off 60 in most places, about 55 on the busiest
-  street. With four cores it stays close to 30.
+1. On this page press the green **Code** button, then **Download ZIP**.
+2. Right-click the ZIP file, choose **Extract All...**, and pick a short folder such as `C:\Games`. Do not use OneDrive, the desktop or `Program Files`.
+   Do not open anything inside the ZIP itself.
+3. Open the new folder and double-click **`Play GTA San Andreas.cmd`**.
+   - "Windows protected your PC" appears? Click **More info**, then **Run anyway**.
+4. A window asks for your disc image. Choose your **`.iso`**. (Or drop the `.iso`, or the folder with the disc's files, onto `Play GTA San Andreas.cmd`.)
+5. The setup checks your disc and your PC. If the build tools are missing, it lists them and asks. Press **Y** and Enter. Windows then asks for permission
+   once or twice: choose **Yes**.
+6. **Wait.** You see twelve steps, from `[1 of 12]` to `[12 of 12]`. Step 10, "Compiling", takes nearly all of the time. You can use the PC meanwhile, but
+   close the browser and other large programs. The setup keeps the PC awake; only do not close the lid of a laptop.
+7. At the end it says **"Done in ..."** and the game starts.
 
-## Features
+You closed the window, or the PC was switched off? Open `Play GTA San Andreas.cmd` again. It goes on where it stopped.
 
-- Keyboard and mouse as in the 2005 PC version, with the mouse turning the camera directly, or a controller. Switch at any
-  time. The hints on screen name PS2 buttons; if the 2005 PC game is installed in its usual folder, they name PC keys and follow the
-  device you use.
-- **Two players** (new): F4 switches it on and off. With one controller, that is player 2, and keyboard and mouse stay
-  player 1. With two controllers, each player has one.
-- Display menu with an **Advanced** page: resolution from 640 x 480 to 3840 x 2160 (4:3 and 16:9), upscaling (FSR 1), anti aliasing
-  (FXAA or X2 to X16), widescreen, 60 fps, mip mapping, fullscreen. F11 switches fullscreen too, F5 the small frame rate number in the top left corner.
-- Cheats typed on the keyboard, as on the PC.
-- Saves in `Documents\GTA San Andreas User Files\PS2`; a replaced save is kept next to it.
+## 3. Play
 
-All keys and buttons: [controls legend](Documentation/controls-legend.md), [details](Documentation/controls_2026-12-15.md).
+- Double-click **`Play GTA San Andreas.cmd`**. From now on it starts the game directly.
+- The very first start can stand still for up to a minute while the graphics driver prepares itself.
+- **Save** at the save points in the houses, as on the PS2, or with **F6** (sleep and save).
+- Your saves are in `Documents\GTA San Andreas User Files\PS2`. Copy this folder to keep a backup.
+- **Close the game:** Esc, Game, Quit Game.
 
-### Extras
+## 4. Controls
 
-Not in the PS2 game, made for this port (own code, inspired by well-known PC mods; no mod files are included):
+Keyboard, mouse and controller work at the same time; you can switch at any moment. A PS4 or Xbox controller only has to be plugged in.
 
-| Key | What it does |
+**[Open the controls legend](Documentation/controls-legend.md)**, also as a [picture](Documentation/controls-poster.png) and as a [PDF to print](Documentation/controls-poster.pdf).
+
+| Mods | Keyboard | PS4 controller (hold PS) |
+|---|---|---|
+| Phone | F9 | D-pad up |
+| Buy a vehicle, or work on the one you sit in | F7 | D-pad right |
+| Sleep and save | F6 | D-pad down |
+| First person | F10 | D-pad left |
+| Turn signals, high beams | `,` `.` and B | L1, R1 and Square |
+| Look and snow (off at the start) | F8 | Triangle |
+
+## 5. Mods
+
+**[The complete list](MODS.md)**: every mod in this version, its key and how to switch it off, the ones that are still coming, and the ones that are not possible.
+
+## 6. Settings
+
+In the game: Esc, **Display**, then **Advanced**.
+
+| Setting | Meaning |
 |---|---|
-| F6 | Sleep: eight hours pass, CJ is healthy again, and the save page opens (on foot, not while the police is looking for him) |
-| F7 | On foot: buy a vehicle. In a vehicle: colour, wheels, nitro, hydraulics, repair, or park it for good (it is there again after loading) |
-| F8 | Fresher look on or off: contrast, colours, glow, sharpness |
-| F9 | Phone: meals, body armour, mechanic, taxi home, pizza deliveries |
-| F10 | First-person view on foot, with the mouse |
+| Resolution | 640 x 480 to 3840 x 2160, in 4:3 and 16:9 |
+| Upscaling | FSR 1: draws smaller and enlarges it, for slow graphics cards |
+| Anti Aliasing | FXAA, or X2 to X16 (the higher, the slower) |
+| Widescreen | 16:9 picture |
+| Frame Limiter | On: 30 fps, as on the PS2. Off: 60 fps |
+| FPS Counter | The frame rate in the top left corner (also F5) |
 
-Arrows and Enter work in the lists. Without a key: weapons CJ does not hold hang on his back and hip, people in the street talk, call or fight,
-now and then somebody is robbed (stop the thief for a reward), CJ gasps for breath when he is badly hurt, and after an arrest he waits in a cell (40 seconds).
-`PS2X_GTA_MODS=0` turns all of it off; `PS2X_GTA_MODS_JAIL`, `_WEAPONS`, `_PEOPLE`, `_EVENTS`, `_LOOK`, `_SAVE` set to 0 turn off one part.
+**It is too slow?** Try in this order: Anti Aliasing to FXAA or off, a lower resolution with Upscaling on, then Frame Limiter on.
+
+## 7. Update to a new version
+
+1. Download the new ZIP and extract it **over the old folder** (replace all files).
+2. Drop your `.iso` onto `Play GTA San Andreas.cmd` once.
+3. Wait. Only what changed is built again. Your saves and settings stay.
+
+## 8. Play on another PC of yours
+
+A script makes a folder that runs on another PC without building. Open PowerShell in the game's folder and enter:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File Tools\port\Make-Portable.ps1 -Out D:\GTASA -WithMyGameFiles
+```
+
+Copy the folder `D:\GTASA` to the other PC and open `Play GTA San Andreas.cmd` in it. **This folder is for your own PCs only.** It contains the game; do not share it.
+
+## 9. Problems and answers
+
+| What you see | What to do |
+|---|---|
+| "The disc is another version" | It must be the USA disc, version 3.00 (SLUS-20946) |
+| "Not complete", or the image is too short | Make the `.iso` from your disc again |
+| "The other files of the port are not next to this one" | You opened it inside the ZIP. Extract the ZIP first (step 2) |
+| Smart App Control blocks it (some PCs with Windows 11) | It blocks programs without a known signature. The setup tells you if it is on; it can only be turned off in Windows Security |
+| The tools cannot be installed | Install them yourself: [Visual Studio 2022 Build Tools](https://aka.ms/vs/17/release/vs_BuildTools.exe) with "Desktop development with C++", and [Git](https://git-scm.com/download/win). Then open the `.cmd` file again |
+| "The memory ran out" | Close all other programs and open the `.cmd` file again; it goes on |
+| Not enough free space | Make 22 GB free on the drive, then open the `.cmd` file again |
+| The game starts and closes | Install the newest driver of your graphics card. The reason is in the newest file in the folder `Logs` |
+| No sound | Plug in the headset or speakers; the game finds them within five seconds |
+| The mouse is caught in the window | F2 frees it, a click in the window catches it again |
+| Something else | [Open an issue](https://github.com/EDINMYERS/gta-sa-native-port/issues) with the text you see and the newest file from `Logs` |
+
+## 10. Remove it
+
+Delete the folder of the game. Your saves stay in `Documents\GTA San Andreas User Files\PS2`; delete that folder too if you do not want them any more.
+The build tools are listed in Windows under Settings, Apps, as "Visual Studio Build Tools 2022" and "Git".
 
 ## Status
 
-Work in progress. The game boots, plays the intro, cutscenes and missions, saves and loads. All cities and the countryside have been
-visited in test tours (214 places); every mission has been started, most have not been played to the end yet. What changed last and what is
-next: [changes](Documentation/changes_2026-12-24.md).
+Work in progress, playable from start to end of the map: the game boots, plays the intro, cutscenes and missions, saves and loads. 214 places have been visited in test tours; every
+mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in nearly all places, 56 to 59 on the
+Las Venturas Strip at night, and about 27 on the beach of Santa Maria at sunset (the cause is known, the fix is in work). What changed last:
+[changes](Documentation/changes_2026-12-25.md).
 
 ## For developers
 

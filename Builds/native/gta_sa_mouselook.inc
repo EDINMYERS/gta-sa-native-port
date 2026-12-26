@@ -39,6 +39,8 @@
 namespace gta_sa_mouselook
 {
 inline bool s_firstPerson = false; // wanted now (gta_sa_mods.inc sets it every frame)
+inline bool s_swimming = false;   // CJ swims: his eyes are ahead of him, not above (gta_sa_mods2.inc)
+inline bool s_onTwoWheels = false; // CJ rides a motorcycle, a quad or a bicycle
 namespace detail
 {
     constexpr float kRadPerPixel = 0.0025f; // at MouseSensitivity 3.0 and FOV 80
@@ -76,6 +78,7 @@ namespace detail
     inline const View *s_lastView = nullptr;
     inline long long s_lastMs = 0, s_movedMs = -100000; // the last frame, the last one with mouse motion
     inline float s_eyePitch = 0.0f; // first person: up and down from the mouse alone. The follow camera looks down when a wall is near it
+    inline float s_eyeSide = 0.0f; // the same to the side in a vehicle, from its own direction; both go back when the mouse rests
     inline float s_heldH = 0.0f, s_heldV = 0.0f;         // where the view pointed after the last frame's turn
 
     inline long long nowMs()
@@ -166,6 +169,8 @@ namespace detail
             // game's own option each turn it over.
             dv = (m[kInvertLookY] != 0 ? dy : -dy) * scale * kVerticalRatio;
             s_eyePitch = std::fmin(std::fmax(s_eyePitch + dv, -1.35f), 1.35f);
+            if (view.onVehicle)
+                s_eyeSide = std::fmin(std::fmax(s_eyeSide + dh, -2.8f), 2.8f);
         }
         const float centre[3] = {rdf(m, target), rdf(m, target + 4u), targetZ + height};
         if (view.follows)
@@ -221,7 +226,12 @@ namespace detail
     constexpr uint32_t kPlayerPed = 0x0070A160u, kPedFlags = 0x4A4u, kDucking = 0x04000000u;
     constexpr uint32_t kUp = 0x1B4u;
     constexpr float kEyesUp = 0.66f, kEyesAhead = 0.20f, kDuck = 0.45f;
+    // From the seat. In a car the eyes are just outside the windscreen: its tinted glass would darken the whole picture. On a motorcycle they
+    // are ahead of the head, or the helmet stands in the view.
+    constexpr float kDriverUp = 0.62f, kDriverAhead = 0.80f, kRiderAhead = 0.46f;
     inline PS2Runtime::RecompiledFunction s_zoomStep = nullptr;
+    inline uint32_t s_vehicleCam = 0u; // like the next one, in a vehicle
+    inline float s_swim = 0.0f;
     inline uint32_t s_onFootCam = 0u, s_movedCam = 0u; // seen in this frame; the one with our place in it
     inline bool s_aiming = false;
     inline float s_ownSource[3] = {}, s_ownTarget[3] = {}, s_ownFront[3] = {}, s_ownUp[3] = {}, s_duck = 0.0f;
@@ -244,7 +254,9 @@ namespace detail
             return;
         s_duck += (rd32(m, ped + kPedFlags) & kDucking) != 0 ? 0.08f : -0.08f;
         s_duck = std::fmin(std::fmax(s_duck, 0.0f), kDuck);
-        const float eyes[3] = {x / length * kEyesAhead, y / length * kEyesAhead, kEyesUp - s_duck};
+        s_swim = std::fmin(std::fmax(s_swim + (s_swimming ? 0.05f : -0.05f), 0.0f), 1.0f);
+        const float ahead = kEyesAhead + 0.35f * s_swim;
+        const float eyes[3] = {x / length * ahead, y / length * ahead, kEyesUp - s_duck - 0.42f * s_swim};
         // Shots go where the game's own camera looks, so while he aims the view keeps its direction.
         const float ownPitch = std::asin(std::fmin(std::fmax(rdf(m, cam + kFront + 8u), -1.0f), 1.0f));
         if (s_aiming)
@@ -266,13 +278,65 @@ namespace detail
         }
         s_movedCam = cam;
     }
+    // The driver's eyes: they sit and lean with the vehicle; mouse or right stick look around, and the view goes back by itself.
+    inline void toTheDriver(uint8_t *m, uint32_t cam)
+    {
+        const uint32_t ped = rd32(m, kPlayerPed), vehicle = validPtr(ped) ? rd32(m, ped + 0x5CCu) : 0u;
+        const uint32_t seat = validPtr(ped) ? rd32(m, ped + kMatrix) : 0u, matrix = validPtr(vehicle) ? rd32(m, vehicle + kMatrix) : 0u;
+        if (!validPtr(seat) || !validPtr(matrix))
+            return;
+        if (nowMs() - s_movedMs > 1500)
+            s_eyeSide *= 0.93f, s_eyePitch *= 0.93f;
+        int16_t stick[2];
+        std::memcpy(stick, m + kPad0 + 4u, sizeof(stick));
+        static float s_stick[2] = {};
+        for (int i = 0; i < 2; ++i)
+            s_stick[i] += ((std::abs(stick[i]) > 24 ? static_cast<float>(stick[i]) / 128.0f : 0.0f) - s_stick[i]) * 0.15f;
+        const float side = s_eyeSide - 2.2f * s_stick[0], pitch = std::fmin(std::fmax(s_eyePitch - 0.6f * s_stick[1], -1.2f), 1.2f);
+        float right[3], ahead[3], up[3];
+        for (uint32_t i = 0; i < 3u; ++i)
+        {
+            ahead[i] = rdf(m, matrix + kForward + i * 4u);
+            up[i] = 0.7f * rdf(m, matrix + 0x20u + i * 4u) + (i == 2u ? 0.3f : 0.0f); // not every tilt of the vehicle
+        }
+        const float along = ahead[0] * up[0] + ahead[1] * up[1] + ahead[2] * up[2];
+        float length = 0.0f;
+        for (uint32_t i = 0; i < 3u; ++i)
+            up[i] -= along * ahead[i], length += up[i] * up[i];
+        length = std::sqrt(length);
+        if (!(length > 0.05f)) // on its nose
+            return;
+        for (float &v : up)
+            v /= length;
+        for (uint32_t i = 0; i < 3u; ++i)
+            right[i] = ahead[(i + 1u) % 3u] * up[(i + 2u) % 3u] - ahead[(i + 2u) % 3u] * up[(i + 1u) % 3u];
+        const float c = std::cos(pitch), s = std::sin(pitch), cs = std::cos(side), sn = std::sin(side);
+        const float forward = s_onTwoWheels ? kRiderAhead : kDriverAhead;
+        for (uint32_t i = 0; i < 3u; ++i)
+        {
+            const float flat = ahead[i] * cs - right[i] * sn, at = rdf(m, seat + 0x30u + i * 4u) + up[i] * kDriverUp + ahead[i] * forward;
+            s_ownFront[i] = rdf(m, cam + kFront + i * 4u);
+            s_ownUp[i] = rdf(m, cam + kUp + i * 4u);
+            s_ownSource[i] = rdf(m, cam + kSource + i * 4u);
+            s_ownTarget[i] = rdf(m, cam + kTarget + i * 4u);
+            const float front = flat * c + up[i] * s;
+            wrf(m, cam + kFront + i * 4u, front);
+            wrf(m, cam + kUp + i * 4u, up[i] * c - flat * s);
+            wrf(m, cam + kSource + i * 4u, at);
+            wrf(m, cam + kSourceForBlend + i * 4u, at);
+            wrf(m, cam + kTarget + i * 4u, at + 3.0f * front);
+        }
+        s_movedCam = cam;
+    }
     inline void zoomStep(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t camera = getRegU32(ctx, 4) & 0x01FFFFFFu;
         s_movedCam = 0u; // given back above, or another view runs now
         if (ctx->pc == kZoomStep && s_firstPerson && s_onFootCam != 0u && s_onFootCam == camera + kCams + rdram[camera + kActiveCam] * kCamSize)
             toTheEyes(rdram, s_onFootCam);
-        s_onFootCam = 0u;
+        else if (ctx->pc == kZoomStep && s_firstPerson && s_vehicleCam != 0u && s_vehicleCam == camera + kCams + rdram[camera + kActiveCam] * kCamSize)
+            toTheDriver(rdram, s_vehicleCam);
+        s_onFootCam = s_vehicleCam = 0u;
         s_zoomStep(rdram, ctx, rt);
     }
 
@@ -284,10 +348,12 @@ namespace detail
         {
             giveBack(rdram);
             if (!s_firstPerson)
-                s_eyePitch = 0.0f;
+                s_eyePitch = s_eyeSide = 0.0f;
             look(rdram, cam & 0x01FFFFFFu, target & 0x01FFFFFFu, s_views[I]);
             if (I == 0 || I == 2) // on foot, aiming
                 s_onFootCam = cam & 0x01FFFFFFu, s_aiming = I == 2;
+            if (I == 1)
+                s_vehicleCam = cam & 0x01FFFFFFu;
         }
         s_views[I].orig(rdram, ctx, rt);
     }

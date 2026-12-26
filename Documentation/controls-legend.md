@@ -55,11 +55,14 @@ You can switch between controller and keyboard at any moment. The controller wor
 
 | Action | PS4 controller | Keyboard |
 |---|---|---|
-| Phone | PS button + D-pad up | F9 |
+| Phone: food, drinks, armour, mechanic, taxi, pizza job, bets, fuel can | PS button + D-pad up | F9 |
 | Buy a vehicle; in a vehicle: work on it, park it | PS button + D-pad right | F7 |
 | Sleep and save | PS button + D-pad down | F6 |
-| First-person view | PS button + D-pad left | F10 |
-| Fresher look on / off | PS button + Triangle | F8 |
+| First-person view, on foot and in vehicles | PS button + D-pad left | F10 |
+| Turn signals left / right, both = hazard lights | PS button + L1 / R1 | , / . |
+| High beams | PS button + Square | B |
+| Go into a house in Grove Street | Triangle at the door | Enter at the door |
+| Fresher look, then with snow, then off | PS button + Triangle | F8 |
 | In these lists | D-pad, Cross = OK, Circle = close | Arrow keys, Enter = OK, same key = close |
 | Free the mouse | - | F2 |
 | Turn mouse up and down around | - | F3 |
