@@ -408,6 +408,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_hle_world.cpp
     src/lib/vu/ps2_vu1_hle_skin.cpp
     src/lib/vu/ps2_vu1_hle_building.cpp
+    src/lib/vu/ps2_vu1_hle_sea.cpp
     src/lib/vu/ps2_vu0_native.cpp
     src/lib/games_database.cpp
 )
@@ -535,6 +536,7 @@ set(PS2X_VU_STRICT_FP_SOURCES
     src/lib/vu/ps2_vu1_hle_world.cpp
     src/lib/vu/ps2_vu1_hle_skin.cpp
     src/lib/vu/ps2_vu1_hle_building.cpp
+    src/lib/vu/ps2_vu1_hle_sea.cpp
     src/lib/vu/ps2_vu0_native.cpp)
 
 # VU1 ahead-of-time compiled blocks (PS2X_VU1_ENGINE=aot, see src/lib/vu/ps2_vu1_aot.h). The sources are

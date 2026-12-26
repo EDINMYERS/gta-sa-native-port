@@ -644,6 +644,7 @@ namespace hle
     Result runLitPlain(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runSprites(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runGrass(Ctx &ctx, uint32_t entryPc, bool mscal);
+    Result runSea(Ctx &ctx, uint32_t entryPc, bool mscal);
 }
 }
 
