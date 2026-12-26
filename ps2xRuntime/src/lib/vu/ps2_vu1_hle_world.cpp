@@ -7,6 +7,8 @@
 //   0x0330  dispatch on 1023.w (cull on/off) and 1023.x & 4 (strip/list) -> jr vi15 / 0x5f0 / 0x388.
 //   then the cull, clip (0xe68) or no-clip (0x9e0) paths, projection + XGKICK at 0x2478.
 //
+// Runs that go to the clipper or the no-clip path are done whole by runWorldWhole (ps2_vu1_hle_building.cpp: the code from 0x5f0 on
+// is buildingDN's); what follows is for the others.
 // Implemented natively: 0x2468 -> decompression -> dispatch; the run is handed to the engine at the dispatch
 // target with empty pipelines and everything live there exact (Result::Continue).
 // Only registers that are live at the hand-off pc are guaranteed (ps2x_vu1_dis <code> hash 0x2648 <pc>);
@@ -165,9 +167,14 @@ namespace hle
         }
     }
 
+    Result runWorldWhole(Ctx &ctx, uint32_t entryPc); // ps2_vu1_hle_building.cpp
+
     Result runWorldA(Ctx &ctx, uint32_t entryPc, bool mscal)
     {
         (void)mscal;
+        const Result whole = runWorldWhole(ctx, entryPc);
+        if (whole != Result::Decline)
+            return whole;
         VU1State &s = ctx.s;
         if (entryPc != 0x2468u || s.vi[15] != 0x28)
             return Result::Decline; // init (pc 0) and anything else: engine

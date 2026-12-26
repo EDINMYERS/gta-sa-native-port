@@ -1,4 +1,5 @@
 #include "ps2_vif1_async.h"
+#include "gs/ps2_gif_path3.h"
 #include "ThreadNaming.h"
 #include "runtime/ps2_memory.h"
 
@@ -152,9 +153,9 @@ namespace ps2vif1async
         {
             const char *value = std::getenv("PS2X_VU1_ASYNC_BATCH");
             const unsigned long n = value ? std::strtoul(value, nullptr, 0) : 0ul;
-            return n >= 1ul ? static_cast<size_t>(n) : size_t(16u);
+            return n >= 1ul ? static_cast<size_t>(n) : size_t(64u);
         }();
-        constexpr uint64_t kBatchBytes = 64u * 1024u;
+        const uint64_t kBatchBytes = kBatchPackets * 4096u;
 
         const char *reasonName(uint32_t r)
         {
@@ -448,6 +449,7 @@ namespace ps2vif1async
                 for (PacketBlock *block : b->blocks)
                     dropBlock(block);
                 b->blocks.clear();
+                ps2gif::recyclePackets(b->owned);
                 b->clear();
                 if (b->capacity > (size_t(4u) << 20u))
                     return; // one huge upload: do not keep it

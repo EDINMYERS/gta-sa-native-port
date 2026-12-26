@@ -48,6 +48,14 @@ namespace hle
 
         const __m128 kVf00 = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
 
+        // PS2X_VU1_SKIN_TAILS=0: the last 8 to 11 vertices of a batch by the transcription, as in the other programs. Here
+        // hardly any register outlives a stage, so the bulk loops may go on to the last ones.
+        bool shortTails()
+        {
+            static const bool on = []() { const char *v = std::getenv("PS2X_VU1_SKIN_TAILS"); return !(v && v[0] == '0'); }();
+            return on;
+        }
+
         // 0x350 - 0xfc0: prelight colours. Light records from 980 (979 = vf11), type in the int16 of .w:
         //   1    directional (2 qwords): colour * 1020.z, direction through the 976-978 matrix (scaled by 976.w);
         //   2    ambient (1 qword):      colour * 1020.x;
@@ -62,7 +70,16 @@ namespace hle
             const __m128 zero = _mm_setzero_ps();
             const int32_t blocks = (vi16(vi11 - top) & 0xFFFF) / 16;
             // Blocks for the bulk loops: not the last one when it runs past the batch (anything may be there).
-            const int32_t bulkBlocks = ctx.bulk ? (vi10 - top) / 16 : 0;
+            int32_t bulkBlocks = ctx.bulk ? (vi10 - top) / 16 : 0;
+            if (ctx.bulk && bulkBlocks < blocks && shortTails())
+            {
+                // The slots past the batch hold what an earlier batch left there: normal numbers nearly always.
+                bool plain = top + 16 * blocks <= 1024;
+                for (int32_t q = top + 16 * bulkBlocks; plain && q < top + 16 * blocks; q += 4)
+                    plain = q < vi10 || (bulk::inRange(ctx.load(q + 2), 0xFu, -40, 40) && bulk::inRange(ctx.load(q + 3), 0xFu, -40, 40));
+                if (plain)
+                    bulkBlocks = blocks;
+            }
 
             // 0x350 - 0x3d8
             s.vi[6] = ctx.ilw(1012, 0);
@@ -251,7 +268,8 @@ namespace hle
 
             // The first triangles with the bulk loop, the last ones (two or more passes of the loop below) here.
             bool culled = true;
-            const int32_t first = bulk::count(ctx, (vi10 - top) / 4);
+            const int32_t verts = (vi10 - top) / 4;
+            const int32_t first = ctx.bulk && verts >= 8 && shortTails() ? (verts - 4) & ~3 : bulk::count(ctx, verts);
             int32_t start = top;
             if (first != 0)
             {
@@ -383,7 +401,8 @@ namespace hle
             ctx.isw(s.vi[14] & 0xFFFF, vi09, 0x1u);
             const __m128 uvz = _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f);
             float q = s.q;
-            const int32_t first = bulk::count(ctx, itop);
+            // Only Q of the last vertex stays in a register.
+            const int32_t first = ctx.bulk && itop > 4 && shortTails() ? (itop - 1) & ~3 : bulk::count(ctx, itop);
             if (first != 0)
             {
                 const __m128 r[13] = {zero, zero, zero, vf03, vf04, vf05, vf06, vf07, zero, zero, vf10, vf11, vf12w};

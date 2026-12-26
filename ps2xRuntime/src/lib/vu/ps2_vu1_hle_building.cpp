@@ -715,10 +715,170 @@ namespace hle
         constexpr ClipLayout kLitFXClip = {4, 0x319, 0x38D, 0x1EC8, 0x3C3, true};
         bool runFxPasses(Run &x, uint32_t pc);
 
+        // ---- the clip path, triangles nothing is drawn of or that are drawn whole ---------------------------------
+        //
+        // On the Strip 69 of 100 triangles that come here are culled, 21 lie outside one plane and 7 are drawn whole. The
+        // transcription below takes each of them through the whole program (one outside a plane: three rounds of the
+        // plane's pass, a DIV each, for an empty polygon). ClipFast transforms and tests the vertices of the batch four at
+        // a time and goes over those triangles; the transcription does the others, the ones that flush the output list, the
+        // last one and the last one that is not culled: these leave every register that the next run can read.
+        // What the skipped triangles leave in memory is written: the list, and the start of the polygon buffer (vi14 + 6, + 7).
+        // PS2X_VU1_HLE_CLIP=0 turns it off.
+        struct ClipFast
+        {
+            static constexpr int32_t kMax = 256;
+            // Bit b (0-5: x above, x below, y above, y below, z above, z below, as CLIP) in 0-5: the CLIP flag of the vertex;
+            // in 8-13: clearly outside by the arithmetic of that plane's pass. The passes run from bit 5 down to bit 0.
+            alignas(16) uint32_t code[kMax];
+            alignas(16) float pos[kMax * 4];
+            uint64_t live[kMax / 64]; // triangle i is not culled (bit i); the last one always counts as such
+            int32_t base, lastLive;
+
+            int32_t next(int32_t i) const // the first triangle from i on that is not culled
+            {
+                uint32_t w = static_cast<uint32_t>(i) >> 6;
+                uint64_t m = live[w] >> (i & 63);
+                if (m != 0u)
+                    return i + static_cast<int32_t>(std::countr_zero(m));
+                while (live[++w] == 0u)
+                    ;
+                return static_cast<int32_t>(w * 64u) + static_cast<int32_t>(std::countr_zero(live[w]));
+            }
+        };
+
+        // False: values this is not exact for.
+        template <int32_t Stride>
+        VU_NOINLINE bool clipVertices(ClipFast &f, const float *p, int32_t n, const V *r)
+        {
+            const auto at = [&](int32_t i) { return p + std::min(i, n - 1) * 4 * Stride; };
+            // The cull flags: int16 w of a triangle's last vertex.
+            uint64_t drawn[ClipFast::kMax / 64 + 1] = {};
+            for (int32_t i = 0; i < n; i += 4)
+            {
+                const V a = _mm_unpackhi_ps(_mm_loadu_ps(at(i)), _mm_loadu_ps(at(i + 1)));
+                const V b = _mm_unpackhi_ps(_mm_loadu_ps(at(i + 2)), _mm_loadu_ps(at(i + 3)));
+                const __m128i w = _mm_slli_epi32(_mm_castps_si128(_mm_movehl_ps(b, a)), 16);
+                const uint64_t m = static_cast<uint64_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(w, _mm_setzero_si128()))));
+                drawn[i >> 6] |= m << (i & 63);
+            }
+            const int32_t last = n - 3;
+            const uint32_t words = static_cast<uint32_t>(last) / 64u + 1u;
+            for (uint32_t w = 0; w < words; ++w)
+                f.live[w] = (drawn[w] >> 2) | (drawn[w + 1u] << 62);
+            f.live[words - 1u] &= ~0ull >> (63 - (last & 63));
+            f.lastLive = -1;
+            for (uint32_t w = words; w-- != 0u;)
+                if (f.live[w] != 0u)
+                {
+                    f.lastLive = static_cast<int32_t>(w * 64u) + 63 - static_cast<int32_t>(std::countl_zero(f.live[w]));
+                    break;
+                }
+            f.live[words - 1u] |= 1ull << (last & 63);
+            // The vertices some triangle not culled has: i, i + 1, i + 2.
+            uint64_t need[ClipFast::kMax / 64 + 1] = {};
+            for (uint32_t w = 0; w < words; ++w)
+            {
+                const uint64_t l = f.live[w];
+                need[w] |= l | l << 1 | l << 2;
+                need[w + 1u] |= l >> 63 | l >> 62;
+            }
+
+            const V m0x = bc(r[28], 0), m0y = bc(r[28], 1), m0w = bc(r[28], 3), m1x = bc(r[29], 0), m1y = bc(r[29], 1), m1w = bc(r[29], 3);
+            const V m2x = bc(r[30], 0), m2y = bc(r[30], 1), m2z = bc(r[30], 2), m2w = bc(r[30], 3);
+            const V m3x = bc(r[31], 0), m3y = bc(r[31], 1), m3z = bc(r[31], 2), m3w = bc(r[31], 3);
+            const V gx = bc(r[24], 0), gy = bc(r[24], 1), gz = bc(r[24], 2), oz = bc(r[26], 2);
+            const V nearW = bc(r[27], 3), farW = bc(r[26], 3), ky = bc(r[27], 1), kx = bc(r[26], 1);
+            const V margin = _mm_set1_ps(-1.0f / 1024.0f);
+            const __m128i sign = _mm_set1_epi32(INT32_MIN), least = _mm_set1_epi32(0x007FFFFF);
+            bulk::Guard guard;
+            for (int32_t i = 0; i < n; i += 4)
+            {
+                if (((need[i >> 6] >> (i & 63)) & 0xFu) == 0u)
+                    continue;
+                const V p0 = _mm_loadu_ps(at(i)), p1 = _mm_loadu_ps(at(i + 1)), p2 = _mm_loadu_ps(at(i + 2)), p3 = _mm_loadu_ps(at(i + 3));
+                const V lo01 = _mm_unpacklo_ps(p0, p1), lo23 = _mm_unpacklo_ps(p2, p3);
+                const V x = _mm_movelh_ps(lo01, lo23), y = _mm_movehl_ps(lo23, lo01);
+                const V z = _mm_movelh_ps(_mm_unpackhi_ps(p0, p1), _mm_unpackhi_ps(p2, p3));
+                const V X = _mm_add_ps(_mm_add_ps(_mm_add_ps(m3x, _mm_mul_ps(m0x, x)), _mm_mul_ps(m1x, y)), _mm_mul_ps(m2x, z));
+                const V Y = _mm_add_ps(_mm_add_ps(_mm_add_ps(m3y, _mm_mul_ps(m0y, x)), _mm_mul_ps(m1y, y)), _mm_mul_ps(m2y, z));
+                const V W = _mm_add_ps(_mm_add_ps(_mm_add_ps(m3w, _mm_mul_ps(m0w, x)), _mm_mul_ps(m1w, y)), _mm_mul_ps(m2w, z));
+                const V ZZ = _mm_add_ps(m3z, _mm_mul_ps(m2z, z));
+                const V xy01 = _mm_unpacklo_ps(X, Y), xy23 = _mm_unpackhi_ps(X, Y), zw01 = _mm_unpacklo_ps(ZZ, W), zw23 = _mm_unpackhi_ps(ZZ, W);
+                float *o = f.pos + i * 4;
+                _mm_store_ps(o, _mm_movelh_ps(xy01, zw01));
+                _mm_store_ps(o + 4, _mm_movehl_ps(zw01, xy01));
+                _mm_store_ps(o + 8, _mm_movelh_ps(xy23, zw23));
+                _mm_store_ps(o + 12, _mm_movehl_ps(zw23, xy23));
+                // CLIP of (x, y, w) scaled to the guard band against w, see clipFlags
+                const __m128i limit = _mm_max_epi32(_mm_andnot_si128(sign, _mm_castps_si128(W)), least);
+                const __m128i sx = _mm_castps_si128(_mm_mul_ps(X, gx)), sy = _mm_castps_si128(_mm_mul_ps(Y, gy));
+                const __m128i sz = _mm_castps_si128(_mm_add_ps(_mm_mul_ps(gz, W), oz));
+                const auto bit = [](__m128i m, int32_t b) { return _mm_and_si128(m, _mm_set1_epi32(b)); };
+                const auto bitF = [](V m, int32_t b) { return _mm_and_si128(_mm_castps_si128(m), _mm_set1_epi32(b)); };
+                __m128i c = bit(_mm_cmpgt_epi32(sx, limit), 1);
+                c = _mm_or_si128(c, bit(_mm_cmpgt_epi32(_mm_xor_si128(sx, sign), limit), 2));
+                c = _mm_or_si128(c, bit(_mm_cmpgt_epi32(sy, limit), 4));
+                c = _mm_or_si128(c, bit(_mm_cmpgt_epi32(_mm_xor_si128(sy, sign), limit), 8));
+                c = _mm_or_si128(c, bit(_mm_cmpgt_epi32(sz, limit), 16));
+                c = _mm_or_si128(c, bit(_mm_cmpgt_epi32(_mm_xor_si128(sz, sign), limit), 32));
+                // the distances of the passes
+                const V dx = _mm_mul_ps(kx, X), dy = _mm_mul_ps(ky, Y);
+                c = _mm_or_si128(c, bitF(_mm_cmplt_ps(_mm_sub_ps(W, dx), margin), 0x100));
+                c = _mm_or_si128(c, bitF(_mm_cmplt_ps(_mm_add_ps(W, dx), margin), 0x200));
+                c = _mm_or_si128(c, bitF(_mm_cmplt_ps(_mm_sub_ps(W, dy), margin), 0x400));
+                c = _mm_or_si128(c, bitF(_mm_cmplt_ps(_mm_add_ps(W, dy), margin), 0x800));
+                c = _mm_or_si128(c, bitF(_mm_cmplt_ps(_mm_sub_ps(farW, W), margin), 0x1000));
+                c = _mm_or_si128(c, bitF(_mm_cmplt_ps(_mm_sub_ps(W, nearW), margin), 0x2000));
+                _mm_store_si128(reinterpret_cast<__m128i *>(f.code + i), c);
+            }
+            return guard.ok();
+        }
+
+        // 0x25f8 (lit 0x29e0) for `n` vertices (a multiple of 4) of the output list: 3 qwords a vertex from out on.
+        // r: vf02, acc: vf02 with w = vf02.w - 1014.w * 1014.z, fogScale = 1014.z.
+        template <int32_t Stride>
+        VU_NOINLINE bool clipProjectLoop(const float *p, float *out, int32_t n, V vf02, V acc, V fogScale)
+        {
+            const V one = _mm_set1_ps(1.0f), k255 = _mm_set1_ps(255.0f), fogMin = bc(vf02, 3), fogAcc = bc(acc, 3);
+            const V s16 = _mm_set1_ps(16.0f), big = _mm_set1_ps(2147483648.0f);
+            const V unitZ = _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f), xyz = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+            const auto toInt = [&](V v) { return _mm_xor_si128(_mm_cvttps_epi32(v), _mm_castps_si128(_mm_cmpge_ps(v, big))); };
+            bulk::Guard guard;
+            for (int32_t i = 0; i < n; i += 4)
+            {
+                const V v[4] = {_mm_loadu_ps(p), _mm_loadu_ps(p + 4 * Stride), _mm_loadu_ps(p + 8 * Stride), _mm_loadu_ps(p + 12 * Stride)};
+                const V w = _mm_movehl_ps(_mm_unpackhi_ps(v[2], v[3]), _mm_unpackhi_ps(v[0], v[1]));
+                const V q = _mm_div_ps(one, w);
+                const V fog = _mm_max_ps(_mm_min_ps(_mm_add_ps(fogAcc, _mm_mul_ps(w, fogScale)), k255), fogMin);
+                const V qs[4] = {bc(q, 0), bc(q, 1), bc(q, 2), bc(q, 3)};
+                const V fogs[4] = {bc(fog, 0), bc(fog, 1), bc(fog, 2), bc(fog, 3)};
+                for (uint32_t j = 0; j < 4u; ++j, p += 4 * Stride, out += 12)
+                {
+                    const V t = _mm_loadu_ps(p + 4); // u, v, -, 2048 or the vertex's ADC / 16
+                    const V uv = _mm_movelh_ps(t, _mm_setzero_ps());
+                    const V stq = _mm_mul_ps(_mm_or_ps(uv, unitZ), qs[j]);
+                    const V pos = _mm_add_ps(acc, _mm_mul_ps(v[j], qs[j]));
+                    const V flag = _mm_add_ps(fogs[j], _mm_andnot_ps(xyz, t));
+                    const V r = _mm_or_ps(_mm_and_ps(xyz, pos), _mm_andnot_ps(xyz, flag));
+                    _mm_storel_pi(reinterpret_cast<__m64 *>(out), stq);
+                    _mm_store_ss(out + 2, _mm_movehl_ps(stq, stq)); // sq.xyz
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(out + 4), toInt(_mm_loadu_ps(p + 8)));
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(out + 8), toInt(_mm_mul_ps(r, s16)));
+                }
+            }
+            return guard.ok();
+        }
+
+        bool clipFastOn()
+        {
+            static const bool on = []() { const char *v = std::getenv("PS2X_VU1_HLE_CLIP"); return !(v && v[0] == '0'); }();
+            return on;
+        }
+
         // Returns Done (ended at the E-bit, s.pc = 0x25e8) or Rollback (a kick the engines would stop on, or a loop that
         // does not end within the budget).
         template <ClipLayout L>
-        Result runClipPath(Run &x)
+        Result runClipPath(Run &x, int32_t returnPc = L.returnPc)
         {
             Ctx &ctx = x.ctx;
             const V vf00 = x.r(0);
@@ -783,6 +943,145 @@ namespace hle
             bool cond;
             uint32_t p = 0; // plane pass
 
+            thread_local ClipFast fast;
+            bool useFast = false;
+            const int32_t vertices = (v10 - v11) / S;
+            if (ctx.bulk && clipFastOn() && vertices >= 6 && vertices <= ClipFast::kMax && v10 - v11 == vertices * S && v11 >= 0 &&
+                v10 <= std::min({v12, v13, v14, L.list}) && bulk::contiguous(ctx, 0, std::max({v12, v13, v14, L.listEnd}) + 8) &&
+                bulk::inRange(R(28), 0xBu, -60, 60) && bulk::inRange(R(29), 0xBu, -60, 60) && bulk::inRange(R(30), 0xFu, -60, 60) &&
+                bulk::inRange(R(31), 0xFu, -60, 60) && (_mm_movemask_ps(R(31)) & _mm_movemask_ps(_mm_cmpeq_ps(R(31), Z))) == 0 && // no -0: the program adds 0
+                bulk::inRange(ld(1021), 0xFu, -60, 60) && bulk::inRange(ld(1022), 0xFu, -60, 60))
+            {
+                // vf24, vf26, vf27 as 0x0fe8 sets them (the passes use y of vf26 / vf27 in both lanes)
+                V k[32];
+                k[26] = ld(1021);
+                k[27] = ld(1022);
+                k[24] = blend(ld(1022), bc(k[26], 1), 0x1u);
+                for (uint32_t n = 28; n < 32u; ++n)
+                    k[n] = R(n);
+                fast.base = v11;
+                if (!clipVertices<L.stride>(fast, ctx.qf(v11), vertices, k))
+                {
+                    ctx.bulkFailed = true;
+                    return Result::Rollback;
+                }
+                useFast = true;
+            }
+            // Go over the triangles from vi11 on that need no clipping.
+            auto skip = [&]()
+            {
+                static constexpr uint8_t kPassCycles[6] = {120, 106, 96, 86, 76, 78};
+                const int32_t first = (v11 - fast.base) / S - 2;
+                int32_t i = first, polygon = -1;
+                uint32_t polygonPass = 0u;
+                bool outside = false, weights = false;
+                for (;;)
+                {
+                    const int32_t j = fast.next(i);
+                    if (j != i)
+                    {
+                        v5 = 1;
+                        cyc += 36u * static_cast<uint32_t>(j - i);
+                        i = j;
+                    }
+                    if (i >= fast.lastLive)
+                        break;
+                    const uint32_t a = fast.code[i], b = fast.code[i + 1], c = fast.code[i + 2], any = (a | b | c) & 0x3Fu;
+                    if (any == 0u)
+                    {
+                        const int32_t room = v5 != 0 ? 3 * S : S;
+                        if (v7 + room >= L.listEnd)
+                            break; // flushes the list
+                        ctx.willWrite(v7, room);
+                        float *o = ctx.qf(v7);
+                        const float *in = ctx.qf(fast.base + i * S);
+                        const V xyw = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, 0, -1));
+                        const auto vertex = [&](int32_t k, V w)
+                        {
+                            const float *q = in + k * 4 * S;
+                            _mm_storeu_ps(o, _mm_load_ps(fast.pos + (i + k) * 4));
+                            if constexpr (L.fx)
+                            {
+                                _mm_storeu_ps(o + 4, _mm_loadu_ps(q + 4));
+                                _mm_storeu_ps(o + 12, blend(_mm_loadu_ps(q + 12), w, 0x8u));
+                            }
+                            else
+                            {
+                                const V uv = _mm_loadu_ps(q + 4);
+                                bulk::storeMasked(o + 4, _mm_shuffle_ps(uv, _mm_unpackhi_ps(uv, w), _MM_SHUFFLE(3, 0, 1, 0)), xyw);
+                            }
+                            _mm_storeu_ps(o + 8, _mm_loadu_ps(q + 8));
+                            o += 4 * S;
+                        };
+                        if (v5 != 0)
+                        {
+                            const V k2048 = _mm_set1_ps(2048.0f); // vf00.w + 2047
+                            vertex(0, k2048);
+                            vertex(1, k2048);
+                            v9 += 2;
+                        }
+                        vertex(2, itof(_mm_loadu_ps(in + 8 * S), 4));
+                        v7 += room;
+                        v9 += 1;
+                        v5 = 0;
+                        cyc += 68u;
+                        ++i;
+                        continue;
+                    }
+                    const uint32_t pass = 31u - static_cast<uint32_t>(std::countl_zero(any));
+                    if ((((a & b & c) >> 8 >> pass) & 1u) == 0u)
+                        break; // to be clipped
+                    // All outside: the far pass and the plane passes store each edge's first vertex before they look.
+                    outside = true;
+                    if (pass <= 4u)
+                    {
+                        polygon = i + 2;
+                        polygonPass = pass;
+                    }
+                    if (pass <= 3u)
+                        weights = true;
+                    v5 = 1;
+                    cyc += 36u + kPassCycles[pass];
+                    ++i;
+                }
+                if (i == first)
+                    return;
+                // What the passes leave: a triangle drawn whole and a short list after it do not write vf19 and vf22.
+                if (outside)
+                    R(19) = ld(v14 + 5);
+                if (polygon >= 0)
+                {
+                    const V from = _mm_load_ps(fast.pos + polygon * 4), to = _mm_load_ps(fast.pos + polygon * 4 - 8);
+                    const auto distance = [&](V v)
+                    {
+                        if (polygonPass == 4u)
+                            return bc(ADD(SUB(vf00, bc(v, 3), 0x1u), bc(R(26), 3), 0x1u), 0);
+                        const ClipPlane &pl = kClipPlanes[3u - polygonPass];
+                        const V w = ADD(vf00, bc(v, 3), 0x1u), c = bc(v, pl.lane);
+                        return bc(ADD(pl.sub ? x.MSUB(R(pl.k), c, w, 0x1u) : x.MADD(R(pl.k), c, w, 0x1u), vf00, 0x1u), 0);
+                    };
+                    R(22) = x.MSUB(to, distance(from), MUL(from, distance(to), 0xFu), 0xFu);
+                    sq(v14 + 6, from, 0xFu);
+                }
+                if (weights)
+                    sq(v14 + 7, vf00, 0xFu);
+                v11 = fast.base + (i + 2) * S;
+                R(3) = _mm_load_ps(fast.pos + i * 4);
+                R(4) = _mm_load_ps(fast.pos + i * 4 + 4);
+                R(5) = _mm_load_ps(fast.pos + i * 4 + 8);
+                R(18) = R(4);
+                R(15) = ld(w16(v11 + S));
+                const auto scaled = [&](V v)
+                {
+                    const V z = ADD(MUL(R(24), bc(v, 3), 0x4u), R(26), 0x4u);
+                    return blend(blend(_mm_setzero_ps(), MUL(v, R(24), 0x3u), 0x3u), z, 0x4u);
+                };
+                R(1) = scaled(R(3));
+                R(23) = scaled(R(4));
+                R(25) = scaled(R(5));
+                clip = 0u;
+            };
+
         L_FE8:
             cyc += 40u;
             set(23, SUB(vf00, vf00, 0x8u), 0x8u);
@@ -829,6 +1128,8 @@ namespace hle
             R(15) = ld(w16(v11 + S));
 
         L_10B8:
+            if (useFast)
+                skip();
             if (++guard > kGuard)
                 return Result::Rollback;
             cyc += 24u;
@@ -1355,7 +1656,7 @@ namespace hle
             v1 = L.list;
             if (cond)
                 goto L_END;
-            v8 = L.returnPc / 8;                    // 0x1930 bal vi08, 0x25f8
+            v8 = returnPc / 8;                    // 0x1930 bal vi08, 0x25f8
             v15 = v12;                              // 0x1938
             if constexpr (L.fx)
             {
@@ -1508,6 +1809,27 @@ namespace hle
                 cyc += 24u;
                 v2 = w16(0x8000);
                 v9 = w16(v9 | v2);
+                int32_t done = 0; // vertices projected four at a time; 4 to 7 are left, for the registers
+                const int32_t listed = v9 & 0x7FFF;
+                if (useFast && listed >= 8 && v7 - v1 == listed * S && v1 >= 0 && v14 >= 0 && v14 + 1 + 3 * listed <= v1 &&
+                    bulk::contiguous(ctx, v1, listed * S))
+                {
+                    const V fogK = ld(1014);
+                    const V base = ADD(R(2), Z, 0xFu);
+                    const V a = blend(base, x.MSUB(fogK, bc(fogK, 2), base, 0x8u), 0x8u);
+                    if (bulk::inRange(a, 0xFu, -20, 60) && bulk::inRange(fogK, 0xCu, -60, 60) && bulk::inRange(R(2), 0x8u, -60, 60))
+                    {
+                        done = (listed - 4) & ~3;
+                        ctx.willWrite(v14 + 1, 3 * done);
+                        if (!clipProjectLoop<L.stride>(ctx.qf(v1), ctx.qf(v14 + 1), done, R(2), a, bc(fogK, 2)))
+                        {
+                            ctx.bulkFailed = true;
+                            return Result::Rollback;
+                        }
+                        v1 += done * S;
+                        cyc += 8u * static_cast<uint32_t>(done);
+                    }
+                }
                 acc = ADD(R(2), Z, 0xFu);           // 0x2610
                 set(3, ld(1014), 0xCu);
                 R(7) = ld(v1);
@@ -1529,7 +1851,7 @@ namespace hle
                 set(11, vmax(R(10), R(10)), 0x8u);  // 0x2658
                 v2 = v1;
                 set(7, MADD(R(7), qv(), 0x7u), 0x7u); // 0x2660
-                v3 = w16(v14 + 1);
+                v3 = w16(v14 + 1 + 3 * done);
                 set(6, vmax(R(7), R(2)), 0x8u);     // 0x2668
                 ctx.isw(v14, v9, 0x1u);
                 set(8, MUL(R(4), qv(), 0x7u), 0x7u); // 0x2670
@@ -1653,6 +1975,166 @@ namespace hle
             return Result::Done;
         }
 
+        // ---- whole stages -----------------------------------------------------------------------------------------
+        //
+        // The transcribed loops above end with 4 to 7 vertices for the registers they leave, at three times the price of the
+        // loops of ps2_vu1_hle_bulk.h or more. These do every vertex there and set the registers that the paths 0x0b60 and
+        // 0x0fe8 or the next run can read. A software pipeline has read ahead when it ends: vertices past the batch are
+        // read here as there. PS2X_VU1_HLE_WHOLE=0 turns them off.
+        bool wholeOn()
+        {
+            static const bool on = []() { const char *v = std::getenv("PS2X_VU1_HLE_WHOLE"); return !(v && v[0] == '0'); }();
+            return on;
+        }
+
+        // 0x0140 - 0x04a8 (day and night colour) or worldA's 0x0140 - 0x0328 (one colour).
+        void decompressWhole(Run &x, bool world)
+        {
+            Ctx &ctx = x.ctx;
+            const int32_t top = static_cast<int32_t>(ctx.s.top & 0x3FFu), n = static_cast<int32_t>(ctx.s.itop & 0x3FFu);
+            x.vi(1) = top;
+            x.vi(9) = n;
+            x.vi(10) = vi16(top + 3 * n);
+            x.vi(15) = ctx.ilw(1023, 1);
+            const int32_t k = ((n - 1) >> 2) * 4, m = ((n - 2) >> 2) * 4; // first vertices of the last rounds that got to their 1st, 2nd
+            bool ok;
+            if (world)
+            {
+                const V raw = x.ldq(top + 3 * (m + 3)), colour4 = x.ldq(top + 3 * (m + 4) + 2);
+                ok = bulk::decompressColour(ctx, top, n);
+                if (n >= 2)
+                {
+                    x.set(22, m + 3 < n ? x.ldq(top + 3 * (m + 3)) : _mm_mul_ps(itof(raw, 0), _mm_set1_ps(1.0f / 128.0f)), 0x7u);
+                    x.set(12, colour4, 0x8u);
+                }
+                x.g.i = 1.0f / 128.0f;
+            }
+            else
+            {
+                const V uv3 = x.ldq(top + 3 * (k + 3) + 1), pos4 = x.ldq(top + 3 * (m + 4)), uv4 = x.ldq(top + 3 * (m + 4) + 1);
+                const V colour4 = x.ldq(top + 3 * (m + 4) + 2);
+                ok = bulk::decompressDayNight(ctx, top, n);
+                x.set(24, itof(uv3, 0), 0x3u);
+                if (n >= 2)
+                {
+                    x.set(26, itof(pos4, 0), 0x7u);
+                    x.set(27, itof(uv4, 0), 0x3u);
+                    x.set(10, itof(colour4, 0), 0x8u);
+                }
+            }
+            ctx.bulkFailed = !ok;
+            ctx.cycles += 60u + 17u * static_cast<uint32_t>(n);
+        }
+
+        // 0x0770 - 0x0910 for 3 vertices or more.
+        int32_t stripCullWhole(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            const V vf00 = x.r(0);
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            const int32_t top = x.vi(11), n = x.vi(9);
+            x.set(1, x.ADD(vf00, bc(R(28), 3), 0x4u), 0x4u);
+            x.set(5, x.ADD(R(31), bc(vf00, 3), 0x3u), 0x3u);
+            x.set(5, x.ADD(vf00, bc(R(31), 3), 0x4u), 0x4u);
+            x.set(3, R(29), 0x3u);
+            x.set(1, vmax(R(28), R(28)), 0x3u);
+            x.set(3, x.ADD(vf00, bc(R(29), 3), 0x4u), 0x4u);
+            x.set(4, R(30), 0x3u);
+            x.set(4, x.ADD(vf00, bc(R(30), 3), 0x4u), 0x4u);
+            const V m[4] = {R(1), R(3), R(4), R(5)};
+            bool culled = true;
+            if (!bulk::cull<3>(ctx, top, n, m, culled))
+            {
+                ctx.bulkFailed = true;
+                return 0;
+            }
+            const auto xf = [&](int32_t vertex)
+            {
+                const V v = x.ldq(top + 3 * vertex);
+                V a = x.MUL(m[3], x.one, 0x7u);
+                a = x.MADD(m[0], bc(v, 0), a, 0x7u);
+                a = x.MADD(m[1], bc(v, 1), a, 0x7u);
+                return x.MADD(m[2], bc(v, 2), a, 0x7u);
+            };
+            // vf07 and vf11: the last vertex and the cross product for a triangle with the vertex behind the strip, or (n odd)
+            // that product times the last vertex but one and the vertex behind the strip
+            const V last = xf(n - 1), next = xf(n);
+            if ((n & 1) != 0)
+            {
+                const V cross = fmac<AR_OPMSUB>(next, last, fmac<AR_OPMULA>(last, next, x.Z, 0x7u), 0x7u);
+                x.set(7, x.MUL(cross, xf(n - 2), 0x7u), 0x7u);
+                x.set(11, next, 0x7u);
+            }
+            else
+            {
+                x.set(7, last, 0x7u);
+                x.set(11, fmac<AR_OPMSUB>(last, next, fmac<AR_OPMULA>(next, last, x.Z, 0x7u), 0x7u), 0x7u);
+            }
+            x.set(6, x.ADD(vf00, bc(vf00, 3), 0x4u), 0x4u);
+            ctx.cycles += 40u + 15u * static_cast<uint32_t>(n - 2);
+            return culled ? -32768 : 0;
+        }
+
+        // 0x0b60 - 0x0d70 + 0x25d8.
+        bool projectWhole(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            const V vf00 = x.r(0);
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            const int32_t top = x.vi(11), n = x.vi(9), vi14 = x.vi(14);
+            x.set(1, x.ldq(1018), 0xEu);
+            const int32_t vi09 = vi16(-32768 | n);
+            x.set(3, vmax(R(31), R(31)), 0x7u);
+            x.set(7, x.ldq(1014), 0xCu);
+            x.set(4, vmax(R(28), R(28)), 0x3u);
+            x.set(6, vmax(R(30), R(30)), 0x7u);
+            const V z7 = bc(R(7), 2);
+            x.set(3, x.MUL(R(31), z7, 0x8u), 0x8u);
+            x.set(4, x.MUL(R(28), z7, 0x8u), 0x8u);
+            x.set(5, x.MUL(R(29), z7, 0x8u), 0x8u);
+            x.set(6, x.MUL(R(30), z7, 0x8u), 0x8u);
+            x.set(10, x.MUL(R(7), z7, 0x8u), 0x8u);
+            x.set(10, x.SUB(vf00, R(2), 0x7u), 0x7u);
+            x.set(5, R(29), 0x3u);
+            x.set(12, x.MADD(R(7), z7, x.MUL(vf00, _mm_set1_ps(255.0f), 0x8u), 0x8u), 0x8u);
+            R(11) = x.MSUB(vf00, _mm_set1_ps(2048.5f), x.MUL(R(10), x.one, 0xFu), 0xFu);
+            x.g.i = 2048.5f;
+            if (!bulk::project<3>(ctx, top, vi14 + 1, -1, n, x.g.r))
+            {
+                ctx.bulkFailed = true;
+                return false;
+            }
+            ctx.store(vi14, R(1), 0xEu);
+            ctx.isw(vi14, vi09, 0x1u);
+            const auto xf = [&](int32_t vertex)
+            {
+                const V v = x.ldq(top + 3 * vertex);
+                V a = x.MUL(R(3), x.one, 0xFu);
+                a = blend(a, x.MADD(R(4), bc(v, 0), a, 0xBu), 0xBu);
+                a = blend(a, x.MADD(R(5), bc(v, 1), a, 0xBu), 0xBu);
+                return x.MADD(R(6), bc(v, 2), a, 0xFu);
+            };
+            // The loop does two vertices a round and is one vertex ahead.
+            const V next = xf(n);
+            x.set(7, vmax(next, R(10)), 0x8u);
+            x.g.q = vdiv(lane(R(7), 2), lane(next, 3));
+            const bool odd = (n & 1) != 0;
+            R(17) = odd ? next : xf(n + 1);
+            R(18) = ftoi(x.ldq(top + 3 * (odd ? n : n - 1) + 2), 0);
+            R(19) = x.ldq(top + 3 * (odd ? n + 1 : n) + 2);
+            const int32_t a = x.vi(12), b = x.vi(13);
+            x.vi(5) = vi16(top + 3 * (odd ? n : n - 1));
+            x.vi(7) = x.vi(10);
+            x.vi(8) = -32768;
+            x.vi(9) = vi09;
+            x.vi(12) = b;
+            x.vi(13) = a;
+            x.vi(14) = b;
+            x.vi(15) = 0x28;
+            ctx.cycles += 40u + 16u * static_cast<uint32_t>(n);
+            return ctx.kick(vi14);
+        }
+
         bool stageDisabled(const char *name)
         {
             const char *v = std::getenv("PS2X_HLE_BDN_OFF"); // debugging aid: comma list (all, cull)
@@ -1698,7 +2180,11 @@ namespace hle
 
         if (init)
             runInit(x);
-        runDecompress(x);
+        const bool whole = ctx.bulk && wholeOn() && (project || (path == 0x1FD && itop >= 3 && !clipOff));
+        if (whole)
+            decompressWhole(x, false);
+        else
+            runDecompress(x);
         if (ctx.bulkFailed)
             return Result::Rollback;
         // 0x4b0: vi03 = 1023.w, vi02 = 1023.x, vi04 = 4 & vi02; xtop vi11
@@ -1710,7 +2196,7 @@ namespace hle
         {
             // All culled (vi02 != 0): 0x928 sets vi15 = 0x4bb and 0x930 jr vi15 follows it at once, so the jump reads
             // the old vi15 (the branch-after-integer-write rule the engine models) and the batch is drawn anyway.
-            if (runStripCull(x) != 0)
+            if ((whole ? stripCullWhole(x) : runStripCull(x)) != 0)
                 g.vi[15] = 0x4BB;
             if (ctx.bulkFailed)
                 return Result::Rollback;
@@ -1742,10 +2228,66 @@ namespace hle
             s.pc = static_cast<uint32_t>(path) * 8u;
             return Result::Continue;
         }
-        const bool kicked = runProject(x);
+        const bool kicked = whole ? projectWhole(x) : runProject(x);
         writeBack();
         s.pc = 0x25E8u;
         return kicked ? Result::Done : Result::Rollback;
+    }
+
+    // worldA is the same program with one colour a vertex: 0x0000 - 0x0138 differ in the path table, from 0x05f0 on it is
+    // buildingDN from 0x0770 on, word for word (but for the unused vi15 of 0x07a8). Runs that need no path but the clipper or
+    // the projection are done here; Decline: nothing was modified.
+    Result runWorldWhole(Ctx &ctx, uint32_t entryPc)
+    {
+        static constexpr InitConsts kWorldInit = {0x1E6, 0x1E6, 0x1E6, 0x289, 0x2DA, {0x457, 0x339, 0x2FE, 0x1CD, 0xF8, 0x13C}};
+        VU1State &s = ctx.s;
+        const bool init = entryPc == 0u;
+        if (!ctx.bulk || !wholeOn() || (!init && (entryPc != 0x2468u || s.vi[15] != 0x28)))
+            return Result::Decline;
+        const int32_t itop = static_cast<int32_t>(s.itop & 0x3FFu);
+        const int32_t flags = ctx.ilw(1023, 0), cull = ctx.ilw(1023, 3);
+        const int32_t path = init ? initPath(flags) - 0x30 : ctx.ilw(1023, 1);
+        const bool project = path == 0x13C;
+        if (itop < 3 || !(project || path == 0x1CD) || (cull != 0 && (flags & 4) != 0))
+            return Result::Decline;
+        thread_local Regs g;
+        for (uint32_t i = 0; i < 32u; ++i)
+            g.r[i] = ld(s.vf[i]);
+        g.r[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        g.acc = ld(s.acc);
+        g.q = s.q;
+        g.i = s.i;
+        for (uint32_t i = 0; i < 16u; ++i)
+            g.vi[i] = s.vi[i];
+        Run x{ctx, g};
+        if (init)
+            runInit(x, kWorldInit);
+        decompressWhole(x, true);
+        g.vi[11] = static_cast<int32_t>(s.top & 0x3FFu);
+        if (!ctx.bulkFailed && cull != 0)
+            stripCullWhole(x);
+        if (ctx.bulkFailed)
+            return Result::Rollback;
+        if (project)
+        {
+            if (!projectWhole(x))
+                return Result::Rollback;
+        }
+        else
+        {
+            const Result r = runClipPath<kBuildingClip>(x, 0x17C0);
+            if (r != Result::Done)
+                return r;
+        }
+        for (uint32_t i = 1; i < 32u; ++i)
+            st(s.vf[i], g.r[i]);
+        st(s.acc, g.acc);
+        s.q = g.q;
+        s.i = g.i;
+        for (uint32_t i = 1; i < 16u; ++i)
+            s.vi[i] = vi16(g.vi[i]);
+        s.pc = 0x2468u;
+        return Result::Done;
     }
 
     // ---- litFX: lit RW pipeline with a per-material extra pass (gameplay 286af1f8) --------------------------------
@@ -2176,6 +2718,7 @@ namespace hle
         // next buffer (vi12) too, then XGKICK of the packet at 0x3c3 and of vi14, buffer rotation and bal 0x2ef8
         // (jr 969.w: the extra pass). Returns the extra-pass pc (the engine runs it, then ends the run) or 0 when the
         // routine is 0x2f08 (none: jr vi08 back to 0x1510, end at 0x2c88); ~0u on a kick the engines would stop on.
+        uint32_t litProjectEnd(Run &x);
         uint32_t runLitProject(Run &x)
         {
             Ctx &ctx = x.ctx;
@@ -2325,26 +2868,32 @@ namespace hle
                 if (!ex)
                     break;
             }
-            // 0x14c0: xgkick 0x3c3; vi07 = vi10; vi02 = 969.w; rotate; xgkick vi14; bal vi08, 0x2ef8 | vi14 = vi15
-            if (!ctx.kick(0x3C3))
-                return ~0u;
-            vi07 = vi10;
-            vi02 = ctx.ilw(969, 3);
-            const int32_t a = vi[12], b = vi[13], c = vi[14];
-            if (!ctx.kick(c))
-                return ~0u;
-            vi[2] = vi02;
             vi[3] = vi03;
             vi[4] = vi04;
             vi[5] = vi05;
             vi[6] = vi06;
-            vi[7] = vi07;
+            ctx.cycles += 70u + 16u * verts;
+            return litProjectEnd(x);
+        }
+        uint32_t litProjectEnd(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            auto ld = [&](int32_t q) { return ctx.load(q); };
+            int32_t *vi = x.g.vi;
+            // 0x14c0: xgkick 0x3c3; vi07 = vi10; vi02 = 969.w; rotate; xgkick vi14; bal vi08, 0x2ef8 | vi14 = vi15
+            if (!ctx.kick(0x3C3))
+                return ~0u;
+            const int32_t vi02 = ctx.ilw(969, 3);
+            const int32_t a = vi[12], b = vi[13], c = vi[14];
+            if (!ctx.kick(c))
+                return ~0u;
+            vi[2] = vi02;
+            vi[7] = vi[10];
             vi[8] = 0x1510 / 8;
             vi[12] = b;
             vi[13] = c;
             vi[14] = a;
             vi[15] = a;
-            ctx.cycles += 70u + 16u * verts;
             // 0x2ef8 jr vi02 | 0x2f00 lq.yzw vf01, 967
             x.set(1, ld(967), 0xEu);
             const uint32_t target = static_cast<uint32_t>(static_cast<uint16_t>(vi02)) * 8u;
@@ -2378,6 +2927,50 @@ namespace hle
             }
         };
 
+        // The first vertices of an extra pass by the loops of ps2_vu1_hle_bulk.h; the transcription goes on `first` vertices
+        // further. PS2X_VU1_HLE_FX=0 turns them off.
+        int32_t fxAhead(Run &x, bulk::Fx type)
+        {
+            static const bool on = []() { const char *v = std::getenv("PS2X_VU1_HLE_FX"); return !(v && v[0] == '0'); }();
+            Ctx &ctx = x.ctx;
+            const V vf00 = x.r(0);
+            const int32_t *vi = x.g.vi;
+            const int32_t first = on ? bulk::count(ctx, (vi[7] - vi[1]) / 4) : 0;
+            if (first == 0)
+                return 0;
+            bulk::FxRows k;
+            if (type == bulk::Fx::Specular)
+            {
+                k.r5 = x.ldq(968);
+                k.r6 = x.ldq(969);
+                k.r7 = x.ldq(970);
+                k.r3 = x.ldq(971);
+                k.r4 = x.MUL(blend(x.ADD(k.r3, bc(vf00, 3), 0x3u), k.r3, 0x4u), _mm_set1_ps(0.5f), 0x7u);
+                const V c = x.MUL(x.MUL(_mm_set1_ps(96.0f), bc(x.ldq(973), 3), 0x7u), bc(k.r5, 3), 0x7u);
+                k.colour = _mm_castps_si128(ftoi(vmin(c, _mm_set1_ps(255.0f)), 0));
+            }
+            else
+            {
+                k.r5 = x.ldq(972);
+                k.r6 = x.ldq(973);
+                k.r7 = x.ldq(974);
+                k.r3 = x.ldq(975);
+                k.r4 = x.SUB(vf00, _mm_shuffle_ps(k.r3, k.r3, _MM_SHUFFLE(3, 3, 3, 2)), 0x3u);
+                const V c = x.MUL(x.MUL(_mm_set1_ps(192.0f), bc(k.r6, 3), 0x7u), bc(k.r7, 3), 0x7u);
+                k.colour = _mm_castps_si128(ftoi(blend(vmin(c, _mm_set1_ps(255.0f)), _mm_set1_ps(std::bit_cast<float>(0x3EA8F5C3u)), 0x8u), 0));
+            }
+            const int32_t out = vi16(vi[14] + 1);
+            if (!bulk::extraPassUsable(ctx, vi[1], vi[6], out, first, type, k))
+                return 0;
+            if (!bulk::extraPass(ctx, vi[1], vi[6], out, first, type, k))
+            {
+                ctx.bulkFailed = true;
+                return 0;
+            }
+            ctx.cycles += 14u * static_cast<uint32_t>(first);
+            return first;
+        }
+
         // 0x3350 - 0x35a0 (bal target; pair by pair): environment-map pass. Texture coordinates from the normal (row
         // vectors 972-974) and the uv, colour from 973.w / 974.w, q and depth from the packet already built (vi06),
         // written to vi14.
@@ -2393,10 +2986,11 @@ namespace hle
             auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
             const int32_t vi07 = vi[7];
             int32_t vi02, vi03, vi04, vi05 = vi[5];
+            const int32_t first = fxAhead(x, bulk::Fx::Environment);
             x.set(5, p.ld(972), 0x3u);                          // 0x3350
             x.set(6, p.ld(973), 0x8u);
             R(3) = p.ld(975);
-            vi03 = vi[1];
+            vi03 = vi16(vi[1] + 4 * first);
             I = 192.0f;                                         // 0x3370
             x.set(9, vmax(vf00, p.iv()), 0x7u);
             I = std::bit_cast<float>(0x3EA8F5C3u);              // 0x3378 (0.33)
@@ -2409,7 +3003,7 @@ namespace hle
             x.set(7, p.ld(974), 0x3u);
             p.acc2(R(5), R(6), R(16), 0x3u);                    // 0x33a0
             x.set(5, p.ld(vi03 + 1), 0xCu);
-            vi02 = vi[6];
+            vi02 = vi16(vi[6] + 3 * first);
             acc = blend(acc, x.MADD(R(7), bc(R(16), 2), acc, 0x3u), 0x3u); // 0x33b0
             x.set(11, p.ld(vi02), 0xCu);
             R(10) = vmax(R(9), R(9));                           // 0x33b8
@@ -2422,7 +3016,7 @@ namespace hle
             x.set(10, x.MUL(R(10), bc(R(8), 3), 0x7u), 0x7u);   // 0x33d8
             ctx.isw(vi[14], vi[9], 0x1u);
             x.set(12, x.ADD(R(1), bc(R(5), 2), 0x1u), 0x1u);    // 0x33e0
-            vi04 = vi16(vi[14] + 1);
+            vi04 = vi16(vi[14] + 1 + 3 * first);
             x.set(12, x.MADD(R(1), bc(R(3), 1), acc, 0x2u), 0x2u); // 0x33e8
             x.set(14, p.ld(vi03 + 7), 0x7u);
             x.set(17, x.MUL(R(16), bc(R(8), 3), 0x7u), 0x7u);   // 0x33f0
@@ -2550,14 +3144,15 @@ namespace hle
                 x.set(d, x.MADD(R(1), bc(R(v), 1), acc, 0x1u), 0x1u);
             };
             const int32_t vi07 = vi[7];
-            int32_t vi02, vi03, vi04, vi05 = vi[5], vi06 = vi[6];
+            const int32_t first = fxAhead(x, bulk::Fx::Specular);
+            int32_t vi02, vi03, vi04, vi05 = vi[5], vi06 = vi16(vi[6] + 3 * first);
             x.set(1, x.ADD(vf00, bc(vf00, 3), 0x1u), 0x1u);     // 0x35a8
             x.set(3, p.ld(971), 0x7u);
             x.set(4, vmax(R(3), R(3)), 0x4u);                   // 0x35b0
             x.set(6, p.ld(969), 0x7u);
             x.set(4, x.ADD(R(3), bc(vf00, 3), 0x3u), 0x3u);     // 0x35b8
             x.set(5, p.ld(968), 0x7u);
-            vi02 = vi[1];
+            vi02 = vi16(vi[1] + 4 * first);
             I = 0.5f;                                           // 0x35c8
             x.set(9, p.ld(vi02 + 3), 0x7u);
             x.set(4, x.MUL(R(4), p.iv(), 0x7u), 0x7u);          // 0x35d8
@@ -2578,7 +3173,7 @@ namespace hle
             x.set(14, x.MADD(R(7), bc(R(14), 2), acc, 0x7u), 0x7u); // 0x3630
             x.set(16, p.ld(vi06), 0x4u);
             x.set(8, vmin(R(8), p.iv()), 0x7u);                 // 0x3638
-            vi03 = vi16(vi[14] + 1);
+            vi03 = vi16(vi[14] + 1 + 3 * first);
             p.st(vi[14], R(1), 0xEu);                           // 0x3640
             sum(16, 11);
             x.set(12, p.ld(vi06 + 3), 0x4u);
@@ -2730,7 +3325,8 @@ namespace hle
                 std::memcpy(&third, &bits, 4);
             }
             const int32_t vi07 = vi[7], out = vi[14];
-            int32_t vi03 = vi[1], vi02 = vi[6], vi04, vi05 = vi[5];
+            const int32_t first = fxAhead(x, bulk::Fx::Chrome);
+            int32_t vi03 = vi16(vi[1] + 4 * first), vi02 = vi16(vi[6] + 3 * first), vi04, vi05 = vi[5];
             p.set(5, p.ld(973), 0x8u);                            // 0x3148
             p.set(5, p.ld(972), 0x3u);
             R(3) = p.ld(975);                                   // 0x3158
@@ -2763,7 +3359,7 @@ namespace hle
             ctx.isw(out, vi[9], 0x1u);
             p.set(12, x.ADD(vf00, R(1), 0x3u), 0x3u);           // 0x31e8
             p.set(10, vmin(R(10), k255), 0x7u);
-            vi04 = vi16(out + 1);
+            vi04 = vi16(out + 1 + 3 * first);
             uint32_t verts = 0;
             for (;;)
             {
@@ -2866,7 +3462,7 @@ namespace hle
                     runFxChrome(x);
                 else
                     runFxEnv(x);
-                if (!ctx.kick(0x3C0) || !ctx.kick(vi[14]))
+                if (ctx.bulkFailed || !ctx.kick(0x3C0) || !ctx.kick(vi[14]))
                     return false;
                 const int32_t a = vi[12], b = vi[13], c = vi[14];
                 if (pc == 0x2F18u || pc == 0x2F68u)
@@ -2893,7 +3489,7 @@ namespace hle
             }
             runFxSpecular(x);
             vi[2] = 0x3BD;
-            if (!ctx.kick(0x3BD) || !ctx.kick(vi[14]))
+            if (ctx.bulkFailed || !ctx.kick(0x3BD) || !ctx.kick(vi[14]))
                 return false;
             const int32_t a = vi[12], b = vi[13], c = vi[14];
             vi[12] = b;
@@ -2907,6 +3503,7 @@ namespace hle
         // The variant of the lit pipeline without extra passes ("lit", gameplay e015caa1): 0x11b0 - 0x13c8, projection
         // without clipping (path 0x236, pair by pair): GIF tag + STQ / RGBA / XYZF2-3 per vertex in vi14, XGKICK of the
         // packet at 0x3cd and of vi14, buffer swap. False on a kick the engines would stop on.
+        bool litProjectPlainEnd(Run &x);
         bool runLitProjectPlain(Run &x)
         {
             Pass p(x);
@@ -3038,11 +3635,18 @@ namespace hle
                 if (vi02 == vi10)
                     break;
             }
-            vi[2] = 0x3CD;                                      // 0x1390
             vi[3] = vi03;
             vi[4] = vi04;
             vi[5] = vi05;
             vi[6] = vi06;
+            ctx.cycles += 50u + 13u * verts;
+            return litProjectPlainEnd(x);
+        }
+        bool litProjectPlainEnd(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            int32_t *vi = x.g.vi;
+            vi[2] = 0x3CD;                                      // 0x1390
             if (!ctx.kick(0x3CD) || !ctx.kick(vi[14]))
                 return false;
             const int32_t old12 = vi[12];
@@ -3050,7 +3654,81 @@ namespace hle
             vi[13] = old12;
             vi[14] = vi[12];
             vi[15] = 0x28; // 0x29c0
-            ctx.cycles += 50u + 13u * verts;
+            return true;
+        }
+
+        // Whole stages (see decompressWhole): the decompression, 0x01e8 - 0x03c8 ...
+        void litDecompressWhole(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            const int32_t top = static_cast<int32_t>(ctx.s.top & 0x3FFu), n = static_cast<int32_t>(ctx.s.itop & 0x3FFu);
+            x.vi(1) = top;
+            x.vi(8) = 0x7FF0;
+            x.vi(9) = n;
+            x.vi(10) = vi16(top + 4 * n);
+            x.vi(11) = vi16(top + ((4 * n + 12) & 0x7FF0));
+            x.vi(15) = ctx.ilw(1023, 1);
+            const int32_t ahead = n & ~1; // vf07 when the loop ends; its w and vf01 are live where a point light goes to the engine
+            const V uv = x.ldq(top + 4 * ahead + 1);
+            ctx.bulkFailed = !bulk::decompressLit(ctx, top, n);
+            x.r(7) = ahead < n ? x.ldq(top + 4 * ahead + 1) : _mm_mul_ps(itof(uv, 0), _mm_set1_ps(1.0f / 4096.0f));
+            x.r(1) = _mm_setr_ps(0.0f, 0.0f, 0.0f, 255.0f);
+            ctx.cycles += 60u + 10u * static_cast<uint32_t>(n);
+        }
+
+        // ... and the projection, 0x12c0 - 0x14b8 (plain: 0x11b0 - 0x1388, one output buffer). False: a value it is not exact for.
+        bool litProjectWhole(Run &x, bool plain)
+        {
+            Ctx &ctx = x.ctx;
+            const V vf00 = x.r(0);
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            int32_t *vi = x.g.vi;
+            const int32_t top = static_cast<int32_t>(ctx.s.top & 0x3FFu), n = vi[9];
+            vi[11] = top;
+            x.set(1, x.ldq(1018), 0xEu);
+            vi[8] = -32768;
+            vi[9] = vi16(-32768 | n);
+            x.set(3, vmax(R(31), R(31)), 0x7u);
+            x.set(7, x.ldq(1014), 0xCu);
+            x.set(4, vmax(R(28), R(28)), 0x3u);
+            x.set(6, vmax(R(30), R(30)), 0x7u);
+            const V z7 = bc(R(7), 2);
+            x.set(3, x.MUL(R(31), z7, 0x8u), 0x8u);
+            x.set(4, x.MUL(R(28), z7, 0x8u), 0x8u);
+            x.set(5, x.MUL(R(29), z7, 0x8u), 0x8u);
+            x.set(6, x.MUL(R(30), z7, 0x8u), 0x8u);
+            x.set(10, x.MUL(R(7), z7, 0x8u), 0x8u);
+            x.set(10, x.SUB(vf00, R(2), 0x7u), 0x7u);
+            x.set(5, R(29), 0x3u);
+            x.set(12, x.MADD(R(7), z7, x.MUL(vf00, _mm_set1_ps(255.0f), 0x8u), 0x8u), 0x8u);
+            R(11) = x.MSUB(vf00, _mm_set1_ps(2048.5f), x.MUL(R(10), x.one, 0xFu), 0xFu);
+            x.g.i = 2048.5f;
+            if (!bulk::project<4>(ctx, top, vi[14] + 1, plain ? -1 : vi[12] + 1, n, x.g.r))
+            {
+                ctx.bulkFailed = true;
+                return false;
+            }
+            ctx.store(vi[14], R(1), 0xEu);
+            ctx.isw(vi[14], vi[9], 0x1u);
+            // The loop does two vertices a round and is ahead: Q of the vertex behind the batch, ACC of the one after.
+            const auto rows = [&](V v)
+            {
+                V a = x.MUL(R(3), x.one, 0xFu);
+                a = blend(a, x.MADD(R(4), bc(v, 0), a, 0xBu), 0xBu);
+                return blend(a, x.MADD(R(5), bc(v, 1), a, 0xBu), 0xBu);
+            };
+            const V next = x.ldq(top + 4 * n);
+            const float w = lane(x.MADD(R(6), bc(next, 2), rows(next), 0xFu), 3);
+            x.set(7, vmax(_mm_set1_ps(w), R(10)), 0x8u);
+            x.g.q = vdiv(lane(R(7), 2), w);
+            x.g.acc = rows(x.ldq(top + 4 * (n + 1)));
+            const int32_t round = (n - 1) & ~1; // first vertex of the last round
+            R(19) = x.ldq(top + 4 * (round + 2) + 2);
+            vi[3] = ctx.ilw(top + 4 * (round + 2), 3);
+            vi[4] = ctx.ilw(top + 4 * ((n & 1) != 0 ? n : n + 1), 3);
+            vi[5] = vi16(vi[14] + 1 + 3 * (n & ~1));
+            vi[6] = plain ? vi16(top + 4 * (round + 1)) : vi16(vi[12] + 1 + 3 * (n & ~1));
+            ctx.cycles += 70u + (plain ? 13u : 16u) * static_cast<uint32_t>(n);
             return true;
         }
 
@@ -3108,7 +3786,21 @@ namespace hle
                 if (!plain)
                     runLitDispatch(x);
             }
-            runLitDecompress(x);
+            // Whole stages when nothing is left to the engine, which would need the registers of the loops.
+            const int32_t path = ctx.ilw(1023, 1);
+            bool whole = ctx.bulk && wholeOn() && !lightsOff && !projOff;
+            const bool project = path == (plain ? 0x236 : 0x258);
+            if (!project && !(path == (plain ? 0x27A : 0x2A4) && !clipOff && (s.itop & 0x3FFu) >= 3u))
+                whole = false;
+            if (whole && !plain)
+            {
+                const uint32_t pass = static_cast<uint32_t>(static_cast<uint16_t>(ctx.ilw(969, 3))) * 8u;
+                whole = pass == 0x2F08u || (fxPasses && !passesOff && knownFxPass(pass));
+            }
+            if (whole)
+                litDecompressWhole(x);
+            else
+                runLitDecompress(x);
             uint32_t pc = 0x3D0u - v.codeShift;
             if (!lightsOff && !ctx.bulkFailed)
                 pc = runLitLights(x) - v.codeShift;
@@ -3119,7 +3811,7 @@ namespace hle
             {
                 if (plain && g.vi[15] == 0x236)
                 {
-                    if (!runLitProjectPlain(x))
+                    if (!(whole ? litProjectWhole(x, true) && litProjectPlainEnd(x) : runLitProjectPlain(x)))
                         return Result::Rollback;
                     done = true;
                 }
@@ -3133,7 +3825,7 @@ namespace hle
                 }
                 else if (!plain && g.vi[15] == 0x258)
                 {
-                    const uint32_t r = runLitProject(x);
+                    const uint32_t r = !whole ? runLitProject(x) : litProjectWhole(x, false) ? litProjectEnd(x) : ~0u;
                     if (r == ~0u)
                         return Result::Rollback;
                     done = r == 0u;

@@ -188,6 +188,112 @@ namespace
              {unpackPlainLoop<0, 2, true>, unpackPlainLoop<1, 2, true>, unpackPlainLoop<2, 2, true>, unpackPlainLoop<3, 2, true>}}};
         kLoops[zeroExtend ? 1 : 0][vl][vn](vu, address, cl, wl, count, src);
     }
+
+    // PS2X_VIF1_DIRECT=0: every VIFcode and UNPACK by the general way below.
+    bool vif1Direct()
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2X_VIF1_DIRECT"); return !(v && v[0] == '0'); }();
+        return on;
+    }
+
+    // The same for writes that lie `stride` bytes apart and do not wrap (CL = WL, or WL = 1): nearly all of the game's data.
+    template <uint32_t VN, uint32_t VL, bool ZeroExtend>
+    void unpackStrideLoop(uint8_t *dst, size_t stride, uint32_t count, const uint8_t *src)
+    {
+        constexpr uint32_t kBytes = (VN + 1u) * (4u >> VL);
+        do
+        {
+            __m128i v = loadBytes(src, kBytes);
+            if constexpr (VL == 1u)
+                v = ZeroExtend ? _mm_cvtepu16_epi32(v) : _mm_cvtepi16_epi32(v);
+            else if constexpr (VL == 2u)
+                v = ZeroExtend ? _mm_cvtepu8_epi32(v) : _mm_cvtepi8_epi32(v);
+            __m128i *const to = reinterpret_cast<__m128i *>(dst);
+            if constexpr (VN == 0u)
+                _mm_store_si128(to, _mm_shuffle_epi32(v, 0));
+            else if constexpr (VN == 1u)
+                _mm_storel_epi64(to, v); // Z and W keep their value
+            else if constexpr (VN == 2u)
+                _mm_store_si128(to, _mm_blend_epi16(_mm_load_si128(to), v, 0x3F));
+            else
+                _mm_store_si128(to, v);
+            src += kBytes;
+            dst += stride;
+        } while (--count != 0u);
+    }
+
+    struct UnpackFormat
+    {
+        void (*loop[2])(uint8_t *, size_t, uint32_t, const uint8_t *); // sign, zero extended
+        uint32_t bytes;                                                // of a source vector; 0: not one of these
+    };
+    template <uint32_t VN, uint32_t VL>
+    constexpr UnpackFormat kUnpackFormat = {{unpackStrideLoop<VN, VL, false>, unpackStrideLoop<VN, VL, true>}, (VN + 1u) * (4u >> VL)};
+    // By the VIFcode's low four bits (VN, VL).
+    constexpr UnpackFormat kUnpackFormats[16] = {
+        kUnpackFormat<0, 0>, kUnpackFormat<0, 1>, kUnpackFormat<0, 2>, {}, kUnpackFormat<1, 0>, kUnpackFormat<1, 1>, kUnpackFormat<1, 2>, {},
+        kUnpackFormat<2, 0>, kUnpackFormat<2, 1>, kUnpackFormat<2, 2>, {}, kUnpackFormat<3, 0>, kUnpackFormat<3, 1>, kUnpackFormat<3, 2>, {}};
+
+    // Runs the VIFcodes that only set a register or move data, from `pos` on, up to the first one that does more, is not
+    // there completely or needs the general UNPACK. Returns its position. Most words are the NOPs of the DMA tags, and a
+    // frame has some 25,000 STCYCL and UNPACK: they stay in here with everything in registers.
+    uint32_t runSimpleCodes(const uint8_t *data, uint32_t pos, const uint32_t end, VIFRegisters &regs, uint8_t *vu)
+    {
+        const uint32_t first = pos;
+        const bool plainMode = (regs.mode & 3u) - 1u > 1u; // no row addition
+        uint32_t cycle = regs.cycle & 0xFFFFu, tops = regs.tops & 0x3FFu;
+        uint32_t last = 0u, bits = 0u;
+        while (pos + 4u <= end)
+        {
+            uint32_t cmd;
+            std::memcpy(&cmd, data + pos, 4);
+            const uint32_t opcode = (cmd >> 24) & 0x7Fu;
+            uint32_t bytes = 0u;
+            if (opcode == VIF_NOP)
+            {
+            }
+            else if (opcode == VIF_STCYCL)
+                cycle = cmd & 0xFFFFu;
+            else if (opcode >= 0x60u)
+            {
+                const UnpackFormat &format = kUnpackFormats[opcode & 0xFu];
+                const uint32_t count = (((cmd >> 16) - 1u) & 0xFFu) + 1u; // NUM = 0: 256
+                const uint32_t cl = cycle & 0xFFu, wl = cycle >> 8;
+                const uint32_t step = cl == wl ? 1u : cl;
+                const uint32_t address = ((cmd & 0x8000u) != 0u ? cmd + tops : cmd) & 0x3FFu;
+                bytes = (count * format.bytes + 3u) & ~3u;
+                if ((opcode & 0x10u) != 0u || format.bytes == 0u || !plainMode || (cl != wl && wl != 1u) || step == 0u ||
+                    address + (count - 1u) * step >= 0x400u || bytes > end - pos - 4u)
+                    break;
+                format.loop[(cmd >> 14) & 1u](vu + address * 16u, step * 16u, count, data + pos + 4u);
+            }
+            else if (opcode == VIF_ITOP)
+                regs.itops = cmd & 0x3FFu;
+            else if (opcode == VIF_BASE)
+                regs.base = cmd & 0x3FFu;
+            else if (opcode == VIF_OFFSET)
+            {
+                regs.ofst = cmd & 0x3FFu;
+                regs.tops = tops = regs.base & 0x3FFu;
+                regs.stat &= ~(1u << 7); // DBF
+            }
+            else if (opcode != VIF_FLUSHE && opcode != VIF_FLUSH)
+                break;
+            last = cmd;
+            bits |= cmd;
+            pos += 4u + bytes;
+        }
+        if (pos != first)
+        {
+            if (cycle != (regs.cycle & 0xFFFFu))
+                regs.cycle = cycle;
+            regs.code = last;
+            regs.num = (last >> 16) & 0xFFu;
+            if ((bits & 0x80000000u) != 0u)
+                regs.stat |= (1u << 11); // INT
+        }
+        return pos;
+    }
 }
 
 void PS2Memory::processVIF0Data(uint32_t srcPhys, uint32_t sizeBytes)
@@ -495,6 +601,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         recordVif1(data, sizeBytes, m_vu1Data, m_vu1Code, vif1_regs);
 
     uint32_t pos = 0;
+    const bool direct = vif1Direct() && m_vu1Data != nullptr && (reinterpret_cast<uintptr_t>(m_vu1Data) & 15u) == 0u;
 
     for (;;)
     {
@@ -527,6 +634,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 m_vif1PendingPath2DirectHl = false;
             }
             continue;
+        }
+
+        if (direct)
+        {
+            pos = runSimpleCodes(data, pos, sizeBytes, vif1_regs, m_vu1Data);
+            if (pos + 4u > sizeBytes)
+                continue; // more of the chain may come
         }
 
         uint32_t cmd;

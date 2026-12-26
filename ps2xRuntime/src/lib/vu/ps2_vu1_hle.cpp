@@ -99,6 +99,43 @@ namespace hle
                 return (v << 29) | (v >> 35);
             };
             uint32_t i = 0;
+            // PS2X_VU1_FAST_KEY=0: without the wide sums. 64 bytes at a time: a product of the halves of (data ^ key) per
+            // 8 bytes, the key changing with the position, plus the data itself in the neighbouring lane; mixed below
+            // every 1 KiB and at the end.
+            static const bool wide = []() { const char *v = std::getenv("PS2X_VU1_FAST_KEY"); return !(v && v[0] == '0'); }();
+            if (wide && codeSize >= 64u)
+            {
+                __m128i a[4], k[4];
+                for (uint32_t l = 0; l < 4u; ++l)
+                {
+                    a[l] = _mm_set_epi64x(static_cast<int64_t>(h[l]), static_cast<int64_t>(h[l] * kMul));
+                    k[l] = _mm_set_epi64x(static_cast<int64_t>(0xBE4BA423396CFEB8ull * (2u * l + 1u)), static_cast<int64_t>(0x1CAD21F72C81017Cull * (2u * l + 3u)));
+                }
+                const __m128i step = _mm_set_epi64x(static_cast<int64_t>(0xDB979083E96DD4DEull), static_cast<int64_t>(0x1F67B3B7A4A44072ull));
+                const __m128i odd = _mm_set1_epi64x(0x9E3779B1);
+                for (; i + 64u <= codeSize; i += 64u)
+                {
+                    for (uint32_t l = 0; l < 4u; ++l)
+                    {
+                        const __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i *>(code + i + l * 16u));
+                        const __m128i x = _mm_xor_si128(w, k[l]);
+                        a[l] = _mm_add_epi64(a[l], _mm_add_epi64(_mm_mul_epu32(x, _mm_srli_epi64(x, 32)), _mm_shuffle_epi32(w, _MM_SHUFFLE(1, 0, 3, 2))));
+                        k[l] = _mm_add_epi64(k[l], step);
+                    }
+                    if ((i & 0x3C0u) == 0x3C0u)
+                        for (uint32_t l = 0; l < 4u; ++l)
+                        {
+                            const __m128i x = _mm_xor_si128(_mm_xor_si128(a[l], _mm_srli_epi64(a[l], 47)), k[l]);
+                            a[l] = _mm_add_epi64(_mm_mul_epu32(x, odd), _mm_slli_epi64(_mm_mul_epu32(_mm_srli_epi64(x, 32), odd), 32));
+                        }
+                }
+                for (uint32_t l = 0; l < 4u; ++l)
+                {
+                    alignas(16) uint64_t s[2];
+                    _mm_store_si128(reinterpret_cast<__m128i *>(s), a[l]);
+                    h[l] = mix(mix(h[l], s[0]), s[1]);
+                }
+            }
             for (; i + 32u <= codeSize; i += 32u)
             {
                 uint64_t w[4];

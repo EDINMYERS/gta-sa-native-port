@@ -35,6 +35,9 @@ namespace ps2gif
                           const std::function<void(const uint8_t *, uint32_t)> &callback, uint32_t maxPackets,
                           uint32_t reason);
 
+    // Buffers of PATH3 packets that went to the GS stage as they were: back into the pool splitPackets takes them from.
+    void recyclePackets(std::vector<std::vector<uint8_t>> &packets);
+
     // PS2X_GIF_PATH3_STATS=1 counters.
     void noteGrant(uint32_t packets, uint32_t reason);
     enum GrantReason : uint32_t

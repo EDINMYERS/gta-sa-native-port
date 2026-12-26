@@ -22,6 +22,16 @@ namespace
         return on;
     }
 
+    // A held PATH3 packet has a buffer of its own already: the GS stage gets that, not a second copy, and gives it back
+    // when it has run the batch. PS2X_GIF_PATH3_HANDOVER=0: copied into the batch.
+    bool path3Handover()
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2X_GIF_PATH3_HANDOVER"); return !(v && v[0] == '0'); }();
+        return on && path3Direct();
+    }
+    constexpr size_t kHandoverBytes = 512u; // a smaller packet is cheaper to copy
+    thread_local std::vector<uint8_t> *t_heldPacket = nullptr; // the packet grantPackets is submitting
+
     class PacketBuffers
     {
     public:
@@ -43,15 +53,27 @@ namespace
 
         void give(std::vector<uint8_t> &&buffer)
         {
-            const size_t bytes = buffer.capacity();
             std::lock_guard<std::mutex> lock(m_mutex);
+            giveLocked(std::move(buffer));
+        }
+
+        void giveAll(std::vector<std::vector<uint8_t>> &buffers)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (std::vector<uint8_t> &buffer : buffers)
+                giveLocked(std::move(buffer));
+        }
+
+    private:
+        void giveLocked(std::vector<uint8_t> &&buffer)
+        {
+            const size_t bytes = buffer.capacity();
             if (bytes == 0u || m_bytes + bytes > kMaxBytes || m_spare.size() >= kMaxBuffers)
                 return; // the caller's vector frees it
             m_bytes += bytes;
             m_spare.push_back(std::move(buffer));
         }
 
-    private:
         static constexpr size_t kMaxBytes = size_t(32u) << 20u;
         static constexpr size_t kMaxBuffers = 4096u;
         std::mutex m_mutex;
@@ -90,9 +112,14 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
 
     // On the VIF1/VU1 stage (PS2X_VU1_ASYNC=2) a packet with nothing queued before it goes straight into the GS stage's
     // batch: the next drain() on this thread would put it there, in this order, by way of a buffer of its own.
-    if ((pathId != GifPathId::Path3 || path3Direct()) && m_queue.empty() && !ps2gif::legacyArbiter() &&
-        ps2vif1async::forwardGifBytes(&m_processFn, static_cast<uint8_t>(pathId), data, sizeBytes))
-        return;
+    if ((pathId != GifPathId::Path3 || path3Direct()) && m_queue.empty() && !ps2gif::legacyArbiter())
+    {
+        if (t_heldPacket && t_heldPacket->data() == data && t_heldPacket->size() == sizeBytes && sizeBytes >= kHandoverBytes && path3Handover() &&
+            ps2vif1async::forwardGifPacket(&m_processFn, static_cast<uint8_t>(pathId), std::move(*t_heldPacket)))
+            return;
+        if (ps2vif1async::forwardGifBytes(&m_processFn, static_cast<uint8_t>(pathId), data, sizeBytes))
+            return;
+    }
 
     GifArbiterPacket pkt;
     pkt.pathId = pathId;
@@ -222,6 +249,12 @@ void ps2gif::setLegacyOverride(int value)
     g_legacyOverride.store(value < 0 ? -1 : (value != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
+void ps2gif::recyclePackets(std::vector<std::vector<uint8_t>> &packets)
+{
+    if (path3Direct() && !packets.empty())
+        packetBuffers().giveAll(packets);
+}
+
 void ps2gif::splitPackets(const uint8_t *data, uint32_t sizeBytes, std::vector<std::vector<uint8_t>> &out)
 {
     if (!data)
@@ -301,10 +334,14 @@ uint32_t ps2gif::grantPackets(std::vector<std::vector<uint8_t>> &fifo, GifArbite
         if (packet.size() < 16u)
             continue;
         if (arbiter)
+        {
+            t_heldPacket = &packet;
             arbiter->submit(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()), false);
+            t_heldPacket = nullptr;
+        }
         else if (callback)
             callback(packet.data(), static_cast<uint32_t>(packet.size()));
-        if (path3Direct())
+        if (path3Direct() && packet.capacity() != 0u) // 0: it went to the GS stage
             packetBuffers().give(std::move(packet));
     }
     fifo.erase(fifo.begin(), fifo.begin() + static_cast<std::ptrdiff_t>(count));
