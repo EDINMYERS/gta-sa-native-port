@@ -11,7 +11,7 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 
 ## Progress
 
-![Progress: the game 99 %, work list 12 of 23 steps](Documentation/progress.png)
+![Progress: the game 99 %, work list 11 of 23 steps](Documentation/progress.png)
 
 Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** The yellow bars are work that is not in this version yet.
 Not in the picture: controllers. Every button of a PS4 pad answers, but nobody has played for long with one yet.
