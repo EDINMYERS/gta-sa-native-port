@@ -77,7 +77,9 @@ try {
     }
     if ($haveDisc) { Say 'The files of your disc are already copied.' } else { Say "Your disc: $Source" }
     $free = (New-Object IO.DriveInfo $root.Substring(0, 1)).AvailableFreeSpace
-    if (-not $done -and $free -lt 15GB) { throw ('Drive {0}: has {1:N1} GB free; the setup needs 15 GB. Make room, then start this again.' -f $root.Substring(0, 1), ($free / 1GB)) }
+    # Asked at every start until the game is compiled (step 10): what is left to do after a stop needs room, too.
+    $need = if (-not $done) { 15GB } elseif ($done -notcontains '10') { 5GB } else { 0 }
+    if ($free -lt $need) { throw ('Drive {0}: has {1:N1} GB free; the setup needs {2} GB. Make room, then start this again.' -f $root.Substring(0, 1), ($free / 1GB), ($need / 1GB)) }
     $memory = [Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
     if ($memory -lt 15) { Say "This PC has $memory GB of memory. The build was only tested with 16 GB; it may run out. Close all other programs." Yellow }
     # 1 = on. It cannot be asked whether it will let the finished game start: the game is built here and has no signature.
@@ -103,13 +105,16 @@ try {
         if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { throw $byHand }
         Say 'Windows will ask for permission. Without the administrator password of this PC they cannot be installed.'
         if (-not (Ask 'Download and install them now with winget, the package manager of Windows?')) { throw $byHand }
-        if (-not $git) { winget install --id Git.Git -e --source winget }
+        $code = 0
+        if (-not $git) { winget install --id Git.Git -e --source winget; $code = $LASTEXITCODE }
         if (-not $vsReady) {
             winget install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget --override '--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.CMake.Project --includeRecommended --addProductLang En-us'
         }
+        if (-not $vsReady -and $LASTEXITCODE) { $code = $LASTEXITCODE }
         Update-Path
         $vs = Find-VisualStudio
         if (-not $vs -or -not (Test-Path "$vs\$vsCmake\Ninja\ninja.exe") -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
+            if ($code -and $code -ne 3010) { throw ("The tools were not installed (0x{0:X8}). Check the internet connection, choose Yes when Windows asks for permission, then start this again. Otherwise:`n$byHand" -f $code) } # 3010: restart
             throw "The tools are not complete yet. If Windows asks for a restart, restart and start this again. Otherwise:`n$byHand"
         }
     }

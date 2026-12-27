@@ -191,7 +191,11 @@ if (Step 3 'extract the disc (4.2 GB)') {
             [void][IO.Directory]::CreateDirectory((Split-Path $target))
             if (Test-Path -LiteralPath $target) { [IO.File]::SetAttributes($target, 'Normal') }
             try { [IO.File]::Copy((Join-Path $Iso $name), $target, $true) }
-            catch { throw "Copying $name did not work. Is the disc dirty or damaged?`n($($_.Exception.InnerException.Message))" }
+            catch {
+                $why = $_.Exception.InnerException
+                if (($why.HResult -band 0xFFFF) -in 39, 112) { throw "Copying $name did not work: the drive is full. Make room, then start this again." }
+                throw "Copying $name did not work. Is the disc dirty or damaged?`n($($why.Message))"
+            }
             [IO.File]::SetAttributes($target, 'Normal') # files from a disc are read-only
         }
         Write-Progress 'Copying the files of the game' -Completed
