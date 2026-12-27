@@ -9,6 +9,16 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 **Contents:** [What you need](#1-what-you-need) · [Install](#2-install-step-by-step) · [Play](#3-play) · [Controls](#4-controls) · [Mods](#5-mods) ·
 [Settings](#6-settings) · [Update](#7-update-to-a-new-version) · [Another PC](#8-play-on-another-pc-of-yours) · [Problems](#9-problems-and-answers) · [Remove](#10-remove-it)
 
+## Progress
+
+![Progress: the game 99 %, work list 9 of 23 steps](Documentation/progress.png)
+
+Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** The yellow bars are work that is not in this version yet.
+Not in the picture: controllers. Every button of a PS4 pad answers, but nobody has played for long with one yet.
+Known faults and what changed last: [notes of 26 December](Documentation/changes_2026-12-26.md).
+
+**Did we get something wrong, or does it run differently for you?** [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues): what you did, what you saw, your processor and graphics card. Corrections are welcome. Please attach no game files.
+
 ## 1. What you need
 
 | | |
