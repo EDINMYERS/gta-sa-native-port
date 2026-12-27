@@ -1,2 +1,4 @@
 # Batch files need Windows line ends, also in the ZIP that GitHub makes.
 *.cmd text eol=crlf
+# Scripts for Linux need Unix line ends, also when somebody commits them on Windows.
+*.sh  text eol=lf

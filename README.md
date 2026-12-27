@@ -108,6 +108,15 @@ powershell -ExecutionPolicy Bypass -File Tools\port\Make-Portable.ps1 -Out D:\GT
 
 Copy the folder `D:\GTASA` to the other PC and open `Play GTA San Andreas.cmd` in it. **This folder is for your own PCs only.** It contains the game; do not share it.
 
+**Legion Go, Steam Deck and other devices with SteamOS: not supported yet, nobody has tried it.** You can see now whether your device would be good enough. Switch to desktop mode, open Konsole and enter:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/EDINMYERS/gta-sa-native-port/project/Tools/steamos/check-my-device.sh
+bash check-my-device.sh
+```
+
+The check only reads. It installs nothing, changes nothing and sends nothing.
+
 ## 9. Problems and answers
 
 | What you see | What to do |
