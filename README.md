@@ -90,6 +90,8 @@ In the game: Esc, **Display**, then **Advanced**.
 
 **It is too slow?** Try in this order: Anti Aliasing to FXAA or off, a lower resolution with Upscaling on, then Frame Limiter on.
 
+**Play without the mods?** Put the line `Mods = 0` into the file `Runtime\run_2026-11-28\settings.ini` in the folder of the game and start the game again. `Mods = 1` switches them on again.
+
 ## 7. Update to a new version
 
 1. Download the new ZIP and extract it **over the old folder** (replace all files).
@@ -118,6 +120,8 @@ Copy the folder `D:\GTASA` to the other PC and open `Play GTA San Andreas.cmd` i
 | "The memory ran out" | Close all other programs and open the `.cmd` file again; it goes on |
 | Not enough free space | Make 22 GB free on the drive, then open the `.cmd` file again |
 | The game starts and closes | Install the newest driver of your graphics card. The reason is in the newest file in the folder `Logs` |
+| "A part of Windows for C++ programs is missing" | Install the [Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) from Microsoft, then start the game again |
+| The game did not start and you also have GTA San Andreas for PC in Spanish or with changed texts | Repaired on 26 December: update to the newest version (section 7) |
 | No sound | Plug in the headset or speakers; the game finds them within five seconds |
 | The mouse is caught in the window | F2 frees it, a click in the window catches it again |
 | Something else | [Open an issue](https://github.com/EDINMYERS/gta-sa-native-port/issues) with the text you see and the newest file from `Logs` |
@@ -132,6 +136,15 @@ The build tools are listed in Windows under Settings, Apps, as "Visual Studio Bu
 Work in progress, playable from start to end of the map: the game boots, plays the intro, cutscenes and missions, saves and loads. 214 places have been visited in test tours; every
 mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in nearly all places,
 also on the Las Venturas Strip at night and at the beach; about 40 inside CJ's house. What changed last: [changes](Documentation/changes_2026-12-26.md).
+
+**Known faults in this version**
+
+- With weapons on his body, CJ leaves one copy of them hanging in the air where you saved, one more with each save. The saves stay usable; a repair is being tested.
+- Inside CJ's house the game runs at about 40 fps instead of 60.
+- Most missions have been started but not played to their end by us, and a controller has not been used for a long session.
+- The installation still compiles for a long time. A faster installer with its own window is being tested and is **not** in this version.
+
+Missing one? [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues).
 
 ## For developers
 
