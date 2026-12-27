@@ -35,6 +35,21 @@ namespace detail
     constexpr uint32_t kVehiclePool = 0x0066C09Cu, kVehicleSize = 0xA80u, kModels = 0x007A9310u, kHasMission = 0x0066BC90u, kGlobals = 0x006B2770u,
                        kClothes = 0x0070A168u, kHatModel = 0x20u, kHatTexture = 0x68u, kExplosions = 0x00686B60u;
 
+    // The marks on the radar: +8 x, y, z; +0x14 counter, the upper half of the number a script gets; +0x25 bit 1 = in use;
+    // +0x26 bits 2-5 = kind, 4 = on a place (0187, 018A -> 0x26B570; 0164 -> 0x26BA00). Save page open: set 0x23B290, cleared 0x23B154.
+    constexpr uint32_t kMarks = 0x00702A80u, kMarkSize = 0x28u, kMarkCount = 175u, kSavePage = 0x007005B0u;
+    inline bool useMark(uint8_t *m, int32_t number, bool use) // false: it is gone, or nothing had to be changed
+    {
+        const uint32_t i = static_cast<uint32_t>(number) & 0xFFFFu, mark = kMarks + i * kMarkSize;
+        if (i >= kMarkCount || rd<uint16_t>(m, mark + 0x14u) != static_cast<uint32_t>(number) >> 16)
+            return false;
+        const uint8_t flags = rd<uint8_t>(m, mark + 0x25u);
+        if (((flags & 2u) != 0) == use)
+            return false;
+        wr<uint8_t>(m, mark + 0x25u, static_cast<uint8_t>(use ? flags | 2u : flags & 0xFDu));
+        return true;
+    }
+
     struct Tank { uint32_t vehicle = 0; int model = 0; float fuel = 1.0f; double seen = 0; bool stopped = false; };
     struct Boom { float x, y, z, way; int kind; };
     struct Effect { int32_t handle; double until; };
@@ -46,6 +61,7 @@ namespace detail
         // gas station
         int32_t blips[2] = {};
         int marked[2] = {-1, -1};
+        int32_t hidden[3] = {}; // marks that look unused while the save page is open
         bool filling = false, asked = false;
         float budget = 0, spent = 0;
         double nextBlips = 0;
@@ -848,6 +864,68 @@ inline void closed(gta_sa_mods::detail::State &s)
         detail::endBet(s, x, nullptr);
 }
 inline bool inHouse() { return detail::more().inside >= 0; }
+// Before the save page opens: marks on the radar go into the file, and nobody would ever take them away again.
+inline void tidy(gta_sa_mods::detail::State &s)
+{
+    using namespace detail;
+    if (!cleanSaves())
+        return;
+    More &x = more();
+    if (x.fighter[0] != 0)
+    {
+        if (x.stake > 0)
+            money(s, x.stake);
+        endBet(s, x, nullptr);
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        if (x.blips[i] != 0)
+            add(s, [blip = static_cast<uint32_t>(x.blips[i])](Code &c) { c.op(0x0164).i32(blip); });
+        x.blips[i] = 0, x.marked[i] = -1;
+    }
+    if (s.thief != 0)
+        gta_sa_mods::detail::letGo(s, "The thief is gone");
+    if (s.stop >= 0)
+        gta_sa_mods::detail::endJob(s, "Too late, the pizza is cold");
+}
+// Every frame. A saved game keeps all marks on a place (018A), and nobody would ever take ours off the radar again. So while the
+// save page is open ours look unused, the way the save itself (0x898270) treats marks on people, and afterwards they are back.
+inline void hideMarks(uint8_t *m, const gta_sa_mods::detail::State &s)
+{
+    using namespace detail;
+    More &x = more();
+    const bool open = rd<uint8_t>(m, kSavePage) != 0 && cleanSaves();
+    const int32_t ours[3] = {x.blips[0], x.blips[1], s.blip};
+    for (int i = 0; i < 3; ++i)
+    {
+        const bool hide = open && ours[i] != 0 && useMark(m, ours[i], false);
+        if (hide)
+            x.hidden[i] = ours[i];
+        const bool back = !open && x.hidden[i] != 0 && useMark(m, x.hidden[i], true);
+        if (!open)
+            x.hidden[i] = 0;
+        if ((hide || back) && logging())
+            std::fprintf(stderr, "[mods] radar mark %x %s\n", static_cast<uint32_t>(ours[i]), hide ? "not for the saved game" : "back");
+    }
+}
+// Marks that an older version left in a saved game. They are on places where no script of the game puts one: its numbers were searched.
+inline std::vector<uint32_t> oldMarks(const uint8_t *m)
+{
+    using namespace detail;
+    std::vector<uint32_t> found;
+    for (uint32_t i = 0; cleanSaves() && i < kMarkCount; ++i)
+    {
+        const uint32_t mark = kMarks + i * kMarkSize;
+        if ((rd<uint8_t>(m, mark + 0x25u) & 2u) == 0 || (rd<uint8_t>(m, mark + 0x26u) >> 2 & 15u) != 4u)
+            continue;
+        const float x = rd<float>(m, mark + 8u), y = rd<float>(m, mark + 12u);
+        const auto here = [x, y](const float (&place)[3]) { return place[0] == x && place[1] == y; };
+        if (std::any_of(std::begin(kStations), std::end(kStations), here) || std::any_of(std::begin(kStops), std::end(kStops), here) ||
+            (x == 1970.0f && y == -1200.0f)) // a pizza place of the first version
+            found.push_back(static_cast<uint32_t>(rd<uint16_t>(m, mark + 0x14u)) << 16 | i);
+    }
+    return found;
+}
 inline void reset(uint8_t *m) // another game was loaded: its scripts, blips and effects are not ours. Handling and map are not loaded anew.
 {
     detail::More &x = detail::more();

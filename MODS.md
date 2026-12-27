@@ -3,7 +3,7 @@
 All of them are written for this port. They were inspired by PC mods shown in videos, but no file and no code of any PC mod is in here: those change the PC program
 and cannot run in this version. Everything works with the keyboard and with a PS4 controller (hold the **PS button** and press the button in the table).
 
-State: 26 December 2026.
+State: 27 December 2026.
 
 ## In this version
 
@@ -43,7 +43,7 @@ State: 26 December 2026.
 | Low health | CJ rests his hands on his hips when he is badly hurt | by itself | by itself |
 | Two players | A second player on a controller | F4 | - |
 
-**Known fault:** with weapons on his body, CJ leaves one copy of them hanging in the air where you saved, one more with each save. The saves stay usable; a repair is being tested. To avoid it, switch the weapons on the body off: `PS2X_GTA_MODS_WEAPONS=0`.
+**Repaired on 27 December:** the weapons on CJ's body and the marks of the mods on the map were written into the saves. Now they stay out. Copies and marks in an older save go away when you load it, and the next save is without them.
 
 ## Waiting
 

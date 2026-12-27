@@ -39,6 +39,9 @@ inline void draw(float x, float y, float w, float h);
 inline void reset(uint8_t *m);
 inline bool inHouse();
 inline void closed(gta_sa_mods::detail::State &s);
+inline void tidy(gta_sa_mods::detail::State &s);
+inline void hideMarks(uint8_t *m, const gta_sa_mods::detail::State &s);
+inline std::vector<uint32_t> oldMarks(const uint8_t *m);
 inline bool choose(const uint8_t *m, gta_sa_mods::detail::State &s, int what, int price);
 inline void frame(uint8_t *m, gta_sa_mods::detail::State &s, bool run, double passed, double now);
 inline bool idle(uint8_t *m, gta_sa_mods::detail::State &s, bool onFoot, double passed, double now);
@@ -72,7 +75,7 @@ namespace detail
     constexpr uint32_t kTimeMs = 0x0066C19Cu, kUserPause = 0x0066C1BCu, kHour = 0x0066BF2Cu, kMinute = 0x0066BF30u;
     constexpr uint32_t kPedWeapons = 0x5E0u, kPedActiveSlot = 0x758u, kPedFlags = 0x4A4u, kDucking = 0x04000000u;
     constexpr uint32_t kCondition = 0xC5u, kArea = 0x2Fu; // of a script (0x307920 writes it), of an entity (0 = outside)
-    constexpr uint32_t kObjectPool = 0x0066C0A4u, kObjectSize = 0x19Cu, kAttachedTo = 0xFCu, kBrightness = 0x12Cu;
+    constexpr uint32_t kObjectPool = 0x0066C0A4u, kObjectSize = 0x19Cu, kAttachedTo = 0xFCu, kBrightness = 0x12Cu, kObjectType = 0x138u;
 
     inline int setting(const char *name, int normal)
     {
@@ -235,9 +238,45 @@ namespace detail
         s.scriptSince = now;
         s.asleep.clear();
     }
-    // Pieces that an older version left in a saved game: they wait for ever and hold a slot.
-    inline void sweep(uint8_t *m, const State &s)
+    // 0 = saved games are written and loaded as before 2026-12-27, for tests.
+    inline bool cleanSaves()
     {
+        static const bool on = setting("PS2X_GTA_MODS_CLEANSAVES", 1) != 0;
+        return on;
+    }
+    // Weapons that an older version left in a saved game: every save wrote the ones on CJ's body, and a loaded one hangs in the air
+    // where he saved. The file has only objects of type 2, and of the scripts that make such ones only missions make weapons:
+    // so nothing is taken while a mission runs.
+    inline std::vector<int32_t> looseWeapons(const uint8_t *m, const State &s)
+    {
+        std::vector<int32_t> found;
+        const uint32_t pool = rd<uint32_t>(m, kObjectPool), ped = rd<uint32_t>(m, kPlayerPed);
+        if (!cleanSaves() || !validPtr(pool) || !validPtr(ped) || gta_sa_tour::detail::missionRuns(m))
+            return found;
+        const uint32_t first = rd<uint32_t>(m, pool), flags = rd<uint32_t>(m, pool + 4u), size = std::min(rd<uint32_t>(m, pool + 8u), 1000u);
+        for (uint32_t i = 0; validPtr(first) && validPtr(flags) && i < size; ++i)
+        {
+            const uint32_t object = first + i * kObjectSize, model = rd<uint16_t>(m, object + 0x22u), mark = rd<uint8_t>(m, flags + i), hangsOn = rd<uint32_t>(m, object + kAttachedTo);
+            const int32_t handle = static_cast<int32_t>(i << 8 | mark);
+            if ((mark & 0x80u) == 0 && ((model >= 346u && model <= 362u) || model == 372u) && rd<uint8_t>(m, object + kObjectType) == 2u && (hangsOn == 0u || hangsOn == ped) &&
+                std::find(std::begin(s.objects), std::end(s.objects), handle) == std::end(s.objects))
+                found.push_back(handle);
+        }
+        return found;
+    }
+    // Pieces that an older version left in a saved game: they wait for ever and hold a slot.
+    inline void sweep(uint8_t *m, State &s)
+    {
+        for (const int32_t handle : looseWeapons(m, s))
+        {
+            std::fprintf(stderr, "[mods] an old weapon taken out of the loaded game (object %d)\n", handle);
+            add(s, [handle](Code &c) { c.op(0x0108).i32(static_cast<uint32_t>(handle)); });
+        }
+        for (const uint32_t mark : gta_sa_mods2::oldMarks(m))
+        {
+            std::fprintf(stderr, "[mods] an old mark taken off the radar of the loaded game (%x)\n", mark);
+            add(s, [mark](Code &c) { c.op(0x0164).i32(mark); });
+        }
         uint32_t one = rd<uint32_t>(m, kActiveScripts);
         for (uint32_t n = 0, gone = 0; n < kSlotCount && isSlot(one); ++n)
         {
@@ -591,7 +630,10 @@ namespace detail
                 }, [&s](const Results &) {
                     note("You slept for eight hours");
                     if (withSave())
+                    {
+                        gta_sa_mods2::tidy(s);
                         add(s, [](Code &save) { save.op(0x03D8); }, {}, 0.5); // the game's own save page; it can be left without saving
+                    }
                     add(s, [](Code &) {}, [&s](const Results &) { s.busy = false; });
                 });
             });
@@ -880,7 +922,12 @@ namespace detail
             const uint32_t index = static_cast<uint32_t>(handle) >> 8, object = first + index * kObjectSize;
             if (handle > 0 && index < size && validPtr(flags) && rd<uint8_t>(m, flags + index) == (handle & 0xFF) && validPtr(object) &&
                 rd<uint32_t>(m, object + kAttachedTo) == ped)
+            {
                 wr<float>(m, object + kBrightness, rd<float>(m, ped + kBrightness));
+                // Objects of type 2 go into a saved game. A menu is open: it may be the save page, so they get the type of the
+                // shops' objects, which the game treats alike but does not save.
+                m[(object + kObjectType) & 0x01FFFFFFu] = static_cast<uint8_t>(s.menuSince != 0 ? 6u : 2u);
+            }
         }
     }
 
@@ -1299,12 +1346,13 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
         s.menuSince = 0;
     else if (s.menuSince == 0)
         s.menuSince = now;
+    gta_sa_mods2::hideMarks(m, s);
     if (inGame && moving && !s.asleep.empty())
         getUp(m, s, now);
     advance(m, s, now, inGame && moving);
     if (s.menuSince != 0 && now - s.menuSince > 0.1)
         lieDown(m, s);
-    if (moving && !s.swept)
+    if (inGame && moving && !s.swept)
         s.swept = true, sweep(m, s);
     lightWeapons(m, s);
 

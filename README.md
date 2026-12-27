@@ -172,7 +172,7 @@ also on the Las Venturas Strip at night and at the beach; about 40 inside CJ's h
 
 **Known faults in this version**
 
-- With weapons on his body, CJ leaves one copy of them hanging in the air where you saved, one more with each save. The saves stay usable; a repair is being tested.
+- Repaired on 27 December: a copy of CJ's weapons hung in the air where you had saved, one more with each save. Load an older save and the copies are gone; the next save is without them.
 - Inside CJ's house the game runs at about 40 fps instead of 60.
 - Most missions have been started but not played to their end by us, and a controller has not been used for a long session.
 - The installation still compiles for a long time. A faster installer with its own window is being tested and is **not** in this version.
