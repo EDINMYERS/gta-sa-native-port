@@ -220,6 +220,9 @@ if (-not (Test-Path -LiteralPath $settingsPath)) {
 # Widescreen: 1 = always 16:9, 0 = always 4:3. Unset: follows the game's Display menu.
 # Widescreen = 1
 #
+# The extras (phone, vehicles, sleeping, first person ...): 1 = on, 0 = off (default 1).
+# Mods = 1
+#
 # Start in borderless fullscreen: 1 = always, 0 = never. Unset: as you left it with F11 or in the Display menu.
 # Fullscreen = 0
 #
@@ -234,7 +237,7 @@ foreach ($line in (Get-Content -LiteralPath $settingsPath -ErrorAction SilentlyC
     $l = ($line -replace '#.*$', '').Trim()
     if ($l -match '^([A-Za-z0-9]+)\s*=\s*(\S+)$') { $settings[$Matches[1]] = $Matches[2] }
 }
-$settingEnv = [ordered]@{ MouseSensitivity = 'PS2X_MOUSE_SENS'; InvertMouseY = 'PS2X_MOUSE_INVERT_Y'; Fps60 = 'PS2X_GTA_60FPS'; Widescreen = 'PS2X_GTA_WIDESCREEN'; Fullscreen = 'PS2X_FULLSCREEN'; NoColorFilter = 'PS2X_GTA_POSTFX_OFF'; NoGhosting = 'PS2X_GTA_NO_GHOSTING' }
+$settingEnv = [ordered]@{ MouseSensitivity = 'PS2X_MOUSE_SENS'; InvertMouseY = 'PS2X_MOUSE_INVERT_Y'; Fps60 = 'PS2X_GTA_60FPS'; Widescreen = 'PS2X_GTA_WIDESCREEN'; Fullscreen = 'PS2X_FULLSCREEN'; Mods = 'PS2X_GTA_MODS'; NoColorFilter = 'PS2X_GTA_POSTFX_OFF'; NoGhosting = 'PS2X_GTA_NO_GHOSTING' }
 foreach ($key in $settingEnv.Keys) {
     $name = $settingEnv[$key]
     if (-not $settings.ContainsKey($key) -or [Environment]::GetEnvironmentVariable($name, 'Process')) { continue }
@@ -252,7 +255,15 @@ if (-not $Ps2Prompts) {
     $pcGxt = 'C:\Program Files (x86)\Rockstar Games\GTA San Andreas\text\american.gxt'
     if ((Test-Path -LiteralPath $gen) -and (Test-Path -LiteralPath $pcGxt) -and
         (-not (Test-Path -LiteralPath $pcKeysGxt) -or (Get-Item -LiteralPath $pcKeysGxt).LastWriteTime -lt (Get-Item -LiteralPath $gen).LastWriteTime)) {
-        & $gen -Ps2Gxt (Join-Path $RunDir 'TEXT\AMERICAN.GXT') -PcGxt $pcGxt -Out $pcKeysGxt | Write-Host
+        # Only an extra: if the text of the PC game is in another language, changed by a mod or damaged, the game starts all the same,
+        # with the buttons of the PS2 in its texts.
+        try {
+            & $gen -Ps2Gxt (Join-Path $RunDir 'TEXT\AMERICAN.GXT') -PcGxt $pcGxt -Out "$pcKeysGxt.new" | Write-Host
+            Move-Item -LiteralPath "$pcKeysGxt.new" -Destination $pcKeysGxt -Force
+        } catch {
+            Write-Warning "no PC key names in the texts of the game: $($_.Exception.Message)"
+            Remove-Item -LiteralPath "$pcKeysGxt.new" -ErrorAction SilentlyContinue
+        }
     }
     if (Test-Path -LiteralPath $pcKeysGxt) { $envPlan['PS2X_VFS_REDIRECT'] = 'TEXT/AMERICAN.GXT=TEXT/AMERICAN_PCKEYS.GXT' }
 }
@@ -423,7 +434,10 @@ if ($player) {
     # 3 = the player closed the window of a game that hung, 4 = the game is open already, which it has said itself.
     if (-not $killed -and $exitCode -notin 0, 3, 4) {
         $why = if ($exitCode -eq 0xC000001D) { 'The processor of this PC is too old: it lacks SSE4.1 instructions.' }
-               elseif ($exitCode -eq 0xC0000135) { "A DLL is missing next to gta_sa_native.exe. Copy the folder again." }
+               elseif ($exitCode -eq 0xC0000135) {
+                   if ($portable) { 'A DLL is missing next to gta_sa_native.exe. Copy the folder again.' }
+                   else { "A part of Windows for C++ programs is missing. Install the `"Microsoft Visual C++ Redistributable`" (x64), then start the game again:`nhttps://aka.ms/vs/17/release/vc_redist.x64.exe" }
+               }
                elseif ((Get-MatchCount -Files $logs -Pattern 'Failed to initialize graphic') -gt 0) {
                    "Windows could not open an OpenGL 3.3 window. Install the newest driver from the maker of the graphics card (NVIDIA, AMD or Intel)."
                } else { 'The game stopped because of an error.' }
