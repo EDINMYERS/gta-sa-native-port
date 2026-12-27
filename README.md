@@ -11,7 +11,7 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 
 ## Progress
 
-![Progress: the game 99 %, work list 9 of 23 steps](Documentation/progress.png)
+![Progress: the game 99 %, work list 12 of 23 steps](Documentation/progress.png)
 
 Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** The yellow bars are work that is not in this version yet.
 Not in the picture: controllers. Every button of a PS4 pad answers, but nobody has played for long with one yet.
@@ -173,7 +173,7 @@ also on the Las Venturas Strip at night and at the beach; about 40 inside CJ's h
 **Known faults in this version**
 
 - Repaired on 27 December: a copy of CJ's weapons hung in the air where you had saved, one more with each save. Load an older save and the copies are gone; the next save is without them.
-- Inside CJ's house the game runs at about 40 fps instead of 60.
+- Inside CJ's house the game runs at about 40 fps instead of 60. A faster version reaches 60 in our tests; it is not in this version, because one check still fails.
 - Most missions have been started but not played to their end by us, and a controller has not been used for a long session.
 - The installation still compiles for a long time. A faster installer with its own window is being tested and is **not** in this version.
 
