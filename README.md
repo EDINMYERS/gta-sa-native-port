@@ -7,7 +7,7 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 > `.iso` or a finished `.exe`: the `.exe` contains the game's own code and may not be passed on.
 
 **Contents:** [What you need](#1-what-you-need) · [Install](#2-install-step-by-step) · [Play](#3-play) · [Controls](#4-controls) · [Mods](#5-mods) ·
-[Settings](#6-settings) · [Update](#7-update-to-a-new-version) · [Another PC](#8-play-on-another-pc-of-yours) · [Problems](#9-problems-and-answers) · [Remove](#10-remove-it)
+[Settings](#6-settings) · [Update](#7-update-to-a-new-version) · [Another PC](#8-play-on-another-pc-of-yours) · [Problems](#9-problems-and-answers) · [Remove](#10-remove-it) · [How you can help](#how-you-can-help)
 
 ## Progress
 
@@ -17,7 +17,7 @@ Our own numbers, measured on our test PC. **100 % means that everything we test 
 Not in the picture: controllers. Every button of a PS4 pad answers, but nobody has played for long with one yet.
 Known faults and what changed last: [notes of 26 December](Documentation/changes_2026-12-26.md).
 
-**Did we get something wrong, or does it run differently for you?** [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues): what you did, what you saw, your processor and graphics card. Corrections are welcome. Please attach no game files.
+**Did we get something wrong, or does it run differently for you?** [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues): what you did, what you saw, your processor and graphics card. Corrections are welcome; here is [how you can help](#how-you-can-help). Please attach no game files.
 
 ## 1. What you need
 
@@ -130,6 +130,30 @@ Copy the folder `D:\GTASA` to the other PC and open `Play GTA San Andreas.cmd` i
 
 Delete the folder of the game. Your saves stay in `Documents\GTA San Andreas User Files\PS2`; delete that folder too if you do not want them any more.
 The build tools are listed in Windows under Settings, Apps, as "Visual Studio Build Tools 2022" and "Git".
+
+## How you can help
+
+We test on one PC. You do not have to be a programmer; every item here helps.
+
+**If you play**
+
+| What | Why |
+|---|---|
+| Run it on another PC and tell us the frame rate (F5) in the city, on the Strip at night and in CJ's house | We have only measured one processor and one AMD card. Wanted most: Intel, NVIDIA, laptops, 8 GB of memory |
+| Play missions to their end | All of them start; most have not been finished by us |
+| Play a long session with a PS4, PS5 or Xbox controller | Every button of a PS4 pad answers, but nobody has played for long |
+| Compare with a real PS2: colours, sounds, speed of cars and people | Differences are easy to miss when you see only one of them |
+| Follow the installation guide and tell us where you got stuck | A sentence that is not clear is a fault too |
+
+**If you write code**
+
+- Speed inside CJ's house and in other slow places (native versions of the 3D programs, branch `runtime`).
+- The installer on Windows in other languages, with little memory or a full drive.
+- Reading the code and telling us what is wrong. Small pull requests with one change each are the easiest to check: game and installer to the branch `project`, engine to the branch `runtime`.
+
+**How to report:** [open an issue](https://github.com/EDINMYERS/gta-sa-native-port/issues) with what you did, what you saw, your processor, graphics card and memory, and the newest file from `Logs`. Look through the file first: it can contain the name of your Windows user.
+
+**Please never send** game files, an `.iso`, a finished `.exe`, or code that is not your own.
 
 ## Status
 
