@@ -197,6 +197,12 @@ namespace ps2recomp
         bool jalrEntryFallback = true;
         // A piece of code that starts inside a real function which can be entered there is not generated a second time.
         bool foldNestedEntries = false;
+        // With foldNestedEntries: such pieces also have names that begin with this ("OVL_CREDITS_"), and each one inside exactly one
+        // real function becomes an entry of that function. Without it an overlay gets its longest function once for every piece.
+        std::string foldChunksNamed;
+        // Not one file for every function, but files of about this many KB of guest code (0 = one for each): written and compiled
+        // much faster. A file whose contents did not change is left as it is.
+        uint32_t batchGuestKb = 0;
         // Keep guest registers in C++ locals between labels and calls (FastFunctionEmitter): faster code, same results.
         bool registerCache = false;
         // With registerCache: store changed registers only on the way out of a branch, not in front of it. Not measured yet.

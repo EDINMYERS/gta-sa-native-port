@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <map>
 
@@ -90,6 +91,9 @@ namespace ps2recomp
         void collectCorrectnessCriticalFunctionStarts();
         bool generateFunctionHeader();
         bool generateStubHeader();
+        void addChunksAsEntries();
+        void writeBatches(const std::vector<const Function *> &functions, size_t workerCount,
+                          const std::function<std::string(CodeGenerator &, const Function &)> &generate);
         bool writeToFile(const std::string &path, const std::string &content);
         std::filesystem::path getOutputPath(const Function &function) const;
         static std::string clampFilenameLength(const std::string& baseName, const std::string& extension, std::size_t maxLength);

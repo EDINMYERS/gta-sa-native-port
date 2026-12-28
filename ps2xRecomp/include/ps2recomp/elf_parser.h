@@ -22,7 +22,11 @@ namespace ps2recomp
                 explicit ElfParser(const std::string &filePath);
                 ~ElfParser();
 
-                bool parse();
+                // mapFollows: loadGhidraFunctionMap comes next. It throws away every function the scan of the code found (a map
+                // entry always wins, and the others are removed), so this scan, 18 s for a large game, is left out until it is
+                // needed: scanFunctionStarts() if there is no usable map after all.
+                bool parse(bool mapFollows = false);
+                void scanFunctionStarts();
 
                 bool loadGhidraFunctionMap(const std::string &mapPath);
                 std::vector<Function> extractFunctions() const;
@@ -56,7 +60,7 @@ namespace ps2recomp
                 void loadSections();
                 void loadSymbols();
                 void loadRelocations();
-                void loadDebugFunctions();
+                void loadDebugFunctions(bool scan);
                 bool isExecutableSection(const ELFIO::section *section) const;
                 bool isDataSection(const ELFIO::section *section) const;
         };

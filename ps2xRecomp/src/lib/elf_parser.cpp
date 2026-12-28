@@ -2556,7 +2556,7 @@ namespace ps2recomp
 
     ElfParser::~ElfParser() = default;
 
-    bool ElfParser::parse()
+    bool ElfParser::parse(bool mapFollows)
     {
         if (!m_elf->load(m_filePath))
         {
@@ -2580,7 +2580,7 @@ namespace ps2recomp
         loadSections();
         loadSymbols();
         loadRelocations();
-        loadDebugFunctions();
+        loadDebugFunctions(!mapFollows);
 
         return true;
     }
@@ -2776,7 +2776,7 @@ namespace ps2recomp
         }
     }
 
-    void ElfParser::loadDebugFunctions()
+    void ElfParser::loadDebugFunctions(bool scan)
     {
         m_extraFunctions.clear();
         m_hasLoadedGhidraMap = false;
@@ -2850,6 +2850,14 @@ namespace ps2recomp
         }
 
         // DWARF in retail ELFs is often partial.
+        if (scan)
+        {
+            scanFunctionStarts();
+        }
+    }
+
+    void ElfParser::scanFunctionStarts()
+    {
         ScanFunctionStartsFallback(this, m_extraFunctions);
 
         std::sort(m_extraFunctions.begin(), m_extraFunctions.end(),

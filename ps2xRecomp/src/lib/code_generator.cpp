@@ -285,10 +285,17 @@ namespace ps2recomp
     }
 
     CodeGenerator::AnalysisResult CodeGenerator::collectInternalBranchTargets(
-        const Function &function, const std::vector<Instruction> &instructions, const std::vector<Function> *allFunctions)
+        const Function &function, const std::vector<Instruction> &instructions, const FunctionIndex *allFunctions)
     {
         ControlFlowAnalyzer analyzer(m_sections, m_configJumpTableTargetsByAddress, m_reporter, m_jalrEntryFallback);
         return analyzer.analyze(function, instructions, allFunctions);
+    }
+
+    CodeGenerator::AnalysisResult CodeGenerator::collectInternalBranchTargets(
+        const Function &function, const std::vector<Instruction> &instructions, const std::vector<Function> *allFunctions)
+    {
+        const FunctionIndex index(*allFunctions);
+        return collectInternalBranchTargets(function, instructions, &index);
     }
 
     std::string ps2recomp::CodeGenerator::generateFunction(

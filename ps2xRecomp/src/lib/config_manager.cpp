@@ -66,6 +66,8 @@ namespace ps2recomp
             config.patchCache = toml::find_or<bool>(general, "patch_cache", config.patchCache);
             config.jalrEntryFallback = toml::find_or<bool>(general, "jalr_entry_fallback", config.jalrEntryFallback);
             config.foldNestedEntries = toml::find_or<bool>(general, "fold_nested_entries", config.foldNestedEntries);
+            config.foldChunksNamed = toml::find_or<std::string>(general, "fold_chunks_named", config.foldChunksNamed);
+            config.batchGuestKb = static_cast<uint32_t>(std::clamp<int64_t>(toml::find_or<int64_t>(general, "batch_guest_kb", 0), 0, 4096));
             config.registerCache = toml::find_or<bool>(general, "register_cache", config.registerCache);
             config.sinkRegisterStores = toml::find_or<bool>(general, "sink_register_stores", config.sinkRegisterStores);
 
@@ -328,6 +330,8 @@ namespace ps2recomp
         general["patch_cache"] = config.patchCache;
         general["jalr_entry_fallback"] = config.jalrEntryFallback;
         general["fold_nested_entries"] = config.foldNestedEntries;
+        general["fold_chunks_named"] = config.foldChunksNamed;
+        general["batch_guest_kb"] = config.batchGuestKb;
         general["register_cache"] = config.registerCache;
         general["sink_register_stores"] = config.sinkRegisterStores;
         general["skip"] = config.skipFunctions;

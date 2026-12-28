@@ -1,4 +1,5 @@
 #include "ps2recomp/control_flow_analyzer.h"
+#include "ps2recomp/function_index.h"
 #include "ps2recomp/types.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/control_flow_utils.h"
@@ -69,7 +70,7 @@ namespace ps2recomp
     ControlFlowAnalysisResult ControlFlowAnalyzer::analyze(
         const Function &function,
         const std::vector<Instruction> &instructions,
-        const std::vector<Function> *allFunctions) const
+        const FunctionIndex *allFunctions) const
     {
         ControlFlowAnalysisResult result;
         std::unordered_set<uint32_t> instructionAddresses;
@@ -101,31 +102,9 @@ namespace ps2recomp
                 return nullptr;
             }
 
-            const Function *best = nullptr;
-            for (const auto &candidateFn : *allFunctions)
-            {
-                if (!candidateFn.isRecompiled || candidateFn.isStub || candidateFn.isSkipped)
-                {
-                    continue;
-                }
-
-                if (candidateFn.name.rfind("entry_", 0) == 0)
-                {
-                    continue;
-                }
-
-                if (address < candidateFn.start || address >= candidateFn.end)
-                {
-                    continue;
-                }
-
-                if (!best || candidateFn.start > best->start)
-                {
-                    best = &candidateFn;
-                }
-            }
-
-            return best;
+            return allFunctions->find(address, [](const Function &candidateFn)
+                                      { return candidateFn.isRecompiled && !candidateFn.isStub && !candidateFn.isSkipped &&
+                                               candidateFn.name.rfind("entry_", 0) != 0; });
         };
 
         auto queueExternalEntryTarget = [&](uint32_t target)

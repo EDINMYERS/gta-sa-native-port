@@ -9,6 +9,8 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <atomic>
+#include <iomanip>
 #include <stdexcept>
 #include <filesystem>
 #include <cctype>
@@ -85,11 +87,13 @@ namespace ps2recomp
         }
 
         // Pieces of code that Ghidra or the entry discovery made a function of their own.
-        bool isChunkName(const std::string &name)
+        // named: what their names begin with in this program besides that, for example "OVL_CREDITS_" (RecompilerConfig::foldChunksNamed).
+        bool isChunkName(const std::string &name, const std::string &named)
         {
+            const size_t at = !named.empty() && name.rfind(named, 0) == 0 ? named.size() : 0u;
             for (const char *prefix : {"entry_", "caseD_", "default_", "switchD_"})
             {
-                if (name.rfind(prefix, 0) == 0)
+                if (name.compare(at, std::char_traits<char>::length(prefix), prefix) == 0)
                     return true;
             }
             return false;
@@ -395,6 +399,7 @@ namespace ps2recomp
                     uint32_t containingEnd = 0;
                 };
 
+                const FunctionIndex index(functions); // the list grows at the end of each pass
                 std::vector<PendingEntry> pendingEntries;
                 std::vector<Function> newEntries;
                 std::unordered_set<uint32_t> pendingStarts;
@@ -454,7 +459,7 @@ namespace ps2recomp
                     if (codeGenerator)
                     {
                         analysisResult = codeGenerator->collectInternalBranchTargets(
-                            function, instructions, &functions);
+                            function, instructions, &index);
                     }
                     else
                     {
@@ -964,15 +969,16 @@ namespace ps2recomp
             m_reporter.progress("parsing ELF");
             m_elfParser = std::make_unique<ElfParser>(m_config.inputPath);
             m_elfParser->setReporter(&m_reporter);
-            if (!m_elfParser->parse())
+            const bool hasMap = !m_config.ghidraMapPath.empty();
+            if (!m_elfParser->parse(hasMap))
             {
                 m_reporter.error("elf", "Failed to parse ELF file: " + m_config.inputPath);
                 return false;
             }
 
-            if (!m_config.ghidraMapPath.empty())
+            if (hasMap && !m_elfParser->loadGhidraFunctionMap(m_config.ghidraMapPath))
             {
-                m_elfParser->loadGhidraFunctionMap(m_config.ghidraMapPath);
+                m_elfParser->scanFunctionStarts();
             }
 
             m_functions = m_elfParser->extractFunctions();
@@ -1278,6 +1284,98 @@ namespace ps2recomp
         }
     }
 
+    // foldChunksNamed: every piece that starts inside exactly one real function becomes an entry of that function, and so do the
+    // places inside it where the piece could be entered. The function table then has all addresses it had with the pieces.
+    // A piece that starts with the second half of a branch (its delay slot) cannot be an entry: there the function has no
+    // label. It stays a function, but only of this one instruction, and goes on in the function around it.
+    void PS2Recompiler::addChunksAsEntries()
+    {
+        struct Owner
+        {
+            const Function *function = nullptr;
+            std::unordered_set<uint32_t> labels; // addresses of its code that can have one
+            std::unordered_set<uint32_t> delaySlots; // the others
+        };
+        std::vector<Owner> owners;
+        for (const auto &function : m_functions)
+        {
+            const auto decoded = m_decodedFunctions.find(function.start);
+            if (!function.isRecompiled || function.isStub || function.isSkipped || isChunkName(function.name, m_config.foldChunksNamed) ||
+                decoded == m_decodedFunctions.end())
+                continue;
+            Owner owner{&function, {}, {}};
+            bool delaySlot = false;
+            for (const Instruction &inst : decoded->second)
+            {
+                if (inst.address > function.start && inst.address < function.end)
+                    (delaySlot ? owner.delaySlots : owner.labels).insert(inst.address);
+                delaySlot = inst.hasDelaySlot;
+            }
+            owners.push_back(std::move(owner));
+        }
+        const auto ownerOf = [&](uint32_t address) -> const Owner *
+        {
+            const Owner *found = nullptr;
+            for (const Owner &owner : owners)
+            {
+                if (address < owner.function->start || address >= owner.function->end)
+                    continue;
+                if (found != nullptr)
+                    return nullptr; // two real functions share this code
+                found = &owner;
+            }
+            return found;
+        };
+        size_t pieces = 0;
+        size_t slots = 0;
+        std::vector<std::pair<uint32_t, uint32_t>> added; // owner, address
+        for (auto &function : m_functions)
+        {
+            if (!function.isRecompiled || function.isStub || function.isSkipped || !isChunkName(function.name, m_config.foldChunksNamed))
+                continue;
+            const Owner *owner = ownerOf(function.start);
+            if (owner == nullptr)
+                continue;
+            const auto decoded = m_decodedFunctions.find(function.start);
+            if (owner->labels.contains(function.start))
+            {
+                added.emplace_back(owner->function->start, function.start);
+                ++pieces;
+            }
+            else if (owner->delaySlots.contains(function.start) && owner->labels.contains(function.start + 4u) && decoded != m_decodedFunctions.end() &&
+                     !decoded->second.empty() && decoded->second[0].address == function.start && !decoded->second[0].hasDelaySlot)
+            {
+                added.emplace_back(owner->function->start, function.start + 4u);
+                function.end = function.start + 4u;
+                decoded->second.resize(1);
+                ++slots;
+            }
+            else
+            {
+                continue;
+            }
+            const auto own = m_resumeEntryTargetsByOwner.find(function.start);
+            if (own == m_resumeEntryTargetsByOwner.end())
+                continue;
+            for (uint32_t target : own->second)
+            {
+                const Owner *targetOwner = ownerOf(target);
+                if (targetOwner != nullptr && targetOwner->labels.contains(target))
+                    added.emplace_back(targetOwner->function->start, target);
+            }
+            if (function.end == function.start + 4u)
+                m_resumeEntryTargetsByOwner.erase(own); // labels of the code that is cut off
+        }
+        for (const auto &[owner, target] : added)
+            m_resumeEntryTargetsByOwner[owner].push_back(target);
+        for (auto &[owner, targets] : m_resumeEntryTargetsByOwner)
+        {
+            std::sort(targets.begin(), targets.end());
+            targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        }
+        m_reporter.progress("made entries of " + std::to_string(pieces) + " piece(s) of code in the function around them, " + std::to_string(slots) + " cut to one instruction");
+    }
+
     void PS2Recompiler::generateOutput()
     {
         try
@@ -1322,10 +1420,14 @@ namespace ps2recomp
                 // A chunk inside exactly one real function that has a resume label there: the address then belongs to that
                 // function, and everything that names the chunk names the function (which starts at the label ctx->pc says).
                 std::unordered_map<uint32_t, const Function *> owners;
+                if (!m_config.foldChunksNamed.empty())
+                {
+                    addChunksAsEntries();
+                }
                 for (const auto &function : m_functions)
                 {
                     const auto targets = m_resumeEntryTargetsByOwner.find(function.start);
-                    if (!function.isRecompiled || function.isStub || function.isSkipped || isChunkName(function.name) ||
+                    if (!function.isRecompiled || function.isStub || function.isSkipped || isChunkName(function.name, m_config.foldChunksNamed) ||
                         targets == m_resumeEntryTargetsByOwner.end())
                         continue;
                     for (uint32_t target : targets->second)
@@ -1340,7 +1442,7 @@ namespace ps2recomp
                 size_t folded = 0;
                 for (auto &function : m_functions)
                 {
-                    if (!function.isRecompiled || function.isStub || function.isSkipped || !isChunkName(function.name))
+                    if (!function.isRecompiled || function.isStub || function.isSkipped || !isChunkName(function.name, m_config.foldChunksNamed))
                         continue;
                     const auto owner = owners.find(function.start);
                     if (owner == owners.end() || owner->second == nullptr)
@@ -1369,7 +1471,7 @@ namespace ps2recomp
                 std::vector<const Function *> real;
                 for (const auto &function : m_functions)
                 {
-                    if (function.isRecompiled && !function.isStub && !function.isSkipped && !isChunkName(function.name))
+                    if (function.isRecompiled && !function.isStub && !function.isSkipped && !isChunkName(function.name, m_config.foldChunksNamed))
                         real.push_back(&function);
                 }
                 std::sort(real.begin(), real.end(), [](const Function *a, const Function *b) { return a->start < b->start; });
@@ -1388,7 +1490,7 @@ namespace ps2recomp
                 for (const auto &function : m_functions)
                 {
                     const auto decoded = m_decodedFunctions.find(function.start);
-                    if (!function.isRecompiled || function.isStub || function.isSkipped || function.isFolded || !isChunkName(function.name) ||
+                    if (!function.isRecompiled || function.isStub || function.isSkipped || function.isFolded || !isChunkName(function.name, m_config.foldChunksNamed) ||
                         decoded == m_decodedFunctions.end())
                         continue;
                     std::vector<uint32_t> leaves;
@@ -1571,7 +1673,12 @@ namespace ps2recomp
                 }
             };
 
-            if (m_config.singleFileOutput)
+            if (m_config.batchGuestKb != 0u)
+            {
+                writeBatches(outputFunctions, outputWorkerCount, [&](CodeGenerator &generator, const Function &function)
+                             { return generateFunctionCode(generator, function, false); });
+            }
+            else if (m_config.singleFileOutput)
             {
                 fs::path outputPath = fs::path(m_config.outputPath) / "ps2_recompiled_functions.cpp";
                 std::ofstream combinedOutput(outputPath);
@@ -1803,9 +1910,16 @@ namespace ps2recomp
                     return GeneratedFile{outputPaths[outputIndex], generateFunctionCode(codeGenerator, *outputFunctions[outputIndex], true)};
                 };
 
-                auto writeGeneratedFile = [&](GeneratedFile generated)
+                for (const fs::path &outputPath : outputPaths)
                 {
-                    fs::create_directories(generated.outputPath.parent_path());
+                    if (outputPath.parent_path() != fs::path(m_config.outputPath))
+                    {
+                        fs::create_directories(outputPath.parent_path());
+                    }
+                }
+
+                auto writeGeneratedFile = [&](const GeneratedFile &generated)
+                {
                     if (!writeToFile(generated.outputPath.string(), generated.code))
                     {
                         throw std::runtime_error("Failed to write function output: " + generated.outputPath.string());
@@ -1825,7 +1939,7 @@ namespace ps2recomp
                     std::condition_variable workAvailable;
                     std::condition_variable resultAvailable;
                     std::queue<size_t> pendingWork;
-                    std::queue<GeneratedFile> readyFiles;
+                    size_t readyFiles = 0; // written, not counted yet
                     std::exception_ptr workerException;
                     bool stopWorkers = false;
                     size_t outstandingWork = 0;
@@ -1853,10 +1967,12 @@ namespace ps2recomp
 
                             try
                             {
-                                GeneratedFile generated = generateFile(generator, outputIndex);
+                                // Written here, not by one thread for all: a virus scanner takes several milliseconds for each
+                                // new file, and there are tens of thousands of them.
+                                writeGeneratedFile(generateFile(generator, outputIndex));
                                 {
                                     std::lock_guard<std::mutex> lock(outputMutex);
-                                    readyFiles.push(std::move(generated));
+                                    ++readyFiles;
                                     --outstandingWork;
                                 }
                                 resultAvailable.notify_one();
@@ -1926,7 +2042,7 @@ namespace ps2recomp
                         {
                             std::unique_lock<std::mutex> lock(outputMutex);
                             resultAvailable.wait(lock, [&]()
-                                                 { return workerException || !readyFiles.empty() || (outstandingWork == 0 && nextFunction >= outputFunctions.size()); });
+                                                 { return workerException || readyFiles != 0 || (outstandingWork == 0 && nextFunction >= outputFunctions.size()); });
 
                             if (workerException)
                             {
@@ -1935,17 +2051,15 @@ namespace ps2recomp
                                 std::rethrow_exception(workerException);
                             }
 
-                            if (readyFiles.empty())
+                            if (readyFiles == 0)
                             {
                                 break;
                             }
 
-                            GeneratedFile generated = std::move(readyFiles.front());
-                            readyFiles.pop();
+                            writtenCount += readyFiles;
+                            readyFiles = 0;
                             lock.unlock();
 
-                            writeGeneratedFile(std::move(generated));
-                            ++writtenCount;
                             scheduleAvailableWork();
                         }
 
@@ -2033,7 +2147,10 @@ namespace ps2recomp
             // ss << "} // namespace ps2recomp\n";
 
             fs::path headerPath = fs::path(m_config.outputPath) / "ps2_recompiled_stubs.h";
-            writeToFile(headerPath.string(), ss.str());
+            if (!writeToFile(headerPath.string(), ss.str()))
+            {
+                throw std::runtime_error("Failed to write stub header file: " + headerPath.string());
+            }
 
             {
                 std::ostringstream msg;
@@ -2077,7 +2194,10 @@ namespace ps2recomp
             ss << "\n#endif // PS2_RECOMPILED_FUNCTIONS_H\n";
 
             fs::path headerPath = fs::path(m_config.outputPath) / "ps2_recompiled_functions.h";
-            writeToFile(headerPath.string(), ss.str());
+            if (!writeToFile(headerPath.string(), ss.str()))
+            {
+                throw std::runtime_error("Failed to write function header file: " + headerPath.string());
+            }
 
             {
                 std::ostringstream msg;
@@ -2158,47 +2278,18 @@ namespace ps2recomp
             }
         }
 
+        const FunctionIndex index(m_functions);
         auto findContainingFunction = [&](uint32_t address) -> const Function *
         {
-            const Function *best = nullptr;
-            for (const auto &function : m_functions)
+            return index.find(address, [&](const Function &function)
             {
-                if (!function.isRecompiled || function.isStub || function.isSkipped)
-                {
-                    continue;
-                }
-
-                if (isEntryFunctionName(function.name))
-                {
-                    continue;
-                }
-
-                if (address < function.start || address >= function.end)
-                {
-                    continue;
-                }
-
-                auto decodedIt = m_decodedFunctions.find(function.start);
-                if (decodedIt == m_decodedFunctions.end())
-                {
-                    continue;
-                }
-
-                const auto &decoded = decodedIt->second;
-                const bool hasAddress = std::any_of(decoded.begin(), decoded.end(),
-                                                    [&](const Instruction &candidate)
-                                                    { return candidate.address == address; });
-                if (!hasAddress)
-                {
-                    continue;
-                }
-
-                if (!best || function.start > best->start)
-                {
-                    best = &function;
-                }
-            }
-            return best;
+                if (!function.isRecompiled || function.isStub || function.isSkipped || isEntryFunctionName(function.name))
+                    return false;
+                const auto decodedIt = m_decodedFunctions.find(function.start);
+                return decodedIt != m_decodedFunctions.end() &&
+                       std::any_of(decodedIt->second.begin(), decodedIt->second.end(),
+                                   [&](const Instruction &candidate) { return candidate.address == address; });
+            });
         };
 
         // Ghidra exports standalone code blocks (static initializers, thunks, ...) as entry_* labels. Only entry_*
@@ -2254,7 +2345,7 @@ namespace ps2recomp
 
             const auto &instructions = decodedIt->second;
             CodeGenerator::AnalysisResult analysisResult =
-                m_codeGenerator->collectInternalBranchTargets(function, instructions, &m_functions);
+                m_codeGenerator->collectInternalBranchTargets(function, instructions, &index);
 
             auto &ownerTargets = m_resumeEntryTargetsByOwner[function.start];
             ownerTargets.insert(ownerTargets.end(),
@@ -2535,8 +2626,110 @@ namespace ps2recomp
         }
     }
 
+    // batchGuestKb: the functions in the order of their addresses, some in each file. A file never reaches over a border of 64 KB of
+    // guest code, so that a new function changes only the files near it. The largest files are made first.
+    void PS2Recompiler::writeBatches(const std::vector<const Function *> &functions, size_t workerCount,
+                                     const std::function<std::string(CodeGenerator &, const Function &)> &generate)
+    {
+        struct Batch
+        {
+            std::vector<const Function *> functions;
+            size_t bytes = 0;
+        };
+        std::vector<const Function *> sorted(functions);
+        std::sort(sorted.begin(), sorted.end(), [](const Function *a, const Function *b) { return a->start < b->start; });
+        const size_t limit = static_cast<size_t>(m_config.batchGuestKb) * 1024u;
+        std::vector<Batch> batches;
+        uint32_t window = 0;
+        for (const Function *function : sorted)
+        {
+            const size_t bytes = function->end > function->start ? function->end - function->start : 0u;
+            if (batches.empty() || (function->start >> 16) != window || batches.back().bytes + bytes > limit)
+            {
+                batches.emplace_back();
+                window = function->start >> 16;
+            }
+            batches.back().functions.push_back(function);
+            batches.back().bytes += bytes;
+        }
+        std::sort(batches.begin(), batches.end(), [](const Batch &a, const Batch &b)
+                  { return a.bytes != b.bytes ? a.bytes > b.bytes : a.functions[0]->start < b.functions[0]->start; });
+
+        const auto fileName = [](const Batch &batch)
+        {
+            std::ostringstream name;
+            name << "batch_" << std::hex << std::setw(8) << std::setfill('0') << batch.functions[0]->start << ".cpp";
+            return name.str();
+        };
+        std::atomic<size_t> next{0};
+        std::mutex errorMutex;
+        std::exception_ptr error;
+        const auto work = [&]()
+        {
+            try
+            {
+                CodeGenerator generator(*m_codeGenerator);
+                for (size_t index = next++; index < batches.size(); index = next++)
+                {
+                    std::string text = "#include <stdexcept>\n#include \"ps2_runtime_macros.h\"\n#include \"ps2_runtime.h\"\n"
+                                       "#include <ps2_recompiled_functions.h>\n#include <ps2_recompiled_stubs.h>\n\n"
+                                       "#include \"ps2_syscalls.h\"\n#include \"ps2_stubs.h\"\n";
+                    if (m_config.registerCache)
+                        text += "#include \"ps2_runtime_fast.h\"\n";
+                    text += "\n#ifdef PS2_FUNCTION_LOG_TRACKER\n#include \"ps2_log.h\"\n#endif\n";
+                    for (const Function *function : batches[index].functions)
+                    {
+                        text += '\n';
+                        text += generate(generator, *function);
+                    }
+                    const std::string path = (fs::path(m_config.outputPath) / fileName(batches[index])).string();
+                    if (!writeToFile(path, text))
+                        throw std::runtime_error("Failed to write function output: " + path);
+                }
+            }
+            catch (...)
+            {
+                std::lock_guard<std::mutex> lock(errorMutex);
+                if (!error)
+                    error = std::current_exception();
+                next = batches.size();
+            }
+        };
+        std::vector<std::thread> workers;
+        for (size_t i = 1; i < std::min(workerCount, batches.size()); ++i)
+            workers.emplace_back(work);
+        work();
+        for (std::thread &worker : workers)
+            worker.join();
+        if (error)
+            std::rethrow_exception(error);
+
+        // Files of an earlier run that this one did not make: the build takes every one it finds.
+        std::unordered_set<std::string> made;
+        for (const Batch &batch : batches)
+            made.insert(fileName(batch));
+        for (const auto &file : fs::directory_iterator(m_config.outputPath))
+        {
+            const std::string name = file.path().filename().string();
+            if (name.rfind("batch_", 0) == 0 && !made.contains(name))
+                fs::remove(file.path());
+        }
+        m_reporter.progress("wrote " + std::to_string(functions.size()) + " functions in " + std::to_string(batches.size()) + " files to " + m_config.outputPath);
+    }
+
     bool PS2Recompiler::writeToFile(const std::string &path, const std::string &content)
     {
+        if (m_config.batchGuestKb != 0u)
+        {
+            // Unchanged: it keeps its date, and what was compiled from it stays valid.
+            if (std::ifstream old(path); old)
+            {
+                std::ostringstream text;
+                text << old.rdbuf();
+                if (text.str() == content)
+                    return true;
+            }
+        }
         std::ofstream file(path);
         if (!file)
         {
@@ -2546,6 +2739,14 @@ namespace ps2recomp
 
         file << content;
         file.close();
+        // A full disk shows here at the latest. Without this look a cut-off file counts as finished.
+        if (!file)
+        {
+            m_reporter.error("file", "Failed to write (is the disk full?): " + path);
+            std::error_code ignored;
+            fs::remove(path, ignored);
+            return false;
+        }
 
         return true;
     }

@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "ps2recomp/control_flow_analyzer.h"
+#include "ps2recomp/function_index.h"
 
 namespace ps2recomp
 {
@@ -61,7 +62,9 @@ namespace ps2recomp
 
         AnalysisResult collectInternalBranchTargets(const Function &function,
                                                   const std::vector<Instruction> &instructions,
-                                                  const std::vector<Function> *allFunctions = nullptr);
+                                                  const FunctionIndex *allFunctions = nullptr);
+        AnalysisResult collectInternalBranchTargets(const Function &function, const std::vector<Instruction> &instructions,
+                                                    const std::vector<Function> *allFunctions);
 
     public:
         std::unordered_map<uint32_t, Symbol> m_symbols;

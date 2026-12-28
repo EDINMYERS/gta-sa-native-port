@@ -12,6 +12,7 @@ namespace ps2recomp
     struct Instruction;
     struct Section;
     class RecompilerReporter;
+    class FunctionIndex;
 
     struct ControlFlowAnalysisResult
     {
@@ -34,7 +35,7 @@ namespace ps2recomp
 
         ControlFlowAnalysisResult analyze(const Function &function,
                                           const std::vector<Instruction> &instructions,
-                                          const std::vector<Function> *allFunctions = nullptr) const;
+                                          const FunctionIndex *allFunctions = nullptr) const;
 
     private:
         const std::vector<Section> &m_sections;
