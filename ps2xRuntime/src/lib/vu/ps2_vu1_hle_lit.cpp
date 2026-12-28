@@ -14,7 +14,9 @@
 //           get the ADC bit by a second offset, 2048.5 more in w), XGKICK, E-bit at 0x3958.
 //
 // Implemented natively: whole runs (MSCAL at 0 or MSCNT at 0x3968) on the path 0x1150 with no blend, one ambient light first and
-// then 3 to 6 directional ones, whose numbers the wide loops are exact for. Everything else is declined before anything is
+// then 3 to 6 directional ones, whose numbers the wide loops are exact for. The same on the clipper path 0x1ff8 (strips, no back
+// faces), also with an empty light list, as in the motel rooms and restaurants: a run with nothing on the screen (4 of 5 there) or
+// nothing to cut is done here, else the engine takes over at 0x21e0 and cuts. Everything else is declined before anything is
 // modified, and counted by reason (litRwCounts).
 //
 // Every register, the flags and Q end as on the VU, also what the loops leave of the vertices behind the batch: the next program may
@@ -23,6 +25,7 @@
 #include "ps2_vu1_hle_bulk.h"
 
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +42,9 @@ namespace hle
         enum Why : uint32_t
         {
             kNative,  // done here
+            kInside,  // done here, a run on the clipper path 0x1ff8 with nothing to cut
+            kOutside, // done here, the same with nothing to see
+            kCut,     // lit and turned here, cut and projected by the engine
             kClip,    // the engine: a clipper path
             kPath,    // another path of the last stage, or not entered as expected
             kBlend,   // blend of two key frames (1020.w)
@@ -54,7 +60,7 @@ namespace hle
             return Result::Decline;
         }
 
-        constexpr int32_t kOutLow = 0x228, kOutHigh = 0x2FC, kPathProject = 0x22A, kResume = 0x33;
+        constexpr int32_t kOutLow = 0x228, kOutHigh = 0x2FC, kPathProject = 0x22A, kPathClip = 0x3FF, kResume = 0x33;
         constexpr int32_t kLightList = 980, kConstants = 976;
 
         // One FMAC with its flags: the sticky ones add up over the run, the last one's stay as they are.
@@ -79,7 +85,7 @@ namespace hle
         };
 
         // 0x0000 - 0x0190 for the path 0x1150 (1023.x: bits 1 and 2 clear, bit 0 set). The vi it leaves are all set again.
-        void init(Ctx &ctx, Fmacs &f)
+        void init(Ctx &ctx, Fmacs &f, int32_t path)
         {
             VU1State &s = ctx.s;
             const V vf00 = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f), half = _mm_set1_ps(0.5f);
@@ -99,7 +105,7 @@ namespace hle
             st(s.vf[2], blend(vf02, f.add(vf02, ctx.load(1017), 0x3u), 0x3u));
             s.vi[13] = kOutLow;
             s.vi[14] = kOutHigh;
-            ctx.isw(1023, kPathProject, 0x2u);
+            ctx.isw(1023, path, 0x2u);
         }
 
         // 0x0258 - 0x0328: colour and normal of every slot of the blocks to float, normal / 128. Integers: always exact.
@@ -127,7 +133,7 @@ namespace hle
         // What the light stages leave in registers nothing writes before the end of the run.
         struct LightRest
         {
-            V vf22;
+            V vf10, vf11, vf12, vf13, vf14, vf17, vf18, vf21, vf22, vf23;
             float vf15w, vf16w, vf19w, vf20w, vf23z, vf24z;
         };
 
@@ -197,14 +203,55 @@ namespace hle
                 f.madd(vf11, one, acc, 0x7u);
             }
             const V k1019 = ctx.load(1019), k255 = _mm_set1_ps(255.0f);
+            rest.vf10 = vf10;
+            rest.vf11 = vf11;
+            rest.vf12 = ctx.load(vi11 + 2);
+            rest.vf13 = ctx.load(vi11 + 6);
+            rest.vf14 = ctx.load(vi11 + 10);
+            rest.vf17 = vmin(rest.vf13, k255);
+            rest.vf18 = vmin(rest.vf14, k255);
+            rest.vf21 = ctx.load(vi11 - 10);
             rest.vf22 = ctx.load(vi11 - 6);
+            rest.vf23 = ctx.load(vi11 - 2);
             rest.vf23z = lane(ctx.load(vi11 - 2), 2);
             rest.vf15w = lane(ctx.load(vi11 + 14), 3);
             rest.vf16w = lane(vmin(ctx.load(vi11 + 2), k255), 3);
             rest.vf19w = lane(vmin(ctx.load(vi11 + 14), k255), 3);
             rest.vf20w = lane(k1019, 3);
             s.vi[2] = vi02;
-            return bulk::light(ctx, top, verts, bulk::Light::Clamp, k1019);
+            if (!bulk::light(ctx, top, verts, bulk::Light::Clamp, k1019))
+                return false;
+            // 0x0510 stands behind the branch at 0x0508 and runs too
+            f.mul(ctx.load(vi02), bc(k1020, 0), 0x7u);
+            rest.vf12 = blend(rest.vf12, ctx.load(top + 2), 0x7u);
+            return true;
+        }
+
+        // 0x01f8 - 0x0220, 0x0c30 - 0x0cc0: a list that ends at once (type 0 at 980). Colour * 1019, normals stay as they are.
+        void unlit(Ctx &ctx, Fmacs &f, int32_t top, int32_t vi11, LightRest &rest)
+        {
+            const VU1State &s = ctx.s;
+            const V vf00 = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f), blended = bc(ctx.load(1020), 3), k1019 = ctx.load(1019);
+            const auto toFloat = [](V v) { return _mm_cvtepi32_ps(_mm_castps_si128(v)); };
+            f.add(vf00, f.zero, 0x8u);
+            f.add(blended, f.zero, 0x8u);
+            f.sub(vf00, blended, 0x8u);
+            ctx.willWrite(top, vi11 - top);
+            for (int32_t at = top + 2; at < vi11; at += 4)
+                ctx.store(at, f.mul(toFloat(ctx.load(at)), k1019, 0xFu), 0xFu);
+            f.mul(toFloat(ctx.load(vi11 + 2)), k1019, 0xFu); // 0x0cd0, behind the branch
+            rest.vf10 = ld(s.vf[10]);
+            rest.vf11 = ld(s.vf[11]);
+            rest.vf12 = ld(s.vf[12]);
+            rest.vf13 = ld(s.vf[13]);
+            rest.vf14 = ld(s.vf[14]);
+            rest.vf21 = ctx.load(vi11 + 6);
+            rest.vf22 = ctx.load(vi11 + 10);
+            rest.vf23 = ctx.load(vi11 + 14);
+            rest.vf17 = toFloat(rest.vf21);
+            rest.vf18 = toFloat(rest.vf22);
+            rest.vf19w = lane(toFloat(rest.vf23), 3);
+            rest.vf20w = lane(ctx.load(vi11 + 2), 3);
         }
 
         // ---- 0x1150 - 0x13f8 ----------------------------------------------------------------------------------------
@@ -508,6 +555,269 @@ namespace hle
             s.pc = 0x3968u;
             return ctx.kick(tag);
         }
+        // ---- 0x1ff8 - 0x2318: the path for strips that may reach over the edge of the screen ------------------------
+
+        VU_INLINE uint32_t clipBits(V v, float w)
+        {
+            const uint32_t wb = std::bit_cast<uint32_t>(w);
+            const __m128i limit = _mm_set1_epi32((wb & 0x7F800000u) != 0u ? static_cast<int32_t>(wb & 0x7FFFFFFFu) : 0x007FFFFF);
+            const __m128i a = _mm_castps_si128(v);
+            const uint32_t over = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(a, limit))));
+            const uint32_t under = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(_mm_xor_si128(a, _mm_set1_epi32(INT32_MIN)), limit))));
+            const auto spread = [](uint32_t m) { return (m & 1u) | ((m & 2u) << 1) | ((m & 4u) << 2); };
+            return spread(over) | (spread(under) << 1);
+        }
+
+        // Turns every vertex in place, notes in uv.w which triangles face away and gathers the clip flags of all. All outside one
+        // plane: the run ends. All inside: projected here. Else the engine goes on at 0x21e0 and cuts triangle by triangle.
+        Result clipPath(Ctx &ctx, Fmacs &f, int32_t top, int32_t itop, const LightRest &rest)
+        {
+            VU1State &s = ctx.s;
+            const V vf00 = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f), one = _mm_set1_ps(1.0f), zero = f.zero;
+            const V vf31 = ld(s.vf[31]), k1021 = ctx.load(1021), k1022 = ctx.load(1022), k1014 = ctx.load(1014);
+            const int32_t vi10 = top + 4 * itop, vi11 = top + ((4 * itop + 4) & 0x7FF8);
+            const int32_t vi13 = static_cast<uint16_t>(s.vi[13]), vi14 = static_cast<uint16_t>(s.vi[14]);
+            const V vf24 = blend(f.add(vf31, zero, 0xBu), f.add(vf00, bc(vf31, 3), 0x4u), 0x4u);
+            V vf25 = f.mul(vf00, one, 0x8u);
+            V turn[3];
+            for (int32_t i = 0; i < 3; ++i)
+            {
+                const V v = ld(s.vf[28 + i]);
+                turn[i] = blend(v, f.add(vf00, bc(v, 3), 0x4u), 0x4u);
+            }
+            const V vf27 = blend(k1022, bc(k1022, 1), 0x1u);
+            vf25 = blend(blend(vf25, bc(k1021, 1), 0x1u), f.add(vf00, vf27, 0x6u), 0x6u);
+            const V vf26 = blend(k1021, f.add(vf00, bc(k1021, 1), 0x1u), 0x1u);
+            const V vf01 = blend(ld(s.vf[1]), ctx.load(1018), 0xEu);
+            const V vf23 = blend(rest.vf23, k1014, 0xCu);
+            ctx.willWrite(vi13, 1);
+            ctx.willWrite(vi14, 1 + 3 * itop);
+            ctx.store(vi13, vf01, 0xEu);
+            ctx.store(vi14, vf01, 0xEu);
+
+            V acc = zero;
+            const auto turned = [&](V p)
+            {
+                acc = f.mul(vf24, one, 0xFu);
+                acc = f.madd(turn[0], bc(p, 0), acc, 0xFu);
+                acc = f.madd(turn[1], bc(p, 1), acc, 0xFu);
+                return f.madd(turn[2], bc(p, 2), acc, 0xFu);
+            };
+            const auto forClip = [&](V p)
+            {
+                acc = blend(acc, f.add(vf00, vf26, 0x4u), 0x4u);
+                const V z = f.madd(vf25, bc(p, 3), acc, 0x4u);
+                return blend(f.mul(p, vf25, 0xBu), z, 0x4u);
+            };
+            uint32_t clip = s.clip, all = 0x3Fu, any = 0u;
+            const auto test = [&](V v)
+            {
+                const uint32_t bits = clipBits(v, lane(v, 3));
+                clip = ((clip << 6) | bits) & 0xFFFFFFu;
+                all &= bits;
+                any |= bits;
+            };
+            ctx.isw(top + 1, 0, 0x8u);
+            ctx.isw(top + 5, 0, 0x8u);
+            V vf03 = turned(ctx.load(top)), vf04 = turned(ctx.load(top + 4));
+            ctx.store(top, vf03, 0xFu);
+            ctx.store(top + 4, vf04, 0xFu);
+            V vf15 = forClip(vf03), vf16 = forClip(vf04);
+            const V vf22 = blend(rest.vf22, f.add(vf00, one, 0x7u), 0x7u);
+            test(vf15);
+            test(vf16);
+            V pos7 = ctx.load(top + 8), pos8 = ctx.load(top + 12);
+            V vf05 = turned(pos7), vf06 = turned(pos8);
+            V normal = zero, vf19 = zero, vf20 = zero; // the normal of the last two vertices with the next one
+            const auto cross = [&]()
+            {
+                const V a = f.op<AR_OPMULA>(vf05, vf04, zero, 0x7u);
+                normal = f.op<AR_OPMSUB>(vf04, vf05, a, 0x7u);
+                acc = blend(acc, a, 0x7u);
+            };
+            const auto away = [&](V &p, V corner) // the sign flag of normal . corner
+            {
+                p = f.mul(normal, corner, 0x7u);
+                const V sum = f.add(p, bc(p, 0), 0x4u);
+                p = blend(p, f.madd(one, bc(p, 1), sum, 0x4u), 0x4u);
+                return static_cast<int32_t>(f.last.mac & 0x20u);
+            };
+            cross();
+            vf15 = forClip(vf05);
+            const int32_t vi07 = ((ctx.ilw(1023, 2) + 0x7FE0) | 0x7FE0) & 0xFFFF;
+            int32_t flag = 0;
+            for (int32_t at = top + 8;; at += 8)
+            {
+                ctx.store(at, vf05, 0xFu);
+                ctx.store(at + 4, vf06, 0xFu);
+                vf16 = forClip(vf06);
+                const int32_t even = away(vf19, vf03), odd = away(vf20, vf06);
+                test(vf15);
+                test(vf16);
+                ctx.isw(at + 1, (vi07 + even) & 0x8000, 0x8u);
+                flag = (vi07 + odd + 0x8000) & 0x8000;
+                vf03 = vf05;
+                vf04 = vf06;
+                pos7 = ctx.load(at + 8);
+                pos8 = ctx.load(at + 12);
+                vf05 = turned(pos7);
+                vf06 = turned(pos8);
+                cross();
+                vf15 = forClip(vf05);
+                ctx.isw(at + 5, flag, 0x8u);
+                if (at + 8 == vi11)
+                    break;
+            }
+
+            const auto keepW = [](V old, V now) { return blend(old, now, 0x7u); };
+            st(s.vf[1], vf01);
+            st(s.vf[3], vf03);
+            st(s.vf[4], vf04);
+            st(s.vf[5], vf05);
+            st(s.vf[6], vf06);
+            st(s.vf[7], keepW(ld(s.vf[7]), pos7));
+            st(s.vf[8], keepW(ctx.load(976), pos8));
+            st(s.vf[9], ctx.load(977));
+            st(s.vf[10], rest.vf10);
+            st(s.vf[11], rest.vf11);
+            st(s.vf[12], rest.vf12);
+            st(s.vf[13], rest.vf13);
+            st(s.vf[14], rest.vf14);
+            st(s.vf[15], vf15);
+            st(s.vf[16], vf16);
+            st(s.vf[17], rest.vf17);
+            st(s.vf[18], rest.vf18);
+            st(s.vf[19], keepW(_mm_set1_ps(rest.vf19w), vf19));
+            st(s.vf[20], keepW(_mm_set1_ps(rest.vf20w), vf20));
+            st(s.vf[21], keepW(rest.vf21, normal));
+            st(s.vf[22], vf22);
+            st(s.vf[23], vf23);
+            st(s.vf[24], vf24);
+            st(s.vf[25], vf25);
+            st(s.vf[26], vf26);
+            st(s.vf[27], vf27);
+            for (int32_t i = 0; i < 3; ++i)
+                st(s.vf[28 + i], turn[i]);
+            s.i = 255.0f;
+            s.clip = clip;
+            s.vi[1] = flag == 0 ? 0 : -32768;
+            s.vi[2] = static_cast<int32_t>(all);
+            s.vi[3] = static_cast<int32_t>(any);
+            s.vi[4] = vi11;
+            s.vi[5] = 0x20;
+            s.vi[6] = 0x3F;
+            s.vi[7] = vi16(vi07);
+            s.vi[8] = -32768;
+            s.vi[9] = itop;
+            s.vi[10] = vi10;
+            s.vi[11] = vi11;
+            s.vi[12] = kPathClip;
+            const auto flags = [&](uint32_t divided, uint32_t di)
+            {
+                s.mac = f.last.mac;
+                s.status = (s.status & 0xFC0u) | ((f.sticky | divided) << 6) | f.last.status | di;
+            };
+            st(s.acc, acc);
+            ctx.cycles += 40u + 22u * static_cast<uint32_t>((vi11 - top) / 8);
+            if (all == 0u && (any != 0u || vi14 + 1 + 3 * itop > kConstants))
+            {
+                flags(0u, s.status & 0x30u);
+                s.pc = 0x21E0u;
+                g_why[kCut].fetch_add(1u, std::memory_order_relaxed);
+                return Result::Continue;
+            }
+            for (int32_t i = 0; i < 3; ++i)
+                st(s.vf[28 + i], blend(turn[i], f.sub(turn[i], turn[i], 0x4u), 0x4u));
+            s.vi[6] = top;
+            s.vi[15] = kResume;
+            s.pc = 0x3968u;
+            if (all != 0u)
+            {
+                flags(0u, s.status & 0x30u);
+                g_why[kOutside].fetch_add(1u, std::memory_order_relaxed);
+                return Result::Done;
+            }
+
+            // 0x2200 - 0x2318: nothing to cut. Two vertices take turns with the registers: 03 07 11 05 15 17 09 13 and 04 08 12 06 16 18 10 14.
+            const V vf02 = ld(s.vf[2]), k255 = _mm_set1_ps(255.0f), num = bc(vf23, 2);
+            struct Set
+            {
+                V pos, uv, colour, fog, adc, screen, st, rgba;
+            } r[2] = {{vf03, ld(s.vf[7]), ld(s.vf[11]), vf05, vf15, ld(s.vf[17]), ld(s.vf[9]), ld(s.vf[13])},
+                      {vf04, ld(s.vf[8]), ld(s.vf[12]), vf06, vf16, ld(s.vf[18]), ld(s.vf[10]), ld(s.vf[14])}};
+            acc = f.add(vf02, zero, 0xFu);
+            acc = blend(acc, f.msub(vf23, num, acc, 0x8u), 0x8u);
+            uint32_t divided = 0u, di = 0u;
+            const auto fetch = [&](Set &v, int32_t at)
+            {
+                v.pos = blend(v.pos, ctx.load(at), 0xBu);
+                v.uv = blend(v.uv, ctx.load(at + 1), 0xBu);
+                v.colour = ctx.load(at + 2);
+            };
+            const auto fog = [&](Set &v) { v.fog = blend(v.fog, vmax(f.madd(v.pos, num, acc, 0x8u), vf02), 0x8u); };
+            const auto adc = [&](Set &v) { v.adc = blend(v.adc, _mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(v.uv)), _mm_set1_ps(1.0f / 16.0f)), 0x8u); };
+            const auto screen = [&](Set &v)
+            {
+                s.q = vdiv(1.0f, lane(v.pos, 3), &di);
+                divided |= di;
+                const V q = _mm_set1_ps(s.q);
+                v.screen = blend(blend(v.screen, vmin(v.fog, k255), 0x8u), f.madd(v.pos, q, acc, 0x7u), 0x7u);
+                v.st = blend(v.st, f.mul(v.uv, q, 0x7u), 0x7u);
+            };
+            fetch(r[0], top);
+            fetch(r[1], top + 4);
+            fog(r[0]);
+            r[0].pos = blend(r[0].pos, f.add(vf00, vf31, 0x4u), 0x4u);
+            r[0].uv = blend(r[0].uv, f.add(vf00, one, 0x4u), 0x4u);
+            r[1].pos = blend(r[1].pos, f.add(vf00, vf31, 0x4u), 0x4u);
+            r[1].uv = blend(r[1].uv, f.add(vf00, one, 0x4u), 0x4u);
+            ctx.isw(vi14, 0x8000 | itop, 0x1u);
+            adc(r[0]);
+            fog(r[1]);
+            screen(r[0]);
+            int32_t out = vi14 + 1;
+            FmacFlags end{};
+            for (int32_t i = 0; i < itop; ++i)
+            {
+                // `v` goes out, `w` behind it is projected, and `v` takes the vertex after that
+                Set &v = r[i & 1], &w = r[1 - (i & 1)];
+                v.screen = blend(v.screen, f.add(v.screen, v.adc, 0x8u), 0x8u);
+                const Set done = v;
+                fetch(v, top + 4 * i + 8);
+                v.rgba = ftoi(done.colour, 0);
+                adc(w);
+                v.screen = ftoi(done.screen, 4);
+                ctx.store(out, done.st, 0xFu);
+                const V fogNext = f.madd(v.pos, num, acc, 0x8u);
+                ctx.store(out + 1, v.rgba, 0xFu);
+                screen(w);
+                end = f.last;
+                ctx.store(out + 2, v.screen, 0xFu);
+                v.fog = blend(v.fog, i == itop - 1 ? fogNext : vmax(fogNext, vf02), 0x8u);
+                out += 3;
+            }
+            for (int32_t i = 0; i < 2; ++i)
+            {
+                st(s.vf[3 + i], r[i].pos);
+                st(s.vf[7 + i], r[i].uv);
+                st(s.vf[11 + i], r[i].colour);
+                st(s.vf[5 + i], r[i].fog);
+                st(s.vf[15 + i], r[i].adc);
+                st(s.vf[17 + i], r[i].screen);
+                st(s.vf[9 + i], r[i].st);
+                st(s.vf[13 + i], r[i].rgba);
+            }
+            st(s.acc, acc);
+            f.last = end;
+            flags(divided, di);
+            s.vi[6] = vi10;
+            s.vi[7] = vi16(out);
+            s.vi[13] = vi14;
+            s.vi[14] = vi13;
+            ctx.cycles += 20u + 9u * static_cast<uint32_t>(itop);
+            g_why[kInside].fetch_add(1u, std::memory_order_relaxed);
+            return ctx.kick(vi14) ? Result::Done : Result::Rollback;
+        }
     }
 
     // PS2X_VU1_HLE_LITRW=0: on the engine.
@@ -519,15 +829,17 @@ namespace hle
             return Result::Decline;
         VU1State &s = ctx.s;
         const bool start = entryPc == 0u;
+        bool clips = false; // the path 0x1ff8
         // Second try, or the wide loops are switched off: there is no other version of them here.
         if (!ctx.bulk)
             return toEngine(kNumbers);
         if (start)
         {
             const int32_t flags = ctx.ilw(1023, 0);
-            if (flags & 2)
+            clips = (flags & 14) == 10;
+            if ((flags & 2) && !clips)
                 return toEngine(kClip);
-            if ((flags & 5) != 1)
+            if (!clips && (flags & 5) != 1)
                 return toEngine(kPath);
         }
         else
@@ -535,15 +847,17 @@ namespace hle
             if (static_cast<uint16_t>(s.vi[15]) != kResume)
                 return toEngine(kPath);
             const int32_t path = ctx.ilw(1023, 1);
-            if (path == 0x2C6 || path == 0x34B || path == 0x311 || path == 0x3B3 || path == 0x3FF || path == 0x59E)
+            if (path == 0x2C6 || path == 0x34B || path == 0x311 || path == 0x3B3 || path == 0x59E)
                 return toEngine(kClip);
-            if (path != kPathProject)
+            clips = path == kPathClip;
+            if (!clips && path != kPathProject)
                 return toEngine(kPath);
         }
         if ((bulk::bitsOf(ctx.load(1020), 3) & 0x7F800000u) != 0u)
             return toEngine(kBlend);
         const int32_t directional = directionalLights(ctx);
-        if (directional == 0)
+        const bool dark = clips && ctx.ilw(kLightList, 3) == 0; // no list: the colours stay
+        if (directional == 0 && !dark)
             return toEngine(kLights);
         const int32_t top = static_cast<int32_t>(s.top & 0x3FFu), itop = static_cast<int32_t>(s.itop & 0x3FFu);
         const int32_t vi10 = top + 4 * itop, vi11 = top + ((4 * itop + 12) & 0x7FF0);
@@ -552,19 +866,31 @@ namespace hle
         // there (68 vertices in the second buffer, the most the game sends) has been written that far long before: the same words
         // are read here, behind the loop. 976 and up are constants.
         const bool apart = tag >= vi10 + 9 || tagEnd <= top || (tag >= vi10 && itop >= 12);
-        if (itop < 3 || vi11 > kConstants || tagEnd > kConstants || !apart)
+        if (itop < 3 || vi11 > kConstants || (!clips && (tagEnd > kConstants || !apart)))
             return toEngine(kSize);
 
         Fmacs f;
         if (start)
-            init(ctx, f);
+            init(ctx, f, clips ? kPathClip : kPathProject);
         LightRest rest;
-        if (!lights(ctx, f, top, vi11, directional, rest) || !project(ctx, f, top, itop, rest))
+        const uint32_t blocks = static_cast<uint32_t>(vi11 - top) / 16u;
+        if (dark)
+        {
+            unlit(ctx, f, top, vi11, rest);
+            ctx.cycles += (start ? 50u : 2u) + 40u + 10u * blocks;
+            return clipPath(ctx, f, top, itop, rest);
+        }
+        const bool lit = lights(ctx, f, top, vi11, directional, rest);
+        if (lit && clips)
+        {
+            ctx.cycles += (start ? 50u : 2u) + 130u + 37u * blocks + static_cast<uint32_t>(directional) * (24u + 22u * blocks);
+            return clipPath(ctx, f, top, itop, rest);
+        }
+        if (!lit || !project(ctx, f, top, itop, rest))
         {
             ctx.bulkFailed = true;
             return Result::Rollback;
         }
-        const uint32_t blocks = static_cast<uint32_t>(vi11 - top) / 16u;
         ctx.cycles += (start ? 50u : 2u) + 130u + 37u * blocks + static_cast<uint32_t>(directional) * (24u + 22u * blocks) + 16u * static_cast<uint32_t>(itop);
         g_why[kNative].fetch_add(1u, std::memory_order_relaxed);
         return Result::Done;
@@ -575,8 +901,9 @@ namespace hle
         uint64_t n[kWhys], all = 0;
         for (uint32_t i = 0; i < kWhys; ++i)
             all += n[i] = g_why[i].load(std::memory_order_relaxed);
-        std::snprintf(text, size, "native=%llu engine: clip=%llu path=%llu blend=%llu lights=%llu size=%llu numbers=%llu",
-                      static_cast<unsigned long long>(n[kNative]), static_cast<unsigned long long>(n[kClip]), static_cast<unsigned long long>(n[kPath]),
+        std::snprintf(text, size, "native=%llu inside=%llu outside=%llu cut=%llu engine: clip=%llu path=%llu blend=%llu lights=%llu size=%llu numbers=%llu",
+                      static_cast<unsigned long long>(n[kNative]), static_cast<unsigned long long>(n[kInside]), static_cast<unsigned long long>(n[kOutside]),
+                      static_cast<unsigned long long>(n[kCut]), static_cast<unsigned long long>(n[kClip]), static_cast<unsigned long long>(n[kPath]),
                       static_cast<unsigned long long>(n[kBlend]), static_cast<unsigned long long>(n[kLights]), static_cast<unsigned long long>(n[kSize]),
                       static_cast<unsigned long long>(n[kNumbers]));
         return all != 0u;
