@@ -3,7 +3,7 @@
 All of them are written for this port. They were inspired by PC mods shown in videos, but no file and no code of any PC mod is in here: those change the PC program
 and cannot run in this version. Every mod has a key and a button on a PS4 controller (hold the **PS button** and press the button in the table). The keys are tested; nobody has tried the controller buttons yet.
 
-State: 27 December 2026.
+State: 28 December 2026.
 
 ## In this version
 
@@ -11,6 +11,7 @@ State: 27 December 2026.
 
 | Mod | What it does | Keyboard | Controller |
 |---|---|---|---|
+| **Mod menu** | Switches every mod on or off while you play, or all of them at once for the game as it was | Insert, on foot | PS + Cross |
 | Fuel | Every car and motorcycle has a tank and a gauge beside the radar. Empty means the engine stops. Stand still at a gas station to fill up, or buy a fuel can | by itself; can: F7 in the vehicle, or F9 | PS + D-pad right / up |
 | Turn signals | Left, right, both together are the hazard lights | `,` and `.` | PS + L1 / R1 |
 | High beams | Stronger headlights | B | PS + Square |
@@ -42,6 +43,7 @@ State: 27 December 2026.
 | Livelier streets | People talk, call and fight; stop a robbery for a reward | by itself | by itself |
 | Low health | CJ rests his hands on his hips when he is badly hurt | by itself | by itself |
 | Two players | A second player on a controller | F4 | - |
+| FPS counter | The frame rate in the top left corner | F5, or the mod menu | the mod menu |
 
 **Repaired on 27 December:** the weapons on CJ's body and the marks of the mods on the map were written into the saves. Now they stay out. Copies and marks in an older save go away when you load it, and the next save is without them.
 
@@ -66,9 +68,13 @@ Still to be confirmed in play: the controller buttons of the mods, a won bet, dr
 
 ## Switch mods off
 
-**All of them:** open `Play GTA San Andreas.cmd`, press **Settings** and take the tick at **Extras on** away. It counts from the next start.
+**In the game:** press **Insert** (controller: PS + Cross) while CJ stands on foot. Up and down choose a row, Enter (Cross) switches it, Insert closes the list.
+The first row, **ALL MODS**, switches everything off at once: then the game plays like the PS2 original. The menu itself stays, so you can switch them on again.
+The choice is kept for the next start, in `gta_sa_mods.txt` beside your saves. The menu does not open in a vehicle, in a house of somebody else, during a robbery or during the pizza job.
 
-**One of them:** open PowerShell in the game's folder, set the switch, start the game from the same window and press **Play**, for example:
+**All of them, with the menu:** open `Play GTA San Andreas.cmd`, press **Settings** and take the tick at **Extras on** away. It counts from the next start.
+
+**For one start only:** open PowerShell in the game's folder, set the switch, start the game from the same window and press **Play**, for example:
 
 ```powershell
 $env:PS2X_GTA_MODS_FUEL = '0'
@@ -77,7 +83,7 @@ $env:PS2X_GTA_MODS_FUEL = '0'
 
 | Switch | Turns off |
 |---|---|
-| `PS2X_GTA_MODS=0` | everything on this page except two players and the clouds |
+| `PS2X_GTA_MODS=0` | everything on this page and the mod menu, except two players, the clouds and the FPS counter |
 | `PS2X_GTA_MODS_FUEL`, `_SIGNALS`, `_HELMET`, `_BOOM`, `_BETS`, `_HOUSES`, `_HANDLING` `=0` | the mod of that name |
 | `PS2X_GTA_CLOUDS=0` | the clouds in the cities |
 | `PS2X_GTA_MODS_WEAPONS`, `_PEOPLE`, `_EVENTS`, `_JAIL`, `_SAVE` `=0` | weapons on the body, talks and fights, robberies, the cell, the save page after sleeping |

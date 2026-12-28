@@ -79,6 +79,7 @@ Keyboard, mouse and controller work at the same time; you can switch at any mome
 | First person | F10 | D-pad left |
 | Turn signals, high beams | `,` `.` and B | L1, R1 and Square |
 | Look and snow (off at the start) | F8 | Triangle |
+| **Mod menu: every mod on or off** | Insert | Cross |
 
 The keys are tested. The controller buttons of the mods are built, but nobody has tried them yet. An Xbox controller has no button for them: Windows keeps its guide button for itself.
 

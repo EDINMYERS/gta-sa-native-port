@@ -89,6 +89,16 @@ namespace detail
         return on;
     }
 
+    // ---- the mod menu (Insert): every mod on or off, kept beside the settings of the port ----
+    enum Mod { kModAll, kModWeapons, kModShop, kModSleep, kModPhone, kModFuel, kModSignals, kModHelmet, kModView, kModHouses, kModBets, kModPeople, kModJail, kModTired, kModBoom, kModClouds, kModLook, kModFps, kModCount };
+    struct ModRow { const char *key, *variable; };
+    // A variable of the environment decides the state at the start of one run; the menu can still change it.
+    inline constexpr ModRow kModRows[kModCount] = {{"All", nullptr}, {"Weapons", "PS2X_GTA_MODS_WEAPONS"}, {"Vehicles", nullptr}, {"Sleep", nullptr}, {"Phone", nullptr}, {"Fuel", "PS2X_GTA_MODS_FUEL"},
+        {"Signals", "PS2X_GTA_MODS_SIGNALS"}, {"Helmet", "PS2X_GTA_MODS_HELMET"}, {"FirstPerson", nullptr}, {"Houses", "PS2X_GTA_MODS_HOUSES"}, {"Bets", "PS2X_GTA_MODS_BETS"}, {"People", "PS2X_GTA_MODS_PEOPLE"},
+        {"Jail", nullptr}, {"Tired", nullptr}, {"Explosions", "PS2X_GTA_MODS_BOOM"}, {"Clouds", nullptr}, {"Look", nullptr}, {"Fps", nullptr}};
+    inline std::atomic<bool> s_mod[kModCount];
+    inline bool on(int mod) { return s_mod[kModAll].load(std::memory_order_relaxed) && s_mod[mod].load(std::memory_order_relaxed); }
+
     // ---- pieces of script code, one after the other ----
     struct Results // the script's first four variables, and whether its last condition was true
     {
@@ -346,7 +356,7 @@ namespace detail
     }
 
     // ---- between the game thread and the window thread ----
-    enum Key { kNone = 0, kSleep = 1, kShop = 2, kUp = 4, kDown = 8, kEnter = 16, kTestJail = 32, kPhone = 64, kView = 128 };
+    enum Key { kNone = 0, kSleep = 1, kShop = 2, kUp = 4, kDown = 8, kEnter = 16, kTestJail = 32, kPhone = 64, kView = 128, kMods = 256 };
     inline std::atomic<int> s_keys{0};
     inline std::atomic<int> s_look{0}; // 0 off: the picture of the game as it is, 1 on, 2 with snow
     inline std::atomic<bool> s_menuOpen{false}, s_playing{false}; // playing: no menu, no scene of the game
@@ -376,12 +386,17 @@ namespace detail
     inline constexpr Offer kPhoneList[] = {{"Eat a meal", 0, 0}, {"Order three meals", 1, 30}, {"Order body armour", 2, 200}, {"Mechanic: my last vehicle, here", 3, 250},
                                            {"Taxi home to Grove Street", 4, 50}, {"Pizza deliveries: start / stop", 5, 0},
                                            {"Fuel can for my vehicle", 10, 60}, {"Order three drinks", 11, 12}, {"Have a drink", 12, 0}, {"Bet on a street fight", 13, 0}};
+    inline constexpr Offer kModList[kModCount] = {{"ALL MODS", kModAll, 0}, {"Weapons on the body", kModWeapons, 0}, {"Buy and work on vehicles (F7)", kModShop, 0}, {"Sleep and save (F6)", kModSleep, 0},
+                                                  {"Phone, pizza job (F9)", kModPhone, 0}, {"Fuel", kModFuel, 0}, {"Turn signals, high beams", kModSignals, 0}, {"Helmet", kModHelmet, 0},
+                                                  {"First person (F10)", kModView, 0}, {"Houses in Grove Street", kModHouses, 0}, {"Bets on street fights", kModBets, 0}, {"Livelier streets", kModPeople, 0},
+                                                  {"Jail after an arrest", kModJail, 0}, {"Tired at low health", kModTired, 0}, {"Stronger explosions", kModBoom, 0}, {"Clouds in the cities", kModClouds, 0},
+                                                  {"Fresh look, snow (F8)", kModLook, 0}, {"FPS counter (F5)", kModFps, 0}};
     inline constexpr int kVehicleCount = static_cast<int>(sizeof(kVehicles) / sizeof(kVehicles[0]));
     inline constexpr int kPhoneCount = static_cast<int>(sizeof(kPhoneList) / sizeof(kPhoneList[0]));
     inline constexpr int kWorkCount = static_cast<int>(sizeof(kWork) / sizeof(kWork[0]));
     inline constexpr int kBetCount = static_cast<int>(sizeof(kBets) / sizeof(kBets[0]));
-    inline const Offer *offersOf(int kind) { return kind == 3 ? kBets : kind == 2 ? kPhoneList : kind == 1 ? kWork : kVehicles; }
-    inline int countOf(int kind) { return kind == 3 ? kBetCount : kind == 2 ? kPhoneCount : kind == 1 ? kWorkCount : kVehicleCount; }
+    inline const Offer *offersOf(int kind) { return kind == 4 ? kModList : kind == 3 ? kBets : kind == 2 ? kPhoneList : kind == 1 ? kWork : kVehicles; }
+    inline int countOf(int kind) { return kind == 4 ? kModCount : kind == 3 ? kBetCount : kind == 2 ? kPhoneCount : kind == 1 ? kWorkCount : kVehicleCount; }
 
     // The number plate of the vehicles CJ buys: typed in the list of vehicles, kept beside the settings. The window thread writes it while
     // s_typing is set, the game thread reads it only when it is not.
@@ -391,6 +406,74 @@ namespace detail
     {
         const std::filesystem::path &card = PS2Runtime::getIoPaths().mcRoot;
         return card.empty() ? std::string() : (card.parent_path() / "gta_sa_number_plate.txt").string();
+    }
+    inline std::string modsFile()
+    {
+        const std::filesystem::path &card = PS2Runtime::getIoPaths().mcRoot;
+        return card.empty() ? std::string() : (card.parent_path() / "gta_sa_mods.txt").string();
+    }
+    inline void loadMods()
+    {
+        for (std::atomic<bool> &m : s_mod)
+            m.store(true, std::memory_order_relaxed);
+        int look = 0;
+        const std::string name = modsFile();
+        if (std::FILE *f = name.empty() ? nullptr : std::fopen(name.c_str(), "r"))
+        {
+            char line[64], key[32];
+            int v = 0;
+            while (std::fgets(line, sizeof(line), f) != nullptr)
+                if (std::sscanf(line, "%31[A-Za-z]=%d", key, &v) == 2)
+                    for (int i = 0; i < kModCount; ++i)
+                        if (std::strcmp(key, kModRows[i].key) == 0)
+                        {
+                            if (i == kModLook)
+                                look = v;
+                            else
+                                s_mod[i].store(v != 0, std::memory_order_relaxed);
+                        }
+            std::fclose(f);
+        }
+        for (int i = 0; i < kModCount; ++i)
+            if (kModRows[i].variable != nullptr)
+                s_mod[i].store(setting(kModRows[i].variable, s_mod[i].load(std::memory_order_relaxed) ? 1 : 0) != 0, std::memory_order_relaxed);
+        s_look.store(std::clamp(setting("PS2X_GTA_MODS_LOOK", look), 0, 2), std::memory_order_relaxed);
+        gta_sa_clouds::s_on.store(on(kModClouds), std::memory_order_relaxed);
+    }
+    inline void saveMods()
+    {
+        const std::string name = modsFile();
+        if (std::FILE *f = name.empty() ? nullptr : std::fopen(name.c_str(), "w"))
+        {
+            for (int i = 0; i < kModCount; ++i)
+                if (i != kModFps) // the port keeps this one with its Display settings
+                    std::fprintf(f, "%s=%d\n", kModRows[i].key, i == kModLook ? s_look.load(std::memory_order_relaxed) : s_mod[i].load(std::memory_order_relaxed) ? 1 : 0);
+            std::fclose(f);
+        }
+    }
+    inline const char *modState(int i)
+    {
+        if (i == kModFps)
+            return gta_sa_pcmenu::g_showFps.load(std::memory_order_relaxed) != 0 ? "on" : "off";
+        if (i == kModLook)
+        {
+            const int look = s_look.load(std::memory_order_relaxed);
+            return look == 2 ? "with snow" : look == 1 ? "on" : "off";
+        }
+        return s_mod[i].load(std::memory_order_relaxed) ? "on" : "off";
+    }
+    inline void switchMod(int i) // game thread
+    {
+        if (i == kModFps)
+            gta_sa_pcmenu::g_showFps.store(gta_sa_pcmenu::g_showFps.load(std::memory_order_relaxed) != 0 ? 0 : 1, std::memory_order_relaxed);
+        else if (i == kModLook)
+            s_look.store((s_look.load(std::memory_order_relaxed) + 1) % 3, std::memory_order_relaxed);
+        else
+            s_mod[i].store(!s_mod[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+        gta_sa_clouds::s_on.store(on(kModClouds), std::memory_order_relaxed);
+        saveMods();
+        if (logging())
+            std::fprintf(stderr, "[mods] menu: %s %s\n", kModRows[i].key, modState(i));
     }
     inline void loadPlate()
     {
@@ -478,6 +561,7 @@ namespace detail
         keys |= IsKeyPressed(KEY_F7) ? kShop : 0;
         keys |= IsKeyPressed(KEY_F9) ? kPhone : 0;
         keys |= IsKeyPressed(KEY_F10) ? kView : 0;
+        keys |= IsKeyPressed(KEY_INSERT) ? kMods : 0;
         if (s_menuOpen.load(std::memory_order_relaxed))
         {
             keys |= IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W) ? kUp : 0;
@@ -506,6 +590,7 @@ namespace detail
                 keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_RIGHT) ? kShop : 0;
                 keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN) ? kSleep : 0;
                 keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_LEFT) ? kView : 0;
+                keys |= pressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN) ? kMods : 0;
                 lookKey = lookKey || pressed(GAMEPAD_BUTTON_RIGHT_FACE_UP);
             }
         }
@@ -515,14 +600,14 @@ namespace detail
         keys |= test && IsKeyPressed(KEY_END) ? kTestJail : 0;
         if (keys != 0)
             s_keys.fetch_or(keys, std::memory_order_release);
-        if (lookKey)
+        if (lookKey && s_mod[kModAll].load(std::memory_order_relaxed))
         {
             const int next = (s_look.load(std::memory_order_relaxed) + 1) % 3;
             s_look.store(next, std::memory_order_relaxed);
             note(next == 2 ? "Fresh look with snow" : next == 1 ? "Fresh look: on" : "Fresh look: off", 2.0);
         }
         gta_sa_look::view().shape.store(w / std::max(h, 1.0f), std::memory_order_relaxed);
-        if (const int look = s_look.load(std::memory_order_relaxed); look != 0)
+        if (const int look = s_look.load(std::memory_order_relaxed); look != 0 && s_mod[kModAll].load(std::memory_order_relaxed))
             gta_sa_look::look().draw(x, y, w, h, look == 2 ? 1.0f : 0.0f);
         if (s_next != nullptr)
             s_next(rt, x, y, w, h);
@@ -540,15 +625,18 @@ namespace detail
             const int count = countOf(kind);
             const int width = 210 * unit, height = (count + (kind == 0 ? 5 : 4)) * line, left = static_cast<int>(x) + 14 * unit, top = static_cast<int>(y) + 40 * unit;
             DrawRectangle(left, top, width, height, Color{0, 0, 0, 175});
-            text(kind == 3 ? "WHO WINS?" : kind == 2 ? "PHONE" : kind == 1 ? "WORK ON THIS VEHICLE" : "BUY A VEHICLE", left + 8 * unit, top + 6 * unit, Color{250, 215, 90, 255});
+            text(kind == 4 ? "MODS" : kind == 3 ? "WHO WINS?" : kind == 2 ? "PHONE" : kind == 1 ? "WORK ON THIS VEHICLE" : "BUY A VEHICLE", left + 8 * unit, top + 6 * unit, Color{250, 215, 90, 255});
             char t[64];
             for (int i = 0; i < count; ++i)
             {
                 const int ty = top + (i + 2) * line;
                 if (i == row)
                     DrawRectangle(left + 4 * unit, ty - 2 * unit, width - 8 * unit, line, Color{60, 110, 60, 220});
-                text(offers[i].name, left + 8 * unit, ty, WHITE);
-                if (kind == 2 && i == 0)
+                const bool dark = kind == 4 && i != kModAll && i != kModFps && !s_mod[kModAll].load(std::memory_order_relaxed);
+                text(offers[i].name, left + 8 * unit, ty, dark ? Color{140, 140, 140, 255} : WHITE);
+                if (kind == 4)
+                    std::snprintf(t, sizeof(t), "%s", modState(i));
+                else if (kind == 2 && i == 0)
                     std::snprintf(t, sizeof(t), "you have %d", s_meals.load(std::memory_order_relaxed));
                 else if (kind == 2 && offers[i].model == 12)
                     std::snprintf(t, sizeof(t), "you have %d", s_drinks.load(std::memory_order_relaxed));
@@ -558,7 +646,7 @@ namespace detail
                     std::snprintf(t, sizeof(t), "free");
                 else
                     std::snprintf(t, sizeof(t), "$%d", offers[i].price);
-                text(t, left + width - 8 * unit - MeasureText(t, size), ty, Color{140, 220, 140, 255});
+                text(t, left + width - 8 * unit - MeasureText(t, size), ty, dark || (kind == 4 && std::strcmp(t, "off") == 0) ? Color{170, 170, 170, 255} : Color{140, 220, 140, 255});
             }
             if (kind == 0)
             {
@@ -568,7 +656,10 @@ namespace detail
                     std::snprintf(t, sizeof(t), typing ? "Type 8 letters, then Enter" : "Enter = type a new one");
                 text(t, left + 8 * unit, top + (count + 2) * line + 4 * unit, Color{170, 200, 235, 255});
             }
-            std::snprintf(t, sizeof(t), "You have $%d   Enter = OK", s_money.load(std::memory_order_relaxed));
+            if (kind == 4)
+                std::snprintf(t, sizeof(t), "Enter = on / off   Insert = close");
+            else
+                std::snprintf(t, sizeof(t), "You have $%d   Enter = OK", s_money.load(std::memory_order_relaxed));
             text(t, left + 8 * unit, top + (count + (kind == 0 ? 3 : 2)) * line + 8 * unit, Color{200, 200, 200, 255});
         }
         if (const int job = s_job.load(std::memory_order_relaxed); job > 0 && s_playing.load(std::memory_order_relaxed))
@@ -1303,22 +1394,21 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
 {
 #if defined(GTA_TOUR_SHOTS)
     using namespace detail;
-    static const bool on = setting("PS2X_GTA_MODS", 1) != 0;
-    static const bool withWeapons = setting("PS2X_GTA_MODS_WEAPONS", 1) != 0, withPeople = setting("PS2X_GTA_MODS_PEOPLE", 1) != 0;
+    static const bool any = setting("PS2X_GTA_MODS", 1) != 0; // 0: nothing of ours at all, not even the menu
     static const int jailSeconds = setting("PS2X_GTA_MODS_JAIL", 40);
-    if (!on)
+    if (!any)
         return;
     static bool s_hooked = false;
     if (!s_hooked)
     {
         s_hooked = true;
-        s_look.store(std::clamp(setting("PS2X_GTA_MODS_LOOK", 0), 0, 2), std::memory_order_relaxed);
+        loadMods();
         loadParked();
         loadPlate();
         s_next = ps2x::overlay::callback();
         ps2x::overlay::setCallback(&overlay);
     }
-    if (s_look.load(std::memory_order_relaxed) != 0)
+    if (s_look.load(std::memory_order_relaxed) != 0 && s_mod[kModAll].load(std::memory_order_relaxed))
         gta_sa_look::watch(m);
     State &s = state();
     const double now = seconds();
@@ -1425,7 +1515,9 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
         if ((keys & kEnter) && s.script == 0 && s.pieces.empty())
         {
             const Offer &o = offersOf(kind)[row];
-            if (s_money.load(std::memory_order_relaxed) < o.price)
+            if (kind == 4)
+                switchMod(o.model);
+            else if (s_money.load(std::memory_order_relaxed) < o.price)
                 note("Not enough money");
             else if (kind == 0 && o.model == 1)
                 s_typing.store(true, std::memory_order_release);
@@ -1438,7 +1530,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
             else
                 buyVehicle(m, s, o);
         }
-        else if (keys & (kShop | kPhone))
+        else if (keys & (kShop | kPhone | kMods))
         {
             gta_sa_mods2::closed(s);
             closeShop(s);
@@ -1486,7 +1578,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     if ((s.arrested || (keys & kTestJail)) && onFoot)
     {
         s.arrested = false;
-        if (jailSeconds > 0)
+        if (jailSeconds > 0 && on(kModJail))
         {
             if (logging())
                 std::fprintf(stderr, "[mods] to the cell\n");
@@ -1494,7 +1586,23 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
             return;
         }
     }
-    if ((keys & kSleep) && onFoot && gta_sa_mods2::inHouse())
+    if (!on(kModView) && s.firstPerson)
+        s.firstPerson = false;
+    if (keys & kMods)
+    {
+        // Not while something runs that a switch would cut off in the middle.
+        if (!onFoot)
+            note("Mod menu: get out of the vehicle first");
+        else if (gta_sa_mods2::inHouse())
+            note("Mod menu: not in the house of somebody else");
+        else if (s.stop >= 0 || s.thief != 0)
+            note("Mod menu: first finish the job");
+        else
+            openShop(m, s, 4);
+    }
+    else if (((keys & kSleep) && !on(kModSleep)) || ((keys & kShop) && !on(kModShop)) || ((keys & kPhone) && !on(kModPhone)) || ((keys & kView) && !on(kModView)))
+        note("Switched off in the mod menu (Insert)");
+    else if ((keys & kSleep) && onFoot && gta_sa_mods2::inHouse())
         note("Not in the house of somebody else"); // a game saved in here could not be continued
     else if ((keys & kSleep) && onFoot)
         sleep(m, s, handle);
@@ -1510,24 +1618,24 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     }
     else if (gta_sa_mods2::idle(m, s, onFoot, passed, now))
         ;
-    else if (known && now >= s.nextLook && s.thief == 0 && !parked().empty() && parkedVehicles(s, at))
+    else if (on(kModShop) && known && now >= s.nextLook && s.thief == 0 && !parked().empty() && parkedVehicles(s, at))
         s.nextLook = now + 0.5;
-    else if (withWeapons && now >= s.nextWeapons)
+    else if (now >= s.nextWeapons)
     {
         s.nextWeapons = now + 0.25;
-        weapons(m, s, handle, onFoot && !s.firstPerson);
+        weapons(m, s, handle, on(kModWeapons) && onFoot && !s.firstPerson); // off: what CJ carries is taken away
     }
-    else if (withPeople && now >= s.nextPeople)
+    else if (on(kModPeople) && now >= s.nextPeople)
     {
         s.nextPeople = now + 2.5;
         people(m, s);
     }
-    else if (onFoot && now >= s.nextTired)
+    else if (on(kModTired) && onFoot && now >= s.nextTired)
     {
         s.nextTired = now + 7.0;
         tired(s, handle);
     }
-    else if (withPeople && known && s.thief == 0 && s.stop < 0 && now >= s.nextEvent)
+    else if (on(kModPeople) && known && s.thief == 0 && s.stop < 0 && now >= s.nextEvent)
     {
         static const int every = setting("PS2X_GTA_MODS_EVENTS", 180); // seconds between two robberies
         if (s.nextEvent != 0 && every > 0)

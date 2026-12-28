@@ -102,12 +102,10 @@ namespace detail
         return x;
     }
     struct Switches { bool fuel, signals, helmet, boom, bets, houses, handling, destroy; };
-    inline const Switches &switches()
+    inline Switches switches()
     {
-        static const Switches s{setting("PS2X_GTA_MODS_FUEL", 1) != 0, setting("PS2X_GTA_MODS_SIGNALS", 1) != 0, setting("PS2X_GTA_MODS_HELMET", 1) != 0,
-                                setting("PS2X_GTA_MODS_BOOM", 1) != 0, setting("PS2X_GTA_MODS_BETS", 1) != 0, setting("PS2X_GTA_MODS_HOUSES", 1) != 0, setting("PS2X_GTA_MODS_HANDLING", 1) != 0,
-                                setting("PS2X_GTA_MODS_DESTROY", 0) != 0};
-        return s;
+        static const bool handling = setting("PS2X_GTA_MODS_HANDLING", 1) != 0, destroy = setting("PS2X_GTA_MODS_DESTROY", 0) != 0;
+        return {on(kModFuel), on(kModSignals), on(kModHelmet), on(kModBoom), on(kModBets), on(kModHouses), handling && s_mod[kModAll].load(std::memory_order_relaxed), destroy};
     }
 
     // ---- between the threads ----
@@ -720,7 +718,7 @@ namespace detail
     inline void handling(uint8_t *m, More &x, uint32_t v)
     {
         const int model = v != 0 ? rd<uint16_t>(m, v + 0x22u) : 0;
-        const uint32_t set = v != 0 && x.heavy && hasTank(model) && !isMotorcycle(model) && !onMission(m) ? rd<uint32_t>(m, v + 0x38Cu) : 0u;
+        const uint32_t set = v != 0 && x.heavy && switches().handling && hasTank(model) && !isMotorcycle(model) && !onMission(m) ? rd<uint32_t>(m, v + 0x38Cu) : 0u;
         if (set == x.changed)
             return;
         normalHandling(m, x);
@@ -944,6 +942,8 @@ inline void frame(uint8_t *m, gta_sa_mods::detail::State &s, bool run, double pa
     const int keys = s_keys2.exchange(0, std::memory_order_acquire);
     if (switches().signals)
         lights(m, s, x, keys, run, now);
+    else
+        x.signal = 0, x.beams = false;
     if (!run)
         return;
     const uint32_t v = vehicleOf(m), handle = v != 0 ? handleOf(m, v) : 0u;
@@ -1004,7 +1004,9 @@ inline bool idle(uint8_t *m, gta_sa_mods::detail::State &s, bool onFoot, double 
         if (markStations(m, s, x, v != 0 && fuel >= 0.0f && fuel < (x.marked[0] >= 0 ? 0.35f : 0.2f), now))
             return true;
     }
-    return switches().helmet && helmet(m, s, x, v, onFoot, now);
+    else if ((x.marked[0] >= 0 || x.marked[1] >= 0) && markStations(m, s, x, false, now)) // switched off: our marks leave the radar
+        return true;
+    return helmet(m, s, x, switches().helmet ? v : 0u, onFoot, now); // switched off: he only takes it off
 }
 
 // Window thread: keys, then what is drawn over the picture.
@@ -1029,25 +1031,29 @@ inline void draw(float x, float y, float w, float h)
 {
     using namespace detail;
     const float fuel = s_fuel.load(std::memory_order_relaxed);
-    if (!s_playing.load(std::memory_order_relaxed) || fuel < 0.0f || !switches().fuel)
+    const bool gauge = fuel >= 0.0f && switches().fuel;
+    const int on = s_signalOn.load(std::memory_order_relaxed);
+    if (!s_playing.load(std::memory_order_relaxed) || (!gauge && on == 0))
         return;
     // Right beside the radar: a small upright bar, F at the top and E at the bottom; the arrows of the turn signals above it.
     const float unit = h / 448.0f, left = x + (w / h > 1.55f ? 0.168f : 0.222f) * w, bottom = y + 0.945f * h, high = 52.0f * unit, wide = 6.0f * unit;
     const Color colour = fuel > 0.35f ? Color{225, 225, 225, 235} : fuel > 0.2f ? Color{240, 190, 60, 235} : Color{215, 45, 35, 235};
     const bool shown = fuel > 0.1f || std::fmod(GetTime(), 0.7) < 0.45;
-    DrawRectangleRec(Rectangle{left - 1.5f * unit, bottom - high - 1.5f * unit, wide + 3.0f * unit, high + 3.0f * unit}, Color{0, 0, 0, 215});
-    if (shown)
-        DrawRectangleRec(Rectangle{left, bottom - high * fuel, wide, high * fuel}, colour);
-    for (int i = 1; i < 4; ++i)
-        DrawRectangleRec(Rectangle{left, bottom - high * 0.25f * static_cast<float>(i), wide * 0.45f, std::max(1.0f, unit)}, Color{0, 0, 0, 255});
-    const int size = static_cast<int>(10.0f * unit);
-    const auto letter = [&](const char *t, float ty) {
-        DrawText(t, static_cast<int>(left + wide + 4.0f * unit) + 1, static_cast<int>(ty) + 1, size, Color{0, 0, 0, 220});
-        DrawText(t, static_cast<int>(left + wide + 4.0f * unit), static_cast<int>(ty), size, Color{225, 225, 225, 235});
-    };
-    letter("F", bottom - high);
-    letter("E", bottom - 8.0f * unit);
-    const int on = s_signalOn.load(std::memory_order_relaxed);
+    if (gauge)
+    {
+        DrawRectangleRec(Rectangle{left - 1.5f * unit, bottom - high - 1.5f * unit, wide + 3.0f * unit, high + 3.0f * unit}, Color{0, 0, 0, 215});
+        if (shown)
+            DrawRectangleRec(Rectangle{left, bottom - high * fuel, wide, high * fuel}, colour);
+        for (int i = 1; i < 4; ++i)
+            DrawRectangleRec(Rectangle{left, bottom - high * 0.25f * static_cast<float>(i), wide * 0.45f, std::max(1.0f, unit)}, Color{0, 0, 0, 255});
+        const int size = static_cast<int>(10.0f * unit);
+        const auto letter = [&](const char *t, float ty) {
+            DrawText(t, static_cast<int>(left + wide + 4.0f * unit) + 1, static_cast<int>(ty) + 1, size, Color{0, 0, 0, 220});
+            DrawText(t, static_cast<int>(left + wide + 4.0f * unit), static_cast<int>(ty), size, Color{225, 225, 225, 235});
+        };
+        letter("F", bottom - high);
+        letter("E", bottom - 8.0f * unit);
+    }
     const float ay = bottom - high - 11.0f * unit, ax = left + wide * 0.5f;
     if (on & 1)
         DrawTriangle(Vector2{ax - 11.0f * unit, ay}, Vector2{ax - 3.0f * unit, ay + 5.0f * unit}, Vector2{ax - 3.0f * unit, ay - 5.0f * unit}, Color{60, 210, 70, 240});

@@ -63,6 +63,7 @@ You can switch between controller and keyboard at any moment. The controller wor
 | High beams | PS button + Square | B |
 | Go into a house in Grove Street | Triangle at the door | Enter at the door |
 | Fresher look, then with snow, then off | PS button + Triangle | F8 |
+| Mod menu: every mod on or off (on foot) | PS button + Cross | Insert |
 | In these lists | D-pad, Cross = OK, Circle = close | Arrow keys, Enter = OK, same key = close |
 | Free the mouse | - | F2 |
 | Turn mouse up and down around | - | F3 |

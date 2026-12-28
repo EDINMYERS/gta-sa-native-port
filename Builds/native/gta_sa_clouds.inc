@@ -15,6 +15,7 @@
 
 namespace gta_sa_clouds
 {
+inline std::atomic<bool> s_on{true}; // the mod menu
 namespace detail
 {
     constexpr uint32_t kSprite = 0x003C45D0u;    // (const CVector &place a0, r, g, b, intensity, alpha, mode; width f12, height f13, angle f14)
@@ -35,7 +36,7 @@ namespace detail
 
     inline void sprite(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
-        if (ctx->pc == kSprite && getRegU32(ctx, 31) == kCloud)
+        if (s_on.load(std::memory_order_relaxed) && ctx->pc == kSprite && getRegU32(ctx, 31) == kCloud)
         {
             const uint32_t place = getRegU32(ctx, 4) & 0x01FFFFFFu, matrix = rd<uint32_t>(rdram, kViewMatrix), camera = rd<uint32_t>(rdram, kSceneCamera);
             const float reach = inRam(camera) ? rd<float>(rdram, camera + 0x84u) : 0.0f, k = reach * 0.95f / kFurthest;
