@@ -248,6 +248,7 @@ try {
         $null = $early.Handle
         $env:GTA_STATUS = $status
     }
+    $global:GtaNoRuntimeStep = -not $early # compiled before, or by step 10
     foreach ($n in 1..$To) {
         if ($n -in 2, 3) { continue } # done above
         $key = if ($n -eq 8) { "8 $stamp" } else { "$n" }
@@ -255,7 +256,11 @@ try {
         Say ("`n[{0} of 12] {1}" -f $n, $names[$n]) Cyan
         if ($n -eq 10 -and $early) {
             # With few processor threads the runtime can take some minutes more than the translation: the bar goes on with its parts.
-            while (-not $early.WaitForExit(1000)) { Set-GtaProgress 'connect' (Get-NinjaPart "$logDir\compile-runtime.log") }
+            # While it still downloads its libraries nothing says how far it is: a third of the step goes by the clock.
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $early.WaitForExit(1000)) {
+                Set-GtaProgress 'connect' ((1 - [Math]::Exp(-$wait.Elapsed.TotalSeconds / 60)) / 3 + (Get-NinjaPart "$logDir\compile-runtime.log") * 2 / 3)
+            }
             $early = $null
         }
         $watch = [Diagnostics.Stopwatch]::StartNew()

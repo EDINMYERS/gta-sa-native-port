@@ -10,7 +10,7 @@ $GtaSteps = [ordered]@{
     runtime    = 10, 'Getting the PS2 runtime from the internet'
     translator = 80, 'Building the translator'
     translate  = 15, 'Translating the game for the PC'
-    connect    = 22, 'Connecting the parts'
+    connect    = 200, 'Preparing the PS2 runtime' # downloads its libraries and compiles them; most of it after the translation is ready
     compile    = 560, 'Compiling the game'
     link       = 15, 'Putting the game together'
 }
@@ -52,7 +52,7 @@ function Set-GtaProgress([string]$Step, [double]$Part = 0, [switch]$Skip) {
     $run = $global:GtaRun
     $done = 0.0; $total = 0.0; $before = $true
     foreach ($name in $GtaSteps.Keys) {
-        $weight = $GtaSteps[$name][0]
+        $weight = if ($name -eq 'connect' -and $global:GtaNoRuntimeStep) { 5 } else { $GtaSteps[$name][0] }
         # 0.0 and 1.0: with 0 and 1 Windows PowerShell takes the Max and Min for whole numbers, and 0.49 becomes 0.
         if ($name -eq $Step) { $done += $weight * [Math]::Max(0.0, [Math]::Min(1.0, $Part)); $before = $false }
         elseif ($before) { $done += $weight }
