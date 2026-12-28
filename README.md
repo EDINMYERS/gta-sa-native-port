@@ -11,7 +11,7 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 
 ## Progress
 
-![Progress: the game 99 %, work list 13 of 23 steps](Documentation/progress.png)
+![Progress: the game 99 %, work list 15 of 23 steps](Documentation/progress.png)
 
 Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** The yellow bars are work that is not in this version yet.
 Not in the picture: controllers. Every button of a PS4 pad answers, but nobody has played for long with one yet.
@@ -189,13 +189,15 @@ We test on one PC. You do not have to be a programmer; every item here helps.
 
 ## Status
 
-Work in progress. You can play in the whole map: the game boots, plays the intro, cutscenes and missions, saves and loads. 214 places have been visited in test tours; every
+Work in progress. You can play in the whole map: the game boots, plays the intro, cutscenes and missions, saves and loads. 310 places have been visited in test tours; every
 mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in most of the places we measured,
 also on the Las Venturas Strip at night and at the beach; 56 to 60 in the centre of Los Santos in the rain, 60 inside CJ's house. What changed last: [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
 
 **Known faults in this version**
 
 - Repaired on 27 December: a copy of CJ's weapons hung in the air where you had saved, one more with each save. Load an older save and the copies are gone; the next save is without them.
+- Two rooms are slower than the rest: the lobby of the Jefferson motel (33 fps) and Burger Shot (43 fps).
+- During the installation the bar stands at about 20 % for some minutes while libraries are downloaded and the build is prepared. It is still working.
 - Most missions have been started but not played to their end by us, and a controller has not been used for a long session.
 - Nobody has tried yet: Windows 10, Windows in another language than English, 8 GB of memory, Intel processors, NVIDIA and Intel graphics, Windows on ARM, and the page that installs
   the build tools (our PC had them already). They should work; for ARM that is a guess.
