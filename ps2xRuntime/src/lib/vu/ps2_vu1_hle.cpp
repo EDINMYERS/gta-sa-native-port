@@ -66,6 +66,9 @@ namespace hle
             {"grass", 0x1240u, 0x3026291a39b85b8aull, {0x0000u, 0x0858u, ~0u, ~0u}, &runGrass},
             // The sea near the camera (GTA SA gameplay: patches of waves). pc 0: MSCAL, 0x390: MSCNT.
             {"sea", 0x1a50u, 0xa9ca8be7e070b93eull, {0x0000u, 0x0390u, ~0u, ~0u}, &runSea},
+            // RenderWare PS2 lit pipeline for uncompressed models (GTA SA interiors: furniture). Several variants share [0, 0x3978).
+            // pc 0: MSCAL, 0x3968: MSCNT. Path without clipping only.
+            {"litRW", 0x3978u, 0xad2db4a4be13b0c9ull, {0x0000u, 0x3968u, ~0u, ~0u}, &runLitRW},
         };
 
         struct CacheEntry

@@ -441,7 +441,8 @@ namespace hle
     //   - denormal operands read as +-0 (DAZ) and tiny results become +-0 with the sign of the exact result (FTZ);
     //   - an overflow gives +-FLT_MAX, never infinity.
     // So ADD, SUB, MUL and OPMULA are exact unless an operand was infinite or NaN, and then the result is too: one
-    // check of the result's exponent. MADD / MSUB / OPMSUB round twice (product, sum) while the engines patch the
+    // check of the result, FLT_MAX included: there the value is right, but the overflow flag is missing.
+    // MADD / MSUB / OPMSUB round twice (product, sum) while the engines patch the
     // result by the exact sum, so there the product must be 0 because a factor is, or in [2^-78, 2^127) (its rounding
     // error, at least 2^-126, then cannot turn a cancelled sum into an underflow), and the sum below 2^127.
     // Everything else goes through fmacChecked in the plain mode.
@@ -484,7 +485,7 @@ namespace hle
             else if constexpr (AR == AR_SUB) r = _mm_sub_ps(left, right);
             else r = _mm_mul_ps(left, right);
             const __m128i ra = _mm_and_si128(_mm_castps_si128(r), absMask);
-            bad = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(ra, _mm_set1_epi32(0x7F7FFFFF))))) & destC;
+            bad = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(ra, _mm_set1_epi32(0x7F7FFFFE))))) & destC;
         }
         else
         {
@@ -645,6 +646,7 @@ namespace hle
     Result runSprites(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runGrass(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runSea(Ctx &ctx, uint32_t entryPc, bool mscal);
+    Result runLitRW(Ctx &ctx, uint32_t entryPc, bool mscal);
 }
 }
 

@@ -73,6 +73,8 @@ namespace hle
     };
     Stats stats();
     void resetStats();
+    // The lit pipeline of the interiors ("litRW"): runs done natively, and those left to the engine by reason. False: none yet.
+    bool litRwCounts(char *text, size_t size);
 
     // Registered programs (name, entry pcs) for reports.
     std::vector<std::string> programNames();

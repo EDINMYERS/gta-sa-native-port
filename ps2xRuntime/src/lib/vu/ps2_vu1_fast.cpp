@@ -146,6 +146,9 @@ void ps2vu::FastVu::run(VU1State &state, uint8_t *code, uint32_t codeSize, uint8
                              static_cast<unsigned long long>(s_calls.load()), static_cast<unsigned long long>(s.runs),
                              static_cast<unsigned long long>(s.partial), static_cast<unsigned long long>(s.declined),
                              static_cast<unsigned long long>(s.rolledBack));
+                char lit[256];
+                if (hle::litRwCounts(lit, sizeof(lit)))
+                    std::fprintf(stderr, "[vu1 hle] litRW %s\n", lit);
             }
         }
         if (handled)
