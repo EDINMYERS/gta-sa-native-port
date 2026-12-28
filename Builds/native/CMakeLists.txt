@@ -47,6 +47,13 @@ endif()
 
 add_subdirectory("${PS2RECOMP_ROOT}" ps2recomp EXCLUDE_FROM_ALL)
 
+# The setup compiles the runtime (ps2_runtime, rlImGui) while the disc is still being copied and translated: with this on, the
+# sources made from the disc are not looked for. The next configure without it goes on in the same folder.
+option(GTA_RUNTIME_ONLY "Only the targets that need nothing from the disc" OFF)
+if(GTA_RUNTIME_ONLY)
+    return()
+endif()
+
 # Batches the generated sources into files that #include GTA_UNITY_BATCH of them each, and returns those instead.
 # CMake's own UNITY_BUILD does the same, but its generate step then takes many minutes on the ~98k main sources;
 # with ready-made batches CMake sees about 1,700 files and generates in seconds. A batch is rewritten only when its
@@ -85,21 +92,82 @@ function(gta_unity_batches OUT_VAR NAME)
     set(${OUT_VAR} "${BATCHES}" PARENT_SCOPE)
 endfunction()
 
-file(GLOB GTA_MAIN_SOURCES "${GTA_MAIN_GEN}/*.cpp")
-list(LENGTH GTA_MAIN_SOURCES N_MAIN)
-gta_unity_batches(GTA_MAIN_SOURCES main ${GTA_MAIN_SOURCES})
+# The translator can write batches itself (batch_guest_kb in Builds/config/*.toml.in). Each of its batch_<address>.cpp files is
+# compiled through a small file of the same name here, which keeps the paths of the objects short. The slowest ones come first:
+# ninja starts them in this order, so that none of them is still running alone at the end. How slow they are is known, because
+# every player has the same disc (compile_costs.txt: part, tenths of a second, MB of memory); the size stands in for unknown ones.
+set(GTA_COSTS "${CMAKE_CURRENT_SOURCE_DIR}/compile_costs.txt")
+if(EXISTS "${GTA_COSTS}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GTA_COSTS}")
+    file(STRINGS "${GTA_COSTS}" GTA_COST_LINES REGEX "^[^#]")
+    foreach(LINE IN LISTS GTA_COST_LINES)
+        if(LINE MATCHES "^([^ ]+) ([0-9]+) ")
+            set("GTA_COST_${CMAKE_MATCH_1}" ${CMAKE_MATCH_2})
+        endif()
+    endforeach()
+endif()
+function(gta_ready_batches OUT_VAR NAME)
+    set(BY_COST "")
+    foreach(SRC IN LISTS ARGN)
+        get_filename_component(STEM "${SRC}" NAME_WE)
+        if(DEFINED "GTA_COST_${NAME}/${STEM}")
+            set(COST "${GTA_COST_${NAME}/${STEM}}")
+        else()
+            file(SIZE "${SRC}" BYTES)
+            math(EXPR COST "${BYTES} / 60000")
+        endif()
+        list(APPEND BY_COST "${COST}|${SRC}")
+    endforeach()
+    list(SORT BY_COST COMPARE NATURAL ORDER DESCENDING)
+    set(BATCHES "")
+    foreach(ITEM IN LISTS BY_COST)
+        string(REGEX REPLACE "^[0-9]+\\|" "" SRC "${ITEM}")
+        get_filename_component(STEM "${SRC}" NAME)
+        set(BATCH "${CMAKE_CURRENT_BINARY_DIR}/unity/${NAME}/${STEM}")
+        file(CONFIGURE OUTPUT "${BATCH}" CONTENT "#include \"${SRC}\"\n" @ONLY)
+        list(APPEND BATCHES "${BATCH}")
+    endforeach()
+    file(GLOB OLD_BATCHES "${CMAKE_CURRENT_BINARY_DIR}/unity/${NAME}/*.cpp")
+    list(REMOVE_ITEM OLD_BATCHES ${BATCHES})
+    if(OLD_BATCHES)
+        file(REMOVE ${OLD_BATCHES})
+    endif()
+    set(${OUT_VAR} "${BATCHES}" PARENT_SCOPE)
+endfunction()
+
+# The generated sources of one folder, in batches either way. register_functions.cpp of the overlays and MAINX is left out:
+# generated/overlay_tables.cpp takes its place.
+function(gta_generated_sources OUT_VAR OUT_COUNT NAME DIR)
+    file(GLOB READY "${DIR}/batch_*.cpp")
+    if(READY)
+        set(SOURCES ${READY})
+        if(NAME STREQUAL "main")
+            list(APPEND SOURCES "${DIR}/register_functions.cpp")
+        endif()
+        list(LENGTH SOURCES COUNT)
+        gta_ready_batches(BATCHES ${NAME} ${SOURCES})
+    else()
+        file(GLOB SOURCES "${DIR}/*.cpp")
+        if(NOT NAME STREQUAL "main")
+            list(FILTER SOURCES EXCLUDE REGEX "register_functions\\.cpp$")
+        endif()
+        list(LENGTH SOURCES COUNT)
+        gta_unity_batches(BATCHES ${NAME} ${SOURCES})
+    endif()
+    set(${OUT_VAR} "${BATCHES}" PARENT_SCOPE)
+    set(${OUT_COUNT} "${COUNT}" PARENT_SCOPE)
+endfunction()
+
+gta_generated_sources(GTA_MAIN_SOURCES N_MAIN main "${GTA_MAIN_GEN}")
 # Each overlay is its own OBJECT library: its folder comes first on the include path so the
 # generated <ps2_recompiled_functions.h>/<ps2_recompiled_stubs.h> resolve to that overlay's own
 # headers; unity batches + its own PCH keep it fast. Overlay changes never touch the main target.
 set(GTA_OVL_TARGETS "")
 set(N_OVL 0)
 foreach(OVL IN ITEMS MPEG CREDITS INIT CLOTHES JPEG FILELOAD MC CUTSCENE)
-    file(GLOB OVL_SRC "${GTA_OVL_GEN}/${OVL}/*.cpp")
-    list(FILTER OVL_SRC EXCLUDE REGEX "register_functions\\.cpp$")   # replaced by generated/overlay_tables.cpp
-    list(LENGTH OVL_SRC N_THIS)
-    math(EXPR N_OVL "${N_OVL} + ${N_THIS}")
     set(T "gta_ovl_${OVL}")
-    gta_unity_batches(OVL_SRC ${T} ${OVL_SRC})
+    gta_generated_sources(OVL_SRC N_THIS ${T} "${GTA_OVL_GEN}/${OVL}")
+    math(EXPR N_OVL "${N_OVL} + ${N_THIS}")
     add_library(${T} OBJECT ${OVL_SRC})
     target_include_directories(${T} BEFORE PRIVATE "${GTA_OVL_GEN}/${OVL}")
     target_link_libraries(${T} PRIVATE ps2_runtime)
@@ -118,10 +186,8 @@ endforeach()
 # MAINX: main-ELF functions missing from the main build (pointer-only/leaf functions), recompiled
 # separately with MAINX_ names; registered into empty main-table slots by the GTA override.
 set(GTA_MAINX_GEN "${CMAKE_CURRENT_SOURCE_DIR}/../../Recompiled/mainx_2026-11-28" CACHE PATH "MAINX recompile output")
-file(GLOB MAINX_SRC "${GTA_MAINX_GEN}/*.cpp")
-list(FILTER MAINX_SRC EXCLUDE REGEX "register_functions\\.cpp$")
+gta_generated_sources(MAINX_SRC N_MAINX gta_mainx "${GTA_MAINX_GEN}")
 if(MAINX_SRC)
-    gta_unity_batches(MAINX_SRC gta_mainx ${MAINX_SRC})
     add_library(gta_mainx OBJECT ${MAINX_SRC})
     target_include_directories(gta_mainx BEFORE PRIVATE "${GTA_MAINX_GEN}")
     target_link_libraries(gta_mainx PRIVATE ps2_runtime)
@@ -137,7 +203,7 @@ if(MAINX_SRC)
         "${PS2RECOMP_ROOT}/ps2xRuntime/include/ps2_stubs.h")
     list(APPEND GTA_OVL_TARGETS gta_mainx)
 endif()
-message(STATUS "gta_sa_native: ${N_MAIN} main + ${N_OVL} overlay generated sources")
+message(STATUS "gta_sa_native: ${N_MAIN} main + ${N_OVL} overlay generated source files")
 
 add_executable(gta_sa_native
     "${PS2RECOMP_ROOT}/ps2xRuntime/src/main.cpp"

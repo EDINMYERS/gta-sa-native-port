@@ -14,7 +14,7 @@ raylib, imgui, rlImGui).
 
 Steps (-From / -To pick a range, e.g. -From 8 to resume at the recompile):
    1 tools and free space        5 wrap the 8 overlays as ELF      9 generate the glue
-   2 check the disc version      6 .data fix (CLOTHES, CUTSCENE)  10 compile gta_sa_native (1-2 h)     
+   2 check the disc version      6 .data fix (CLOTHES, CUTSCENE)  10 compile gta_sa_native (5-60 min)
    3 extract the disc            7 recompiler configs             11 PC prompts (with -PcGxt)
    4 boot ELF + overlays         8 build ps2_recomp, recompile    12 VU1 speed code (with -Vu1Aot)
 -Vu1Aot adds a 4-minute unattended game run that records the VU1 microcode the game uses, compiles it to C++ and
@@ -32,13 +32,9 @@ param(
     [switch]$Force                                                             # allow writing over existing outputs
 )
 $ErrorActionPreference = 'Stop'
-# File names longer than 260 characters: for the Git that CMake starts from here, not a setting of the PC. A test folder of toml11
-# needs it in a folder such as Downloads\gta-sa-native-port-project.
-$env:GIT_CONFIG_COUNT = '1'; $env:GIT_CONFIG_KEY_0 = 'core.longpaths'; $env:GIT_CONFIG_VALUE_0 = 'true'
-# Settings of other projects on this PC (another compiler, extra compiler options, vcpkg) must not get into this build.
-Remove-Item Env:CC, Env:CXX, Env:CFLAGS, Env:CXXFLAGS, Env:LDFLAGS, Env:CL, Env:_CL_, Env:LINK, Env:_LINK_, Env:CMAKE_TOOLCHAIN_FILE,
-    Env:CMAKE_GENERATOR_PLATFORM, Env:CMAKE_GENERATOR_TOOLSET, Env:CMAKE_GENERATOR_INSTANCE -ErrorAction SilentlyContinue
-$env:VSLANG = '1033' # compiler messages in English where that language is installed: Ninja reads them, and so do the checks here
+. (Join-Path $PSScriptRoot 'CompilerEnv.ps1')
+. (Join-Path $PSScriptRoot 'Status.ps1')
+Clear-ForeignSettings
 # Runs a native program (cmake, the AOT tool) and shows its output. Windows PowerShell 5.1 turns every stderr line
 # of a native program into an error once its output is redirected (for example `*> build.log`), which 'Stop' then
 # makes fatal: a harmless CMake deprecation warning would end the build. Success is judged by $LASTEXITCODE.
@@ -67,6 +63,7 @@ function Find-VisualStudio {
     if (Test-Path $vswhere) { & $vswhere -latest -products * -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }
 }
 $vs = Find-VisualStudio
+$ninja = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
 if ($vs -and -not (Get-Command cmake -ErrorAction SilentlyContinue)) { $env:Path = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;$env:Path" }
 
 # Layout (the names the CMake project, the glue generator and the launcher use).
@@ -76,7 +73,7 @@ $nmDir = Join-Path $Root 'Extracted\Overlays'
 $elfDir = Join-Path $Root 'Extracted\Overlays-ELF'
 $configDir = Join-Path $Root 'Builds\config'
 $renderDir = Join-Path $Root 'Builds\config\rendered'
-$recompBuild = Join-Path $Ps2Recomp 'out\build-builder'
+$recompBuild = Join-Path $Ps2Recomp 'out\build-translator'
 $recompExe = Join-Path $recompBuild 'ps2xRecomp\Release\ps2_recomp.exe'
 $native = Join-Path $Root 'Builds\native'
 $overlays = 'CLOTHES', 'CREDITS', 'CUTSCENE', 'FILELOAD', 'INIT', 'JPEG', 'MC', 'MPEG'
@@ -101,6 +98,12 @@ function Get-WrongFiles([string]$folder) {
     foreach ($name in $discFiles.Keys | Sort-Object) {
         $file = New-Object IO.FileInfo (Join-Path $folder $name)
         if (-not $file.Exists) { "$name (missing)" } elseif ($file.Length -ne $discFiles[$name]) { "$name (wrong size)" }
+    }
+}
+# Was the drive full? Windows has two numbers for it, 39 and 112. Says so in the words of the player, or nothing.
+function Stop-IfFull($problem) {
+    for ($why = $problem; $why; $why = $why.InnerException) {
+        if (($why.HResult -band 0xFFFF) -in 39, 112) { throw "Drive $($Root.Substring(0, 1)): is full. Make room, then start this again." }
     }
 }
 function Format-Some([string[]]$list) {
@@ -144,6 +147,7 @@ if (Step 1 'tools and free space') {
 }
 
 if (Step 2 'check the disc version') {
+    Set-GtaProgress 'disc'
     $needed = 'The port needs the USA disc for the PS2, version 3.00 (Greatest Hits, SLUS-20946).'
     if ($isFolder) {
         $all = @(Get-ChildItem -LiteralPath $Iso -File -Force | ForEach-Object Name)
@@ -180,21 +184,25 @@ if (Step 2 'check the disc version') {
 }
 
 if (Step 3 'extract the disc (4.2 GB)') {
+    Set-GtaProgress 'copy'
     Assert-Writable $runDir
-    if (-not $isFolder) { & "$tools\Expand-Ps2Iso.ps1" -Iso $Iso -OutDir $runDir }
+    if (-not $isFolder) {
+        try { & "$tools\Expand-Ps2Iso.ps1" -Iso $Iso -OutDir $runDir -Progress { param($part) Set-GtaProgress 'copy' $part } }
+        catch { Stop-IfFull $_.Exception; throw }
+    }
     elseif ($Iso.TrimEnd('\') -ne $runDir) {
         # Only the files of the disc, whatever else is in that folder (this project can be in it, too).
         $n = 0
         foreach ($name in $discFiles.Keys | Sort-Object) {
+            Set-GtaProgress 'copy' ($n / $discFiles.Count)
             Write-Progress 'Copying the files of the game' $name -PercentComplete (100 * $n++ / $discFiles.Count)
             $target = Join-Path $runDir $name
             [void][IO.Directory]::CreateDirectory((Split-Path $target))
             if (Test-Path -LiteralPath $target) { [IO.File]::SetAttributes($target, 'Normal') }
             try { [IO.File]::Copy((Join-Path $Iso $name), $target, $true) }
             catch {
-                $why = $_.Exception.InnerException
-                if (($why.HResult -band 0xFFFF) -in 39, 112) { throw "Copying $name did not work: the drive is full. Make room, then start this again." }
-                throw "Copying $name did not work. Is the disc dirty or damaged?`n($($why.Message))"
+                Stop-IfFull $_.Exception
+                throw "Copying $name did not work. Is the disc dirty or damaged?`n($($_.Exception.InnerException.Message))"
             }
             [IO.File]::SetAttributes($target, 'Normal') # files from a disc are read-only
         }
@@ -229,37 +237,65 @@ if (Step 7 'recompiler configs') {
     & "$tools\builder\RecompConfigs.ps1" -Mode Render -Root $Root -ConfigDir $configDir -OutDir $renderDir
 }
 
-if (Step 8 'build ps2_recomp and recompile (10 jobs)') {
-    Remove-StaleBuild $recompBuild
-    if (-not (Test-Path $recompExe)) {
-        Invoke-Native { cmake -S $Ps2Recomp -B $recompBuild -G 'Visual Studio 17 2022' -A x64 -DPS2X_BUILD_RUNTIME=OFF -DPS2X_BUILD_ANALYZER=OFF `
-            -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF }
-        if ($LASTEXITCODE) { throw 'Preparing the translator failed. It gets open-source libraries from GitHub: check the internet connection, then start this again.' }
-    }
-    Invoke-Native { cmake --build $recompBuild --config Release --target ps2_recomp -- /m /v:minimal } # also after an update
-    if ($LASTEXITCODE -or -not (Test-Path $recompExe)) { throw 'building ps2_recomp failed' }
+if (Step 8 'build ps2_recomp and recompile') {
     $logDir = Join-Path $Root 'Logs\builder'
     New-Item -ItemType Directory -Force $logDir | Out-Null
-    foreach ($toml in Get-ChildItem $renderDir -Filter '*.toml' | Sort-Object Name) {
+    Enter-CompilerEnv $vs
+    Remove-StaleBuild $recompBuild
+    Set-GtaProgress 'translator'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    if (-not (Test-Path "$recompBuild\build.ninja")) {
+        # Ninja and not a Visual Studio solution: the many small checks of the libraries take a fifth of the time.
+        Invoke-Native { cmake -S $Ps2Recomp -B $recompBuild -G 'Ninja Multi-Config' "-DCMAKE_MAKE_PROGRAM=$ninja" -DPS2X_BUILD_RUNTIME=OFF -DPS2X_BUILD_ANALYZER=OFF `
+            -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF *> "$logDir\translator.log" }
+        if ($LASTEXITCODE) { Stop-AtLibraries "$logDir\translator.log" 'Preparing the translator failed (cmake).' }
+        "translator prepared after {0:N0} s" -f $sw.Elapsed.TotalSeconds
+    }
+    Set-GtaProgress 'translator' 0.5
+    # Half of the threads that are not left to the player: the runtime is compiled beside it.
+    $parallel = [int][Math]::Max(1, [Math]::Floor([Math]::Min((Limit-Processor $logDir), (Get-CompilerMemory $logDir) / 400) / 2))
+    Invoke-Native { cmake --build $recompBuild --config Release --target ps2_recomp --parallel $parallel *> "$logDir\translator-build.log" } # also after an update
+    if ($LASTEXITCODE -or -not (Test-Path $recompExe)) { throw "Building the translator failed.`nLog file: $logDir\translator-build.log" }
+    "translator built after {0:N0} s" -f $sw.Elapsed.TotalSeconds
+    Set-GtaProgress 'translate'
+    # All programs of the disc side by side. The main program takes the longest and most of the memory, the others are small.
+    $jobs = foreach ($toml in Get-ChildItem $renderDir -Filter '*.toml' | Sort-Object { $_.BaseName -ne 'main' }, Name) {
         $outLine = (Select-String -Path $toml.FullName -Pattern '^\s*output\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value -replace '\\\\', '\'
         Assert-Writable $outLine
-        # A function that is gone or has a new name must not leave its old file: the build takes every file in this folder.
         if (-not $outLine.StartsWith("$Root\Recompiled\", [StringComparison]::OrdinalIgnoreCase)) { throw "$($toml.Name) writes outside of this project: $outLine" }
-        if (Test-Path -LiteralPath $outLine) { [IO.Directory]::Delete($outLine, $true) }
+        # The translator keeps files whose contents are the same and removes those it does not make any more. The files of an earlier
+        # version of the setup, one for each function, have to go: the build would take them as well.
+        if ((Test-Path -LiteralPath $outLine) -and -not [IO.Directory]::GetFiles($outLine, 'batch_*.cpp')) {
+            cmd /c "rd /s /q `"\\?\$outLine`""
+            if (Test-Path -LiteralPath $outLine) { throw "Close all programs that use files in this folder, delete it and start this again:`n$outLine" }
+        }
         $log = Join-Path $logDir ($toml.BaseName + '.log')
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        cmd /c ('"' + $recompExe + '" "' + $toml.FullName + '" > "' + $log + '" 2>&1')
+        $p = Start-Process $recompExe -ArgumentList "`"$($toml.FullName)`"" -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+        $null = $p.Handle
+        try { $p.PriorityClass = 'BelowNormal' } catch { }
+        [pscustomobject]@{ Name = $toml.BaseName; Out = $outLine; Log = $log; Process = $p; Files = 0 }
+    }
+    $sw.Restart()
+    while ($jobs | Where-Object { -not $_.Process.HasExited }) {
+        Start-Sleep -Milliseconds 500
+        Set-GtaProgress 'translate' (1 - [Math]::Exp(-$sw.Elapsed.TotalSeconds / 10)) # it does not say how far it is
+    }
+    foreach ($job in $jobs) {
         # ps2_recomp exits nonzero on baseline data-as-code warnings; success is its completion line.
-        if (-not (Select-String -Path $log -Pattern 'Recompilation completed successfully' -Quiet)) { throw "recompile failed for $($toml.BaseName), see $log" }
-        "{0,-13} {1,6} files  {2:N0} s" -f $toml.BaseName, (Get-ChildItem $outLine -File).Count, $sw.Elapsed.TotalSeconds
+        if (-not (Select-String -LiteralPath $job.Log -Pattern 'Recompilation completed successfully' -Quiet)) {
+            if ((New-Object IO.DriveInfo $Root.Substring(0, 1)).AvailableFreeSpace -lt 500MB) { throw "Drive $($Root.Substring(0, 1)): is full. Make room, then start this again: what is finished is kept." }
+            throw "Translating the game failed ($($job.Name)).`nLog file: $($job.Log)"
+        }
+        "{0,-13} {1,6} files  {2:N0} s" -f $job.Name, [IO.Directory]::GetFiles($job.Out).Count, ($job.Process.ExitTime - $job.Process.StartTime).TotalSeconds
     }
 }
 
 if (Step 9 'generate the glue') {
+    Set-GtaProgress 'connect'
     & (Join-Path $native 'Generate-NativeGlue.ps1')
 }
 
-if (Step 10 'compile gta_sa_native (45 minutes to 2 hours the first time)') {
+if (Step 10 'compile gta_sa_native (10 minutes to an hour the first time)') {
     Remove-StaleBuild (Join-Path $native 'build')
     # AVX2 stays off: with it an MSVC fault draws wrong colours (solid yellow/red/green sky and fog, missing ground).
     & (Join-Path $PSScriptRoot 'Compile-Port.ps1') -Native $native -Runtime $Ps2Recomp -Vs $vs -LogDir (Join-Path $Root 'Logs\builder') `

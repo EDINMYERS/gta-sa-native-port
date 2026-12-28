@@ -60,15 +60,25 @@ public static class GtaSaChunkAliasScanner
 
     sealed class Owner { public string Fn; public uint Start, End; public List<uint> Cases = new List<uint>(); }
 
-    static Owner ScanOwner(string path, string expectedFn)
+    // The real functions of one generated file: <fn>.cpp with one function, or batch_<address>.cpp with many (batch_guest_kb).
+    static List<Owner> ScanFile(string path)
     {
-        var o = new Owner();
+        string only = Path.GetFileNameWithoutExtension(path);
+        bool batch = only.StartsWith("batch_", StringComparison.Ordinal);
+        var found = new List<Owner>();
+        Owner o = null;              // the function being read; null = skip to the next one
         bool gotAddr = false, inSwitch = false;
         using (var sr = new StreamReader(path, Encoding.UTF8, false, 1 << 16))
         {
             string line;
             while ((line = sr.ReadLine()) != null)
             {
+                if (line.StartsWith("// Function: ", StringComparison.Ordinal))
+                {
+                    o = new Owner(); gotAddr = false; inSwitch = false;
+                    continue;
+                }
+                if (o == null) { if (!batch) break; continue; }
                 if (!gotAddr)
                 {
                     var m = AddrRx.Match(line);
@@ -81,7 +91,8 @@ public static class GtaSaChunkAliasScanner
                     {
                         int p = line.IndexOf('(');
                         o.Fn = p > 5 ? line.Substring(5, p - 5) : "";
-                        if (o.Fn != expectedFn) return null;
+                        if (batch ? IsChunk(o.Fn) : o.Fn != only) { o = null; continue; }
+                        if (o.End > o.Start) found.Add(o);
                     }
                     continue;
                 }
@@ -89,15 +100,15 @@ public static class GtaSaChunkAliasScanner
                 if (!inSwitch)
                 {
                     if (t == "switch (ctx->pc) {") inSwitch = true;
-                    else if (t.StartsWith("ctx->pc =", StringComparison.Ordinal)) break;
+                    else if (t.StartsWith("ctx->pc =", StringComparison.Ordinal)) o = null;
                     continue;
                 }
-                if (t.StartsWith("default:", StringComparison.Ordinal) || t == "}") break;
+                if (t.StartsWith("default:", StringComparison.Ordinal) || t == "}") { o = null; continue; }
                 var cm = CaseRx.Match(line);
                 if (cm.Success && cm.Groups[1].Value == cm.Groups[2].Value) o.Cases.Add(Convert.ToUInt32(cm.Groups[1].Value, 16));
             }
         }
-        return (gotAddr && o.Fn != null && o.End > o.Start) ? o : null;
+        return found;
     }
 
     public static HashSet<string> ReadDeclarations(string header)
@@ -111,7 +122,7 @@ public static class GtaSaChunkAliasScanner
         return set;
     }
 
-    // genDir: folder with one <fn>.cpp per recompiled function plus register_functions.cpp.
+    // genDir: folder with one <fn>.cpp per recompiled function, or batch_<address>.cpp files with many, plus register_functions.cpp.
     // declared: optional set of owner symbols that may be referenced (null = no check).
     public static GtaSaChunkAliasResult Build(string genDir, HashSet<string> declared)
     {
@@ -120,14 +131,13 @@ public static class GtaSaChunkAliasScanner
         foreach (var f in Directory.EnumerateFiles(genDir, "*.cpp", SearchOption.TopDirectoryOnly))
         {
             string fn = Path.GetFileNameWithoutExtension(f);
-            if (fn == "register_functions" || IsChunk(fn) || fn.IndexOf("_0x", StringComparison.Ordinal) < 0) continue;
+            if (!fn.StartsWith("batch_", StringComparison.Ordinal) && (fn == "register_functions" || IsChunk(fn) || fn.IndexOf("_0x", StringComparison.Ordinal) < 0)) continue;
             files.Add(f);
         }
         var bag = new ConcurrentBag<Owner>();
         Parallel.ForEach(files, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount }, f =>
         {
-            var o = ScanOwner(f, Path.GetFileNameWithoutExtension(f));
-            if (o != null) bag.Add(o);
+            foreach (var o in ScanFile(f)) bag.Add(o);
         });
         var owners = new List<Owner>(bag);
         owners.Sort((a, b) => a.Start != b.Start ? a.Start.CompareTo(b.Start) : string.CompareOrdinal(a.Fn, b.Fn));

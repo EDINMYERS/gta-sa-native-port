@@ -125,7 +125,7 @@ Write-Host "ELF SHA-256 OK ($actualHash)"
 if (-not (Test-Path -LiteralPath $LogDir -PathType Container)) {
     New-Item -ItemType Directory -Path $LogDir | Out-Null
     if ($portable) { # Radeon RX 6900 XT: twice 15 s, once per place of the exe; closed before the end, it starts over next time
-        Show-Player ("The first start on a PC can take a little longer, because the graphics driver prepares itself: usually a second or two, on some graphics cards up to a minute. The game window may say 'Not responding'.`n`nPlease wait and do not close it.") 'Information'
+        Show-Player ("The first start on a PC can take a little longer, because the graphics driver prepares itself: usually a second or two, on some graphics cards up to two minutes. The game window may say 'Not responding'.`n`nPlease wait and do not close it.") 'Information'
     }
 }
 $LogDir = (Resolve-Path -LiteralPath $LogDir).ProviderPath
@@ -441,7 +441,8 @@ if ($player) {
                elseif ((Get-MatchCount -Files $logs -Pattern 'Failed to initialize graphic') -gt 0) {
                    "Windows could not open an OpenGL 3.3 window. Install the newest driver from the maker of the graphics card (NVIDIA, AMD or Intel)."
                } else { 'The game stopped because of an error.' }
-        Show-Player "$why`n`nCode: $exitText`nLog files: $LogDir"
+        Show-Player "$why`n`nCode: $exitText`nLog file: $errLog"
+        if (-not $portable) { exit 5 } # said already: the window of the setup only repeats it
     }
     exit 0
 }

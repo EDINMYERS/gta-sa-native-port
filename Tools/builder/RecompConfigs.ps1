@@ -2,13 +2,16 @@
 #   Export: the live TOMLs (main, mainx, 8 overlays) -> templates under -ConfigDir, with the project root replaced
 #           by {ROOT_FWD} (C:/x/y) and {ROOT_BS} (C:\\x\\y, TOML-escaped), and each function map (CSV) copied next to
 #           its template, referenced as {CONFIG}. Run once by the maintainer; the result is what the release ships.
-#   Render: templates -> TOMLs for a given root, ready for ps2_recomp. -Check renders with the current root and
+#   Render: templates -> TOMLs for a given root, ready for ps2_recomp, with what makes the installation faster: files of many
+#           functions (-BatchKB of guest code each, 0 = one file for each function), and in CREDITS no second copy of its longest
+#           function for every piece of it (206 MB of code for 29 KB). -Check renders with the current root and
 #           compares with the live TOMLs (must be identical, except ghidra_output, which points into -ConfigDir).
 param(
     [ValidateSet('Export', 'Render', 'Check')][string]$Mode = 'Check',
     [string]$Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path,
     [string]$ConfigDir = (Join-Path $PSScriptRoot '..\..\Builds\config'),
-    [string]$OutDir = ''
+    [string]$OutDir = '',
+    [int]$BatchKB = 16
 )
 $ErrorActionPreference = 'Stop'
 $ConfigDir = [IO.Path]::GetFullPath($ConfigDir)
@@ -52,6 +55,12 @@ switch ($Mode) {
         New-Item -ItemType Directory -Force $OutDir | Out-Null
         foreach ($name in $jobs.Keys) {
             $t = [IO.File]::ReadAllText((Join-Path $ConfigDir "$name.toml.in"))
+            $more = ''
+            if ($BatchKB) { $more += "`nbatch_guest_kb = $BatchKB" }
+            if ($name -eq 'ovl_CREDITS') { $more += "`nfold_chunks_named = `"OVL_CREDITS_`"" }
+            $line = [regex]'(?m)^single_file_output = false(?=\r?$)'
+            if (-not $line.IsMatch($t)) { throw "$name.toml.in has no line single_file_output = false" }
+            $t = $line.Replace($t, "single_file_output = false$more", 1)
             [IO.File]::WriteAllText((Join-Path $OutDir "$name.toml"), (Render $t $Root $ConfigDir))
         }
         "rendered $($jobs.Count) configs to $OutDir"

@@ -4,6 +4,7 @@
 /*
 !/.gitignore
 !/README.md
+!/GUIDE.md
 !/MODS.md
 !/.gitattributes
 !/Play GTA San Andreas.cmd
@@ -19,6 +20,8 @@
 !/Builds/native/*.cpp
 !/Builds/native/*.manifest
 !/Builds/native/CMakeLists.txt
+!/Builds/native/compile_costs.txt
+!/Builds/native/version.txt
 !/Builds/native/hot_functions.txt
 !/Builds/native/padscripts/
 /Builds/config/rendered/

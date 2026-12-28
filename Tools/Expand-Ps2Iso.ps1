@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Iso,
     [string]$OutDir = '',
     [string[]]$Include = @('*'),
+    [scriptblock]$Progress, # called while it extracts, with the finished part (0 to 1)
     [switch]$List
 )
 $ErrorActionPreference = 'Stop'
@@ -61,7 +62,7 @@ try {
     $selected = $files | Where-Object { $p = $_.Path; $Include | Where-Object { $p -like $_ } } | Sort-Object Path
     if ($List) { $selected | Format-Table -AutoSize | Out-String -Width 200; return }
     if (-not $OutDir) { throw 'give -OutDir (or -List)' }
-    $total = 0L
+    $total = 0L; $all = [Math]::Max(1.0, [double]($selected | Measure-Object Size -Sum).Sum); $told = [Diagnostics.Stopwatch]::StartNew()
     foreach ($f in $selected) {
         $dest = Join-Path $OutDir ($f.Path -replace '/', '\')
         New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
@@ -75,6 +76,7 @@ try {
                 if ($n -le 0) { throw "unexpected end of image in $($f.Path)" }
                 $out.Write($buf, 0, $n)
                 $left -= $n
+                if ($Progress -and $told.ElapsedMilliseconds -gt 700) { & $Progress (($total + $f.Size - $left) / $all); $told.Restart() }
             }
         } finally { $out.Dispose() }
         $total += $f.Size

@@ -1,7 +1,7 @@
 # Mods and extras in this port
 
 All of them are written for this port. They were inspired by PC mods shown in videos, but no file and no code of any PC mod is in here: those change the PC program
-and cannot run in this version. Everything works with the keyboard and with a PS4 controller (hold the **PS button** and press the button in the table).
+and cannot run in this version. Every mod has a key and a button on a PS4 controller (hold the **PS button** and press the button in the table). The keys are tested; nobody has tried the controller buttons yet.
 
 State: 27 December 2026.
 
@@ -15,7 +15,7 @@ State: 27 December 2026.
 | Turn signals | Left, right, both together are the hazard lights | `,` and `.` | PS + L1 / R1 |
 | High beams | Stronger headlights | B | PS + Square |
 | Helmet | CJ puts on a helmet on a motorcycle and has his own hat back afterwards | by itself | by itself |
-| First person everywhere | Now also at the wheel, on a motorcycle and while swimming | F10 | PS + D-pad left |
+| First person in more places | Now also at the wheel, on a motorcycle and while swimming | F10 | PS + D-pad left |
 | Figures of the vehicles | Top speed, acceleration and seats in the list of vehicles for sale | F7 on foot | PS + D-pad right |
 | Your own number plate | Type up to 8 letters, last row of the list | F7 on foot | type on the keyboard |
 | Bets on street fights | Two people fight; the right bet pays double | F9 | PS + D-pad up |
@@ -50,13 +50,12 @@ State: 27 December 2026.
 | Mod | State |
 |---|---|
 | Destroy buildings with a rocket | Built and seen working. Switched off until it is proven that everything comes back after loading and that no mission breaks. To try it: `PS2X_GTA_MODS_DESTROY=1` |
-| First person with the parachute, in boats, planes and trucks | Built, not tested yet |
+| First person with the parachute, in boats, planes and trucks | Seen working in a test version: parachute, boat, helicopter, truck, plane on the ground. Not yet: a plane in the air |
 | Water with more glitter | Not started |
-| Easy installer | A window where you drop your `.iso`, and 15 to 20 minutes instead of 1 to 2 hours. In work |
 | Help bot | Planned: answers questions about installing and playing |
 | Online play through a server | Planned as a project of its own, so that the two players on one PC stay as they are |
 
-Still to be confirmed in play: the controller buttons of the mods, a won bet, most of the gas stations, two of the four houses.
+Still to be confirmed in play: the controller buttons of the mods, a won bet, drinks, the fuel can, the number plate on the car, first person while swimming, most of the gas stations, two of the four houses.
 
 ## Not possible
 
@@ -67,7 +66,9 @@ Still to be confirmed in play: the controller buttons of the mods, a won bet, mo
 
 ## Switch mods off
 
-Open PowerShell in the game's folder, set the switch and start the game from the same window, for example:
+**All of them:** open `Play GTA San Andreas.cmd`, press **Settings** and take the tick at **Extras on** away. It counts from the next start.
+
+**One of them:** open PowerShell in the game's folder, set the switch, start the game from the same window and press **Play**, for example:
 
 ```powershell
 $env:PS2X_GTA_MODS_FUEL = '0'
@@ -76,7 +77,7 @@ $env:PS2X_GTA_MODS_FUEL = '0'
 
 | Switch | Turns off |
 |---|---|
-| `PS2X_GTA_MODS=0` | everything on this page except two players |
+| `PS2X_GTA_MODS=0` | everything on this page except two players and the clouds |
 | `PS2X_GTA_MODS_FUEL`, `_SIGNALS`, `_HELMET`, `_BOOM`, `_BETS`, `_HOUSES`, `_HANDLING` `=0` | the mod of that name |
 | `PS2X_GTA_CLOUDS=0` | the clouds in the cities |
 | `PS2X_GTA_MODS_WEAPONS`, `_PEOPLE`, `_EVENTS`, `_JAIL`, `_SAVE` `=0` | weapons on the body, talks and fights, robberies, the cell, the save page after sleeping |
