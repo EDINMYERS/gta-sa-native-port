@@ -15,7 +15,7 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 
 Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** The yellow bars are work that is not in this version yet.
 Not in the picture: controllers. Every button of a PS4 pad answers, but nobody has played for long with one yet.
-Known faults and what changed last: [notes of 26 December](Documentation/changes_2026-12-26.md).
+Known faults and what changed last: [notes of 28 December](Documentation/changes_2026-12-28.md).
 
 **Did we get something wrong, or does it run differently for you?** [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues): what you did, what you saw, your processor and graphics card. Corrections are welcome; here is [how you can help](#how-you-can-help). Please attach no game files.
 
@@ -156,7 +156,7 @@ We test on one PC. You do not have to be a programmer; every item here helps.
 
 **If you write code**
 
-- Speed inside CJ's house and in other slow places (native versions of the 3D programs, branch `runtime`).
+- Speed in slow places (native versions of the 3D programs, branch `runtime`).
 - The installer on Windows in other languages, with little memory or a full drive.
 - Reading the code and telling us what is wrong. Small pull requests with one change each are the easiest to check: game and installer to the branch `project`, engine to the branch `runtime`.
 
@@ -168,12 +168,11 @@ We test on one PC. You do not have to be a programmer; every item here helps.
 
 Work in progress, playable from start to end of the map: the game boots, plays the intro, cutscenes and missions, saves and loads. 214 places have been visited in test tours; every
 mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in nearly all places,
-also on the Las Venturas Strip at night and at the beach; about 40 inside CJ's house. What changed last: [changes](Documentation/changes_2026-12-26.md).
+also on the Las Venturas Strip at night, at the beach and inside CJ's house. What changed last: [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
 
 **Known faults in this version**
 
 - Repaired on 27 December: a copy of CJ's weapons hung in the air where you had saved, one more with each save. Load an older save and the copies are gone; the next save is without them.
-- Inside CJ's house the game runs at about 40 fps instead of 60. A faster version reaches 60 in our tests; it is not in this version, because one check still fails.
 - Most missions have been started but not played to their end by us, and a controller has not been used for a long session.
 - The installation still compiles for a long time. A faster installer with its own window is being tested and is **not** in this version.
 
