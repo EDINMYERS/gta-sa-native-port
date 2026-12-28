@@ -197,7 +197,7 @@ also on the Las Venturas Strip at night and at the beach; 56 to 60 in the centre
 **Known faults in this version**
 
 - Repaired on 27 December: a copy of CJ's weapons hung in the air where you had saved, one more with each save. Load an older save and the copies are gone; the next save is without them.
-- Two rooms are slower than the rest: the lobby of the Jefferson motel (33 fps) and Burger Shot (43 fps).
+- One room is slower than the rest: Burger Shot (about 51 fps instead of 60).
 - During the installation the bar stands at about 20 % for some minutes while libraries are downloaded and the build is prepared. It is still working.
 - Most missions have been started but not played to their end by us, and a controller has not been used for a long session.
 - Nobody has tried yet: Windows 10, Windows in another language than English, 8 GB of memory, Intel processors, NVIDIA and Intel graphics, Windows on ARM, and the page that installs
