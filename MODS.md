@@ -25,7 +25,7 @@ State: 28 December 2026.
 | GTA 4 style handling | Softer springs, more roll, longer braking; off at the start | F7 in the vehicle | PS + D-pad right |
 | An officer opens the cell | At the end of the time in jail | by itself | by itself |
 | Drinks | Next to the meals in your pockets | F9 | PS + D-pad up |
-| Clouds | Along the horizon in every sunny weather; the PS2 game shows them in open country only | by itself | by itself |
+| Clouds | In the sky and low over the horizon in every sunny weather, by day and at dusk, in the cities too; the PS2 game shows them in open country only | by itself | by itself |
 | Fresher look and snow | **Off at the start: the game keeps its original colours.** One press: look, second: with snow, third: off | F8 | PS + Triangle |
 
 ### From the version before
