@@ -11,11 +11,11 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 
 ## Progress
 
-![Progress: the game 99 %, work list 15 of 23 steps](Documentation/progress.png)
+![Progress: the game 99 %, work list 18 of 23 steps](Documentation/progress.png)
 
 Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** The yellow bars are work that is not in this version yet.
 Not in the picture: controllers. Every button of a PS4 pad answers, but nobody has played for long with one yet.
-Known faults and what changed last: [notes of 28 December](Documentation/changes_2026-12-28.md).
+Known faults and what changed last: [notes of 29 December](Documentation/changes_2026-12-29.md) and [of 28 December](Documentation/changes_2026-12-28.md).
 
 **Did we get something wrong, or does it run differently for you?** [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues): what you did, what you saw, your processor and graphics card. Corrections are welcome; here is [how you can help](#how-you-can-help). Please attach no game files.
 
@@ -82,10 +82,14 @@ Keyboard, mouse and controller work at the same time; you can switch at any mome
 | **Mod menu: every mod on or off** | Insert | Cross |
 
 The keys are tested. The controller buttons of the mods are built, but nobody has tried them yet. An Xbox controller has no button for them: Windows keeps its guide button for itself.
+The mod menu opens on foot, not during a mission.
 
 ## 5. Mods
 
 **[The complete list](MODS.md)**: every mod in this version, its key and how to switch it off, the ones that are still coming, and the ones that are not possible.
+
+New: rockets and tank shells bring down houses (never during a mission), and first person also works while swimming, in free fall, under the parachute and in planes, helicopters and boats. The colours are those of the original game;
+the fresher look is off until you press F8.
 
 ## 6. Settings
 
@@ -102,7 +106,7 @@ In the window before the game: **Settings**. In the game: Esc, **Display**, then
 
 **It is too slow?** Try in this order: Anti Aliasing to FXAA or off, a lower resolution with Upscaling on, then Frame Limiter on.
 
-**Play without the mods?** Open `Play GTA San Andreas.cmd`, press **Settings** and take the tick at **Extras on** away. It counts from the next start. (The same as the line `Mods = 0` in `Runtime\run_2026-11-28\settings.ini`.) Only the clouds in the cities stay; [MODS.md](MODS.md#switch-mods-off) says how to switch them off.
+**Play without the mods?** Open `Play GTA San Andreas.cmd`, press **Settings** and take the tick at **Extras on** away. It counts from the next start. (The same as the line `Mods = 0` in `Runtime\run_2026-11-28\settings.ini`.) [MODS.md](MODS.md#switch-mods-off) says how to switch off a single one.
 
 ## 7. Update to a new version
 
@@ -122,7 +126,7 @@ powershell -ExecutionPolicy Bypass -File Tools\port\Make-Portable.ps1 -Out D:\GT
 
 Copy the folder `D:\GTASA` to the other PC and open `Play GTA San Andreas.cmd` in it. **This folder is for your own PCs only.** It contains the game; do not share it.
 
-**Legion Go, Steam Deck and other devices with SteamOS: not supported yet, nobody has tried it.** You can see now whether your device would be good enough. Switch to desktop mode, open Konsole and enter:
+**Legion Go, Steam Deck and other devices with SteamOS: nobody has tried it yet.** A script brings your finished game from your PC to your own device, over your Wi-Fi at home: [the way, step by step](Tools/steamos/LEGION.md). You can see before that whether your device would be good enough. Switch to desktop mode, open Konsole and enter:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/EDINMYERS/gta-sa-native-port/project/Tools/steamos/check-my-device.sh
@@ -192,7 +196,7 @@ We test on one PC. You do not have to be a programmer; every item here helps.
 
 Work in progress. You can play in the whole map: the game boots, plays the intro, cutscenes and missions, saves and loads. 310 places have been visited in test tours; every
 mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in most of the places we measured,
-also on the Las Venturas Strip at night and at the beach; 56 to 60 in the centre of Los Santos in the rain, 60 inside CJ's house. What changed last: [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
+also on the Las Venturas Strip at night and at the beach; 56 to 60 in the centre of Los Santos in the rain, 60 inside CJ's house. What changed last: [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
 
 **Known faults in this version**
 

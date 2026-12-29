@@ -1,3 +1,3 @@
 # Change the line below at every release that changes something outside this folder (the runtime, Builds\config, Tools):
 # the window of players who have the game already then offers "Update the game". It compares the files of this folder only.
-2026-12-28, 20:00
+2026-12-29, 02:52

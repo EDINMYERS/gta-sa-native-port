@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Checks whether a handheld or PC with SteamOS (or another Linux) could run and build this port.
+# Checks whether a handheld or PC with SteamOS (or another Linux) is good enough for this port. There are two ways:
+#   1. The finished game comes over from your Windows PC: 5 GB of free space (LEGION.md, next to this file, has the steps).
+#   2. The game is built on the device itself: 30 GB of free space. There is no installer for this way yet.
 # It only reads: nothing is installed, changed or sent. No name, serial number or path of yours is printed.
 # Start:  bash check-my-device.sh
 # CHECK_ROOT is only for testing this script on another machine.
@@ -8,8 +10,8 @@ R="${CHECK_ROOT:-}"
 NEED_GL=45            # OpenGL 4.5
 NEED_THREADS=8       # fewer would work too, but the compile would take very long
 NEED_RAM_GB=11       # 16 GB devices show less: a part of it belongs to the graphics
-NEED_DISK_PLAY=10    # finished game folder: about 7 GB
-NEED_DISK_BUILD=30   # finished folder, compiler, libraries and room to work
+NEED_DISK_PLAY=5     # way 1: the finished game is 4.3 GB
+NEED_DISK_BUILD=30   # way 2: your disc image, the game, compiler, libraries and room to work; an estimate
 
 read1() { [ -r "$R$1" ] && tr -d '\0' < "$R$1" | head -n 1 | sed 's/[[:space:]]*$//'; }
 have()  { command -v "$1" > /dev/null 2>&1; }
@@ -71,9 +73,10 @@ say() { # title, problems...
     if [ $# -eq 0 ]; then echo "  YES  $t"; else echo "  NO   $t"; for p in "$@"; do echo "         - $p"; done; fi
 }
 echo "Is the device good enough?"
-say "to play a copy that was made on a Windows PC (through Proton)" "${problems_play[@]}"
-say "to build the game itself, straight from GitHub" "${problems_build[@]}"
+say "Way 1: the finished game comes over from your Windows PC and needs $NEED_DISK_PLAY GB of free space here." "${problems_play[@]}"
+say "Way 2: the game is built on this device itself and needs $NEED_DISK_BUILD GB of free space here." "${problems_build[@]}"
 for n in "${notes[@]}"; do echo "  Note: $n"; done
 echo
-echo "This looks only at the device. The port itself has NOT been tried on SteamOS yet, and there is no installer for it so far."
-echo "Send a photo or a copy of this text, so we know what to prepare."
+echo "This looks only at the device. Nobody has played the port on SteamOS yet."
+echo "The steps of way 1 are in Tools/steamos/LEGION.md on the page of the project. Way 2 has no installer yet."
+echo "Did you try it? Tell us what happened, with a photo or a copy of this text."

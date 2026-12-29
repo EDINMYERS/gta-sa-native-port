@@ -542,7 +542,13 @@ namespace detail
                       << " (userPause=" << int(rd8(rdram, kUserPause)) << " codePause=" << int(rd8(rdram, kCodePause))
                       << " cutscene=" << int(rd8(rdram, kCutsceneRunning)) << ")" << std::endl;
         }
-        s_origUpdatePads(rdram, ctx, rt);
+        const uint32_t ra = getRegU32(ctx, 31), sp = getRegU32(ctx, 29);
+        {
+            const ps2x_checkpoint::Hold hold; // as in gta_sa_wheels.inc: the game must not go on in between
+            s_origUpdatePads(rdram, ctx, rt);
+        }
+        if (ctx->pc == ra && getRegU32(ctx, 29) == sp)
+            gta_sa_mods::afterPads(rdram); // before the wheels look: PS button + something is not for the game
     }
 #endif
 } // namespace detail

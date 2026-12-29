@@ -38,6 +38,7 @@ inline void keys();
 inline void draw(float x, float y, float w, float h);
 inline void reset(uint8_t *m);
 inline bool inHouse();
+inline float wayTo(const uint8_t *m, int32_t handle, const float (&at)[3]);
 inline void closed(gta_sa_mods::detail::State &s);
 inline void tidy(gta_sa_mods::detail::State &s);
 inline void hideMarks(uint8_t *m, const gta_sa_mods::detail::State &s);
@@ -45,6 +46,10 @@ inline std::vector<uint32_t> oldMarks(const uint8_t *m);
 inline bool choose(const uint8_t *m, gta_sa_mods::detail::State &s, int what, int price);
 inline void frame(uint8_t *m, gta_sa_mods::detail::State &s, bool run, double passed, double now);
 inline bool idle(uint8_t *m, gta_sa_mods::detail::State &s, bool onFoot, double passed, double now);
+inline bool missionOn(const uint8_t *m);
+inline bool mission(uint8_t *m, gta_sa_mods::detail::State &s, bool onFoot, double now);
+inline void rebuildAll(uint8_t *m);
+inline void tidy(gta_sa_mods::detail::State &s);
 }
 
 namespace gta_sa_mods
@@ -90,12 +95,12 @@ namespace detail
     }
 
     // ---- the mod menu (Insert): every mod on or off, kept beside the settings of the port ----
-    enum Mod { kModAll, kModWeapons, kModShop, kModSleep, kModPhone, kModFuel, kModSignals, kModHelmet, kModView, kModHouses, kModBets, kModPeople, kModJail, kModTired, kModBoom, kModClouds, kModLook, kModFps, kModCount };
+    enum Mod { kModAll, kModWeapons, kModShop, kModSleep, kModPhone, kModFuel, kModSignals, kModHelmet, kModView, kModHouses, kModBets, kModPeople, kModJail, kModTired, kModBoom, kModDestroy, kModClouds, kModLook, kModFps, kModCount };
     struct ModRow { const char *key, *variable; };
     // A variable of the environment decides the state at the start of one run; the menu can still change it.
     inline constexpr ModRow kModRows[kModCount] = {{"All", nullptr}, {"Weapons", "PS2X_GTA_MODS_WEAPONS"}, {"Vehicles", nullptr}, {"Sleep", nullptr}, {"Phone", nullptr}, {"Fuel", "PS2X_GTA_MODS_FUEL"},
         {"Signals", "PS2X_GTA_MODS_SIGNALS"}, {"Helmet", "PS2X_GTA_MODS_HELMET"}, {"FirstPerson", nullptr}, {"Houses", "PS2X_GTA_MODS_HOUSES"}, {"Bets", "PS2X_GTA_MODS_BETS"}, {"People", "PS2X_GTA_MODS_PEOPLE"},
-        {"Jail", nullptr}, {"Tired", nullptr}, {"Explosions", "PS2X_GTA_MODS_BOOM"}, {"Clouds", nullptr}, {"Look", nullptr}, {"Fps", nullptr}};
+        {"Jail", nullptr}, {"Tired", nullptr}, {"Explosions", "PS2X_GTA_MODS_BOOM"}, {"Destroy", "PS2X_GTA_MODS_DESTROY"}, {"Clouds", nullptr}, {"Look", nullptr}, {"Fps", nullptr}};
     inline std::atomic<bool> s_mod[kModCount];
     inline bool on(int mod) { return s_mod[kModAll].load(std::memory_order_relaxed) && s_mod[mod].load(std::memory_order_relaxed); }
 
@@ -131,7 +136,7 @@ namespace detail
         // arrest
         bool arrested = false;
         double freeSince = 0, jailLeft = 0, lastTick = 0;
-        float outside[3] = {};
+        float outside[3] = {}; int outsideArea = 0;
         int32_t officer = 0; // who opens the cell
         // shop
         int32_t bought = 0;
@@ -150,7 +155,8 @@ namespace detail
         double menuSince = 0;
         bool swept = false;
         float listAt[3] = {}; // where CJ was when a list opened
-        bool controlsBack = false;
+        bool closing = false; // a list was closed by a scene or the pause menu
+        bool mission = false; // one runs: nothing of ours but what cannot be in its way
     };
     // Vehicles left at a place for good. They outlive a loaded game, so they are not part of State.
     struct Parked { int model = 0, first = 0, second = 0; float x = 0, y = 0, z = 0, heading = 0; int32_t handle = 0; };
@@ -247,6 +253,15 @@ namespace detail
         s.script = script;
         s.scriptSince = now;
         s.asleep.clear();
+    }
+    // The object of a handle, 0 = there is none (any more).
+    inline uint32_t objectOf(const uint8_t *m, int32_t handle)
+    {
+        const uint32_t pool = rd<uint32_t>(m, kObjectPool), index = static_cast<uint32_t>(handle) >> 8;
+        if (handle <= 0 || !validPtr(pool) || index >= rd<uint32_t>(m, pool + 8u))
+            return 0;
+        const uint32_t first = rd<uint32_t>(m, pool), flags = rd<uint32_t>(m, pool + 4u), object = first + index * kObjectSize;
+        return validPtr(flags) && rd<uint8_t>(m, flags + index) == (handle & 0xFF) && validPtr(object) ? object : 0u;
     }
     // 0 = saved games are written and loaded as before 2026-12-27, for tests.
     inline bool cleanSaves()
@@ -358,6 +373,8 @@ namespace detail
     // ---- between the game thread and the window thread ----
     enum Key { kNone = 0, kSleep = 1, kShop = 2, kUp = 4, kDown = 8, kEnter = 16, kTestJail = 32, kPhone = 64, kView = 128, kMods = 256 };
     inline std::atomic<int> s_keys{0};
+    inline double &atTheDoor() { static double until = 0; return until; } // CJ stands at a door of ours: Triangle is for it, not for a car nearby
+    inline bool &rawTriangle() { static bool down = false; return down; }
     inline std::atomic<int> s_look{0}; // 0 off: the picture of the game as it is, 1 on, 2 with snow
     inline std::atomic<bool> s_menuOpen{false}, s_playing{false}; // playing: no menu, no scene of the game
     inline std::atomic<int> s_menuKind{0}, s_menuRow{0}, s_money{0}, s_jail{0}, s_meals{0}, s_drinks{0}, s_job{0}, s_jobTime{0}, s_jobWay{0};
@@ -367,6 +384,64 @@ namespace detail
     {
         s_noteUntil.store(seconds() + howLong, std::memory_order_relaxed);
         s_note.store(text, std::memory_order_release);
+    }
+
+    // ---- controllers ----
+    // PS button held: the D-pad, L1, R1, Square and Triangle are ours. The game must not see them (L1 shoots out of a car, the D-pad gives
+    // orders to the gang), nor what is pressed while a list is open, until each is let go: afterPads() takes them out of what the game has just read.
+    // Both threads ask here. Like the runtime's own reading: nothing while another window is in front.
+    struct PadButton { int button; uint32_t field; bool withPs; }; // raylib's number, its place in the game's CControllerState
+    inline constexpr PadButton kPadButtons[] = {
+        {GAMEPAD_BUTTON_LEFT_FACE_UP, 0x10u, true},      {GAMEPAD_BUTTON_LEFT_FACE_DOWN, 0x12u, true},   {GAMEPAD_BUTTON_LEFT_FACE_LEFT, 0x14u, true},
+        {GAMEPAD_BUTTON_LEFT_FACE_RIGHT, 0x16u, true},   {GAMEPAD_BUTTON_LEFT_TRIGGER_1, 0x08u, true},   {GAMEPAD_BUTTON_RIGHT_TRIGGER_1, 0x0Cu, true},
+        {GAMEPAD_BUTTON_RIGHT_FACE_LEFT, 0x1Cu, true},   {GAMEPAD_BUTTON_RIGHT_FACE_UP, 0x1Eu, true},    {GAMEPAD_BUTTON_RIGHT_FACE_DOWN, 0x20u, true},
+        {GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, 0x22u, false}, {GAMEPAD_BUTTON_MIDDLE, 0u, false}};
+    inline constexpr uint32_t kPadCount = static_cast<uint32_t>(sizeof(kPadButtons) / sizeof(kPadButtons[0])), kPs = 1u << (kPadCount - 1u);
+    inline uint32_t bitOf(int button)
+    {
+        for (uint32_t i = 0; i < kPadCount; ++i)
+            if (kPadButtons[i].button == button)
+                return 1u << i;
+        return 0;
+    }
+    inline std::atomic<uint32_t> s_testPad{0}, s_padTaken{0};
+    inline bool padTest() // tests only: controller 0 is what the pad script presses (PS2X_PAD_LIVE), its PS button the Pause key
+    {
+        static const bool on = setting("PS2X_GTA_MODS_PADTEST", 0) != 0;
+        return on;
+    }
+    inline uint32_t padNow(int pad)
+    {
+        if (padTest())
+            return pad == 0 ? s_testPad.load(std::memory_order_relaxed) | (IsKeyDown(KEY_PAUSE) ? kPs : 0u) : 0u;
+        static const bool background = setting("PS2X_PAD_BACKGROUND", 0) != 0;
+        if (!IsGamepadAvailable(pad) || !(background || IsWindowFocused()))
+            return 0;
+        uint32_t down = 0;
+        for (uint32_t i = 0; i < kPadCount; ++i)
+            down |= IsGamepadButtonDown(pad, kPadButtons[i].button) ? 1u << i : 0u;
+        return down;
+    }
+    struct PadView { uint32_t down[4] = {}, before[4] = {}; }; // window thread, one look per picture
+    inline PadView &pads()
+    {
+        static PadView v;
+        return v;
+    }
+    inline bool padDown(int pad, int button) { return (pads().down[pad] & bitOf(button)) != 0; }
+    inline bool padPressed(int pad, int button) { return (pads().down[pad] & ~pads().before[pad] & bitOf(button)) != 0; }
+    inline void lookAtPads()
+    {
+        PadView &v = pads();
+        for (int pad = 0; pad < 4; ++pad)
+        {
+            v.before[pad] = v.down[pad];
+            v.down[pad] = padNow(pad);
+            if ((v.down[pad] & kPs) != 0) // a short tap, down and up between two looks of the game
+                for (uint32_t i = 0; i < kPadCount; ++i)
+                    if (kPadButtons[i].withPs && (v.down[pad] & ~v.before[pad] & 1u << i) != 0)
+                        s_padTaken.fetch_or(1u << i, std::memory_order_relaxed);
+        }
     }
 
     struct Offer { const char *name; int model, price; };
@@ -389,7 +464,7 @@ namespace detail
     inline constexpr Offer kModList[kModCount] = {{"ALL MODS", kModAll, 0}, {"Weapons on the body", kModWeapons, 0}, {"Buy and work on vehicles (F7)", kModShop, 0}, {"Sleep and save (F6)", kModSleep, 0},
                                                   {"Phone, pizza job (F9)", kModPhone, 0}, {"Fuel", kModFuel, 0}, {"Turn signals, high beams", kModSignals, 0}, {"Helmet", kModHelmet, 0},
                                                   {"First person (F10)", kModView, 0}, {"Houses in Grove Street", kModHouses, 0}, {"Bets on street fights", kModBets, 0}, {"Livelier streets", kModPeople, 0},
-                                                  {"Jail after an arrest", kModJail, 0}, {"Tired at low health", kModTired, 0}, {"Stronger explosions", kModBoom, 0}, {"Clouds in the cities", kModClouds, 0},
+                                                  {"Jail after an arrest", kModJail, 0}, {"Tired at low health", kModTired, 0}, {"Stronger explosions", kModBoom, 0}, {"Rockets bring down houses", kModDestroy, 0}, {"Clouds in the cities", kModClouds, 0},
                                                   {"Fresh look, snow (F8)", kModLook, 0}, {"FPS counter (F5)", kModFps, 0}};
     inline constexpr int kVehicleCount = static_cast<int>(sizeof(kVehicles) / sizeof(kVehicles[0]));
     inline constexpr int kPhoneCount = static_cast<int>(sizeof(kPhoneList) / sizeof(kPhoneList[0]));
@@ -401,6 +476,7 @@ namespace detail
     // The number plate of the vehicles CJ buys: typed in the list of vehicles, kept beside the settings. The window thread writes it while
     // s_typing is set, the game thread reads it only when it is not.
     inline std::atomic<bool> s_typing{false};
+    inline constexpr const char *kSwitchedOff = "Switched off in the mod menu (Insert)";
     inline char s_plate[9] = "GROVE 4L";
     inline std::string plateFile()
     {
@@ -500,12 +576,23 @@ namespace detail
             std::fclose(f);
         }
     }
+    inline int s_at = -1; // the next letter, -1 = nobody types. Window thread
+    inline char s_plateBefore[9] = "";
+    inline void typingEnded() // window thread: a scene, the pause menu or a walk closed the list before ENTER
+    {
+        if (s_at < 0)
+            return;
+        s_at = -1;
+        std::memcpy(s_plate, s_plateBefore, sizeof(s_plate));
+        if (logging())
+            std::fprintf(stderr, "[mods] plate not confirmed: %s again\n", s_plate);
+    }
     inline void typePlate() // window thread, while s_typing
     {
-        static int s_at = -1;
         if (s_at < 0)
         {
             s_at = 0;
+            std::memcpy(s_plateBefore, s_plate, sizeof(s_plate));
             std::memset(s_plate, ' ', 8);
         }
         const auto put = [](char c) { if (s_at < 8) s_plate[s_at++] = c; };
@@ -520,9 +607,7 @@ namespace detail
         bool back = IsKeyPressed(KEY_BACKSPACE), done = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
         for (int pad = 0; pad < 4; ++pad) // D-pad: up and down change the letter, right = the next one, left = back; X = done
         {
-            if (!IsGamepadAvailable(pad))
-                continue;
-            const auto pressed = [pad](int button) { return IsGamepadButtonPressed(pad, button); };
+            const auto pressed = [pad](int button) { return padPressed(pad, button); };
             const int by = pressed(GAMEPAD_BUTTON_LEFT_FACE_UP) ? 1 : pressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN) ? -1 : 0;
             if (by != 0)
             {
@@ -553,9 +638,12 @@ namespace detail
     inline ps2x::overlay::Fn s_next = nullptr;
     inline void overlay(PS2Runtime &rt, float x, float y, float w, float h)
     {
+        lookAtPads();
         const bool typing = s_typing.load(std::memory_order_acquire);
         if (typing)
             typePlate();
+        else
+            typingEnded();
         int keys = 0;
         keys |= IsKeyPressed(KEY_F6) ? kSleep : 0;
         keys |= IsKeyPressed(KEY_F7) ? kShop : 0;
@@ -569,14 +657,12 @@ namespace detail
             keys |= IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) ? kEnter : 0;
             keys |= IsKeyPressed(KEY_BACKSPACE) ? kShop : 0;
         }
-        // Controller: hold the PS button (Guide on an Xbox one; the game has no use for it) and press the D-pad or Triangle.
+        // Controller: hold the PS button (the game has no use for it) and press the D-pad or Triangle. Windows keeps the Guide button of an Xbox one to itself.
         gta_sa_mods2::keys();
         bool lookKey = IsKeyPressed(KEY_F8);
         for (int pad = 0; pad < 4; ++pad)
         {
-            if (!IsGamepadAvailable(pad))
-                continue;
-            const auto pressed = [pad](int button) { return IsGamepadButtonPressed(pad, button); };
+            const auto pressed = [pad](int button) { return padPressed(pad, button); };
             if (s_menuOpen.load(std::memory_order_relaxed))
             {
                 keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_UP) ? kUp : 0;
@@ -584,7 +670,7 @@ namespace detail
                 keys |= pressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN) ? kEnter : 0;
                 keys |= pressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) || pressed(GAMEPAD_BUTTON_RIGHT_FACE_UP) ? kShop : 0;
             }
-            else if (IsGamepadButtonDown(pad, GAMEPAD_BUTTON_MIDDLE))
+            else if (padDown(pad, GAMEPAD_BUTTON_MIDDLE))
             {
                 keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_UP) ? kPhone : 0;
                 keys |= pressed(GAMEPAD_BUTTON_LEFT_FACE_RIGHT) ? kShop : 0;
@@ -599,7 +685,11 @@ namespace detail
         static const bool test = setting("PS2X_GTA_MODS_TEST", 0) != 0;
         keys |= test && IsKeyPressed(KEY_END) ? kTestJail : 0;
         if (keys != 0)
+        {
             s_keys.fetch_or(keys, std::memory_order_release);
+            if (logging())
+                std::fprintf(stderr, "[mods] key %d\n", keys);
+        }
         if (lookKey && s_mod[kModAll].load(std::memory_order_relaxed))
         {
             const int next = (s_look.load(std::memory_order_relaxed) + 1) % 3;
@@ -734,7 +824,7 @@ namespace detail
     inline void closeShop(State &s)
     {
         s_menuOpen.store(false, std::memory_order_release);
-        add(s, [](Code &c) { c.wait(250); controls(c, true); }, [&s](const Results &) { s.busy = false; });
+        add(s, [](Code &c) { c.wait(250); }, [&s](const Results &) { s.busy = false; });
     }
     inline bool position(const uint8_t *m, float (&at)[3]);
     inline void openShop(const uint8_t *m, State &s, int kind)
@@ -743,7 +833,8 @@ namespace detail
         position(m, s.listAt);
         s_menuKind.store(kind, std::memory_order_relaxed);
         s_menuRow.store(0, std::memory_order_relaxed);
-        add(s, [](Code &c) { controls(c, false); c.op(0x010B).i8(0).local(0); }, [](const Results &r) {
+        // CJ stands still because afterPads() keeps the keys from the game: the game's own switch belongs to the missions.
+        add(s, [](Code &c) { c.op(0x010B).i8(0).local(0); }, [](const Results &r) {
             s_money.store(r.i[0], std::memory_order_relaxed);
             s_menuOpen.store(true, std::memory_order_release);
             if (logging())
@@ -753,7 +844,11 @@ namespace detail
     inline void pay(State &s, int price)
     {
         add(s, [price](Code &c) { c.op(0x0109).i8(0).i32(static_cast<uint32_t>(-price)); c.op(0x010B).i8(0).local(0); },
-            [](const Results &r) { s_money.store(r.i[0], std::memory_order_relaxed); });
+            [price](const Results &r) {
+                s_money.store(r.i[0], std::memory_order_relaxed);
+                if (logging() && price != 0)
+                    std::fprintf(stderr, "[mods] paid %d, money %d\n", price, r.i[0]);
+            });
     }
     // A free place for a vehicle near CJ: level with him, nothing between him and it, no vehicle or object in it. The first
     // one that is free is taken; without one there is a note and nothing is bought.
@@ -840,7 +935,9 @@ namespace detail
         }
         s_menuOpen.store(false, std::memory_order_release);
         findRoom(s, r, [&s, o, then](const Place &p) {
-            const int32_t before = s.bought;
+            // What is parked for good is not given back: its place in that list looks after it.
+            const auto &kept = parked();
+            const int32_t before = std::any_of(kept.begin(), kept.end(), [&s](const Parked &p) { return p.handle == s.bought; }) ? 0 : s.bought;
             s.bought = 0;
             add(s, [before, o](Code &c) {
                 if (before != 0)
@@ -853,9 +950,10 @@ namespace detail
                 c.op(0x00A5).shortest(o.model).f(p.x).f(p.y).f(p.z + 0.1f).local(3);
                 c.op(0x0175).local(3).f(p.heading);
                 c.op(0x0249).shortest(o.model);
-            }, [&s, o](const Results &r) {
+            }, [&s, o, job = static_cast<bool>(then)](const Results &r) {
                 s.bought = r.i[3];
-                s_lastModel = o.model;
+                if (!job)
+                    s_lastModel = o.model;
                 if (logging())
                     std::fprintf(stderr, "[mods] bought %s, vehicle %d\n", o.name, r.i[3]);
             });
@@ -880,15 +978,19 @@ namespace detail
                     [&s, car](const Results &a) {
                         Parked p;
                         p.model = a.i[0], p.first = a.i[1], p.second = a.i[2], p.heading = a.f(3), p.handle = static_cast<int32_t>(car);
-                        add(s, [car](Code &c) { c.op(0x00AA).i32(car).local(0).local(1).local(2); }, [p](const Results &at) mutable {
+                        add(s, [car](Code &c) { c.op(0x00AA).i32(car).local(0).local(1).local(2); }, [&s, p](const Results &at) mutable {
                             p.x = at.f(0), p.y = at.f(1), p.z = at.f(2);
                             auto &all = parked();
                             size_t place = all.size();
                             for (size_t i = 0; i < all.size(); ++i)
                                 if (all[i].handle == p.handle)
                                     place = i;
-                            if (place == all.size() && all.size() >= 8u)
+                            if (place == all.size() && all.size() >= 8u) // the ninth takes the place of the first, which is the game's again
+                            {
+                                if (const int32_t first = all.front().handle; first > 0)
+                                    add(s, [first](Code &c) { c.op(0x01C3).i32(static_cast<uint32_t>(first)); });
                                 all.erase(all.begin()), --place;
+                            }
                             if (place == all.size())
                                 all.push_back(p);
                             else
@@ -942,6 +1044,8 @@ namespace detail
         default: return 0;
         }
     }
+    // In a mission nothing is loaded or given back: 0249 would take a model away that the mission has asked for and waits for. CJ's own weapons are in memory.
+    inline bool loaded(const uint8_t *m, int model) { return (rd<uint8_t>(m, 0x007C4806u + 12u * static_cast<uint32_t>(model)) & 7u) == 1u; } // as command 0248
     inline void weapons(const uint8_t *m, State &s, int32_t handle, bool visible)
     {
         int32_t want[3] = {};
@@ -966,15 +1070,21 @@ namespace detail
             if (want[i] == s.shown[i])
                 continue;
             const int32_t old = s.objects[i], model = want[i];
+            const bool mission = s.mission;
+            if (mission && model != 0 && !loaded(m, model))
+                continue;
             s.shown[i] = model;
             s.objects[i] = 0;
-            add(s, [old, model, handle](Code &c) {
+            add(s, [old, model, handle, mission](Code &c) {
                 if (old != 0)
                     c.op(0x0108).i32(static_cast<uint32_t>(old));
                 if (model == 0)
                     return;
-                c.op(0x0247).shortest(model);
-                c.op(0x038B);
+                if (!mission)
+                {
+                    c.op(0x0247).shortest(model);
+                    c.op(0x038B);
+                }
                 c.op(0x04C4).i32(static_cast<uint32_t>(handle)).f(0.0f).f(0.0f).f(3.0f).local(0).local(1).local(2);
             }, [&s](const Results &r) {
                 for (int k = 0; k < 3; ++k)
@@ -982,13 +1092,14 @@ namespace detail
             });
             if (model == 0)
                 continue;
-            add(s, [&s, model, handle, i](Code &c) {
+            add(s, [&s, model, handle, i, mission](Code &c) {
                 c.op(0x0107).shortest(model).f(s.above[0]).f(s.above[1]).f(s.above[2]).local(3);
                 c.op(0x0382).local(3).i8(0);
                 c.op(0x069B).local(3).i32(static_cast<uint32_t>(handle));
                 for (const float v : kPlace[i])
                     c.f(v);
-                c.op(0x0249).shortest(model);
+                if (!mission)
+                    c.op(0x0249).shortest(model);
                 c.op(0x0750).local(3).i8(0); // not seen before lightWeapons() has had it
             }, [&s, i, model](const Results &r) {
                 s.objects[i] = r.i[3];
@@ -1004,20 +1115,23 @@ namespace detail
     // the body gets the value of CJ himself, which is also the one of the weapon in his hand.
     inline void lightWeapons(uint8_t *m, const State &s)
     {
-        const uint32_t ped = rd<uint32_t>(m, kPlayerPed), pool = rd<uint32_t>(m, kObjectPool);
-        if (!validPtr(ped) || !validPtr(pool))
+        const uint32_t ped = rd<uint32_t>(m, kPlayerPed);
+        if (!validPtr(ped))
             return;
-        const uint32_t first = rd<uint32_t>(m, pool), flags = rd<uint32_t>(m, pool + 4u), size = rd<uint32_t>(m, pool + 8u);
         for (const int32_t handle : s.objects)
         {
-            const uint32_t index = static_cast<uint32_t>(handle) >> 8, object = first + index * kObjectSize;
-            if (handle > 0 && index < size && validPtr(flags) && rd<uint8_t>(m, flags + index) == (handle & 0xFF) && validPtr(object) &&
-                rd<uint32_t>(m, object + kAttachedTo) == ped)
+            const uint32_t object = objectOf(m, handle);
+            if (object != 0 && rd<uint32_t>(m, object + kAttachedTo) == ped)
             {
                 wr<float>(m, object + kBrightness, rd<float>(m, ped + kBrightness));
                 // Objects of type 2 go into a saved game. A menu is open: it may be the save page, so they get the type of the
                 // shops' objects, which the game treats alike but does not save.
                 m[(object + kObjectType) & 0x01FFFFFFu] = static_cast<uint8_t>(s.menuSince != 0 ? 6u : 2u);
+                // Hidden with him in a scene (0x66C7F8: a cutscene runs, somebody else plays CJ in it), and in the same rooms as he.
+                uint8_t &flags = m[(object + 0x1Cu) & 0x01FFFFFFu];
+                const bool seen = (rd<uint8_t>(m, ped + 0x1Cu) & 0x80u) != 0 && rd<uint8_t>(m, 0x0066C7F8u) == 0;
+                flags = static_cast<uint8_t>(seen ? flags | 0x80u : flags & ~0x80u);
+                m[(object + kArea) & 0x01FFFFFFu] = rd<uint8_t>(m, ped + kArea);
             }
         }
     }
@@ -1196,7 +1310,7 @@ namespace detail
     }
 
     // Vehicles that were parked for good: there when CJ comes near, given back to the game when he is far away.
-    inline bool parkedVehicles(State &s, const float (&at)[3])
+    inline bool parkedVehicles(const uint8_t *m, State &s, const float (&at)[3])
     {
         auto &all = parked();
         for (size_t i = 0; i < all.size(); ++i)
@@ -1222,7 +1336,15 @@ namespace detail
                 });
                 return true;
             }
-            if (p.handle > 0 && way > 220.0f)
+            const float away = p.handle > 0 ? gta_sa_mods2::wayTo(m, p.handle, at) : 0.0f; // to the vehicle itself, wherever CJ took it
+            if (away < 0.0f && way > 100.0f) // burnt out, or it was never ours: a new one, not before his eyes
+            {
+                if (logging())
+                    std::fprintf(stderr, "[mods] parked vehicle %d is gone\n", p.model);
+                all[i].handle = 0;
+                continue;
+            }
+            if (away > 220.0f)
             {
                 all[i].handle = 0;
                 add(s, [p](Code &c) { c.op(0x01C3).i32(static_cast<uint32_t>(p.handle)); });
@@ -1280,6 +1402,7 @@ namespace detail
         s.busy = true;
         for (uint32_t i = 0; i < 3u; ++i)
             s.outside[i] = rd<float>(m, matrix + 0x30u + 4u * i);
+        s.outsideArea = rd<uint8_t>(m, ped + kArea); // the street, as far as the game itself lets him out
         goTo(s, handle, 6, 264.6f, 77.6f, 1000.0f, [&s, howLong] { s.jailLeft = howLong; });
     }
     inline constexpr float kOfficer[5] = {268.5f, 79.5f, 1001.0f, 265.9f, 77.8f}; // where he appears, where he walks to
@@ -1298,7 +1421,7 @@ namespace detail
             c.op(0x0249).shortest(280);
             c.wait(3800);
         }, [&s](const Results &r) { s.officer = r.i[3]; });
-        goTo(s, handle, 0, s.outside[0], s.outside[1], s.outside[2] - 1.0f, [&s, hour, minute] {
+        goTo(s, handle, s.outsideArea, s.outside[0], s.outside[1], s.outside[2] - 1.0f, [&s, hour, minute] {
             const int32_t officer = s.officer;
             s.officer = 0;
             add(s, [hour, minute, officer](Code &c) {
@@ -1314,6 +1437,8 @@ namespace detail
     inline void eat(State &s, int32_t ped, int more)
     {
         add(s, [ped](Code &c) { c.op(0x0226).i32(static_cast<uint32_t>(ped)).local(0); }, [&s, ped, more](const Results &r) {
+            if (logging())
+                std::fprintf(stderr, "[mods] health %d, %d more\n", r.i[0], more);
             if (r.i[0] < 100)
                 add(s, [ped, more, now = r.i[0]](Code &c) { c.op(0x0223).i32(static_cast<uint32_t>(ped)).shortest(std::min(100, now + more)); });
         });
@@ -1324,6 +1449,11 @@ namespace detail
         if (!position(m, at))
             return;
         const auto close = [&s] { closeShop(s); };
+        if (s.mission && o.model != 0 && o.model != 1 && o.model != 2 && o.model != 11 && o.model != 12) // food, drinks and armour change nothing in it
+        {
+            note("Not during a mission");
+            return;
+        }
         if (gta_sa_mods2::choose(m, s, o.model, o.price))
             return;
         switch (o.model)
@@ -1397,7 +1527,10 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     static const bool any = setting("PS2X_GTA_MODS", 1) != 0; // 0: nothing of ours at all, not even the menu
     static const int jailSeconds = setting("PS2X_GTA_MODS_JAIL", 40);
     if (!any)
+    {
+        gta_sa_clouds::s_on.store(false, std::memory_order_relaxed); // the clouds are drawn elsewhere and do not ask for the variable
         return;
+    }
     static bool s_hooked = false;
     if (!s_hooked)
     {
@@ -1426,6 +1559,12 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
         for (Parked &p : parked())
             p.handle = 0;
     }
+    if (const bool mission = gta_sa_mods2::missionOn(m); mission != s.mission)
+    {
+        s.mission = mission;
+        if (logging())
+            std::fprintf(stderr, "[mods] mission: %s\n", mission ? "begins" : "over");
+    }
     const bool moving = time != s.lastTime && s.lastTime != 0; // false in the pause menu
     s.lastTime = time;
     const double passed = moving ? std::min(now - s.lastTick, 0.25) : 0.0;
@@ -1446,6 +1585,63 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
         s.swept = true, sweep(m, s);
     lightWeapons(m, s);
 
+    static const bool testing = setting("PS2X_GTA_MODS_TEST", 0) != 0;
+    const auto bodyWeapons = [m](bool loose) { // weapon objects that would go into a saved game (types 2 and 6); loose = they hang on nobody
+        const uint32_t pool = rd<uint32_t>(m, kObjectPool), first = validPtr(pool) ? rd<uint32_t>(m, pool) : 0u, flags = validPtr(pool) ? rd<uint32_t>(m, pool + 4u) : 0u;
+        int found = 0;
+        for (uint32_t i = 0; validPtr(first) && validPtr(flags) && i < std::min(rd<uint32_t>(m, pool + 8u), 1000u); ++i)
+        {
+            const uint32_t object = first + i * kObjectSize, model = rd<uint16_t>(m, object + 0x22u);
+            if ((rd<uint8_t>(m, flags + i) & 0x80u) == 0 && model >= 346u && model <= 372u && (rd<uint8_t>(m, object + kObjectType) & ~4u) == 2u && (!loose || rd<uint32_t>(m, object + kAttachedTo) == 0u))
+                ++found;
+        }
+        return found;
+    };
+    if (testing) // tests only: how many scripts run, how many of them are ours, and the opening mission can be ended at once
+    {
+        static double s_nextState = 0;
+        static int s_intro = setting("PS2X_GTA_MODS_TEST_INTRO", 0); // 1 = at once, more = after so many seconds
+        static const double s_begin = now;
+        if (now >= s_nextState)
+        {
+            s_nextState = now + 5.0;
+            int all = 0, ours = 0, free = 0;
+            std::string missions;
+            uint32_t one = rd<uint32_t>(m, kActiveScripts);
+            for (uint32_t n = 0; n < kSlotCount && isSlot(one); ++n, one = rd<uint32_t>(m, one))
+            {
+                ++all, ours += std::memcmp(m + one + kName, "mods", 5) == 0;
+                if (rd<uint8_t>(m, one + gta_sa_tour::detail::kMission) != 0)
+                    missions += std::string(" ") + reinterpret_cast<const char *>(m + one + kName);
+            }
+            one = rd<uint32_t>(m, kFreeScripts);
+            for (uint32_t n = 0; n < kSlotCount && isSlot(one); ++n, one = rd<uint32_t>(m, one))
+                ++free;
+            const uint32_t at = rd<uint32_t>(m, 0x0066BC90u), ped = rd<uint32_t>(m, kPlayerPed);
+            std::fprintf(stderr, "[mods] state: scripts %d, ours %d, free %d, mission variable %d, script%s, state %u, area %u, busy %d, pieces %zu, list %d, weapon objects %d, loose %d, up and down %.1f m/s\n", all, ours, free,
+                         at != 0 && at < 0x20000u ? rd<int32_t>(m, 0x006B2770u + at) : -1, missions.empty() ? " none" : missions.c_str(), rd<uint8_t>(m, kPlayerState),
+                         validPtr(ped) ? rd<uint8_t>(m, ped + kArea) : 0u, s.busy ? 1 : 0, s.pieces.size(), s_menuOpen.load(std::memory_order_relaxed) ? 1 : 0, bodyWeapons(false), bodyWeapons(true), validPtr(ped) ? 50.0f * rd<float>(m, ped + 0x4Cu) : 0.0f);
+        }
+        static const char *const s_boom = std::getenv("PS2X_GTA_MODS_TEST_BOOM"); // seconds into a mission, then the place: a rocket hits there
+        static double s_boomAt = 0;
+        static bool s_boomDone = false;
+        static float b[4] = {};
+        s_boomAt = !s.mission ? 0.0 : s_boomAt == 0 ? now : s_boomAt;
+        if (s_boom != nullptr && s_boomAt != 0 && !s_boomDone && std::sscanf(s_boom, "%f %f %f %f", b, b + 1, b + 2, b + 3) == 4 && now - s_boomAt > b[0])
+        {
+            s_boomDone = true;
+            std::fprintf(stderr, "[mods] test: a rocket in the mission\n");
+            add(s, [x = b[1], y = b[2], z = b[3]](Code &c) { c.op(0x020C).f(x).f(y).f(z).i8(2); });
+        }
+        const bool afterRocket = s_intro < 0 && s_boomDone && s_boomAt != 0 && now - s_boomAt > b[0] + 0.7;
+        if (((s_intro > 0 && now - s_begin >= s_intro) || afterRocket) && s.script == 0 && s.pieces.empty() && onFoot && rd<uint8_t>(m, kPlayerState) == 0u && rd<uint8_t>(m, kBars) == 0 && rd<uint16_t>(m, kControlsOff) == 0)
+        {
+            s_intro = 0;
+            std::fprintf(stderr, "[mods] test: the opening mission is ended\n");
+            const uint16_t at = static_cast<uint16_t>(rd<uint32_t>(m, 0x0066BC90u));
+            add(s, [at](Code &c) { c.op(0x0459).type(14).raw("\x05INTRO", 6); c.op(0x0004).type(2).raw(&at, 2).i8(0); fade(c, true, 0); });
+        }
+    }
     int keys = s_keys.exchange(0, std::memory_order_acquire);
     if (keys == 0 && now < s.keysUntil) // pressed while a piece of script ran
         keys = s.waitingKeys;
@@ -1460,8 +1656,13 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     if (playing)
         s.lastPlaying = now;
     s_playing.store(playing || still, std::memory_order_relaxed);
-    if (player != 0u)
-        s.firstPerson = false; // dead or arrested
+    if (player != 0u) // dead or arrested
+    {
+        s.firstPerson = false;
+        gta_sa_mods2::rebuildAll(m);
+    }
+    else if (moving && !on(kModDestroy)) // switched off in the menu: what came down stands again
+        gta_sa_mods2::rebuildAll(m);
     if (moving)
         gta_sa_mouselook::s_firstPerson = s.firstPerson && playing; // off in a scene
     gta_sa_mods2::frame(m, s, playing || still, passed, now);
@@ -1478,15 +1679,15 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
                 std::fprintf(stderr, "[mods] list closed: a scene or a menu\n");
             s_typing.store(false, std::memory_order_release);
             s_menuOpen.store(false, std::memory_order_release);
-            s.controlsBack = true;
+            s.closing = true;
         }
         return;
     }
     if (s.freeSince == 0)
         s.freeSince = now;
-    if (s.controlsBack)
+    if (s.closing)
     {
-        s.controlsBack = false;
+        s.closing = false;
         gta_sa_mods2::closed(s);
         closeShop(s);
     }
@@ -1511,6 +1712,8 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
             return;
         int row = s_menuRow.load(std::memory_order_relaxed);
         row = (row + ((keys & kDown) ? 1 : 0) - ((keys & kUp) ? 1 : 0) + count) % count;
+        if (logging() && (keys & (kUp | kDown)) != 0)
+            std::fprintf(stderr, "[mods] row %d\n", row);
         s_menuRow.store(row, std::memory_order_relaxed);
         if ((keys & kEnter) && s.script == 0 && s.pieces.empty())
         {
@@ -1575,6 +1778,34 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
         return;
     }
     s.keysUntil = 0;
+    if (!on(kModView) && s.firstPerson)
+        s.firstPerson = false;
+    const bool off = ((keys & kSleep) && !on(kModSleep)) || ((keys & kShop) && !on(kModShop)) || ((keys & kPhone) && !on(kModPhone)) || ((keys & kView) && !on(kModView));
+    if (s.mission) // what waits until it is over: the cell, sleeping, buying, everything with people
+    {
+        if (gta_sa_mods2::mission(m, s, onFoot, now))
+            return;
+        if (s.thief != 0)
+            letGo(s, "The thief is gone");
+        else if (s.stop >= 0)
+            endJob(s, "No more pizza: you have something else to do");
+        else if (keys & (kSleep | kShop | kMods))
+            note("Not during a mission");
+        else if (off)
+            note(kSwitchedOff);
+        else if ((keys & kPhone) && onFoot)
+            openShop(m, s, 2);
+        else if (keys & kPhone)
+            note("Phone: get out of the vehicle first");
+        else if (keys & kView)
+            s.firstPerson = !s.firstPerson;
+        else if (on(kModWeapons) && now >= s.nextWeapons)
+        {
+            s.nextWeapons = now + 0.25;
+            weapons(m, s, handle, onFoot && !s.firstPerson);
+        }
+        return;
+    }
     if ((s.arrested || (keys & kTestJail)) && onFoot)
     {
         s.arrested = false;
@@ -1586,8 +1817,6 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
             return;
         }
     }
-    if (!on(kModView) && s.firstPerson)
-        s.firstPerson = false;
     if (keys & kMods)
     {
         // Not while something runs that a switch would cut off in the middle.
@@ -1600,8 +1829,8 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
         else
             openShop(m, s, 4);
     }
-    else if (((keys & kSleep) && !on(kModSleep)) || ((keys & kShop) && !on(kModShop)) || ((keys & kPhone) && !on(kModPhone)) || ((keys & kView) && !on(kModView)))
-        note("Switched off in the mod menu (Insert)");
+    else if (off)
+        note(kSwitchedOff);
     else if ((keys & kSleep) && onFoot && gta_sa_mods2::inHouse())
         note("Not in the house of somebody else"); // a game saved in here could not be continued
     else if ((keys & kSleep) && onFoot)
@@ -1610,6 +1839,8 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
         openShop(m, s, inVehicle ? 1 : 0);
     else if ((keys & kPhone) && onFoot)
         openShop(m, s, 2);
+    else if (keys & (kSleep | kPhone))
+        note(keys & kPhone ? "Phone: get out of the vehicle first" : "Sleep: get out of the vehicle first");
     else if (keys & kView)
     {
         s.firstPerson = !s.firstPerson;
@@ -1618,7 +1849,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     }
     else if (gta_sa_mods2::idle(m, s, onFoot, passed, now))
         ;
-    else if (on(kModShop) && known && now >= s.nextLook && s.thief == 0 && !parked().empty() && parkedVehicles(s, at))
+    else if (on(kModShop) && known && now >= s.nextLook && s.thief == 0 && !parked().empty() && parkedVehicles(m, s, at))
         s.nextLook = now + 0.5;
     else if (now >= s.nextWeapons)
     {
@@ -1644,6 +1875,68 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     }
 #else
     (void)m, (void)onFoot, (void)inVehicle;
+#endif
+}
+// Right after the game has read its controllers (CPad::UpdatePads): what belongs to the extras is taken out, before anything of the game looks.
+// CPad 0x7016C0, the next one 0x94 behind it (0x248ED0): twenty s16, the first four are the sticks, +0x18 is Start.
+inline void afterPads(uint8_t *m)
+{
+#if defined(GTA_TOUR_SHOTS)
+    using namespace detail;
+    static const bool on = setting("PS2X_GTA_MODS", 1) != 0;
+    if (!on)
+        return;
+    constexpr uint32_t kPad = 0x7016C0u, kPadSize = 0x94u;
+    static uint32_t s_hidden = 0, s_down[4] = {}; // hidden: one bit for each of the twenty values
+    static double s_listSeen = 0;
+    uint32_t held = 0;
+    for (uint32_t i = 0; i < 20u; ++i)
+        held |= rd<int16_t>(m, kPad + 2u * i) != 0 || rd<int16_t>(m, kPad + kPadSize + 2u * i) != 0 ? 1u << i : 0u;
+    if (padTest())
+    {
+        uint32_t down = 0;
+        for (uint32_t i = 0; i + 1u < kPadCount; ++i)
+            down |= rd<int16_t>(m, kPad + kPadButtons[i].field) != 0 ? 1u << i : 0u;
+        s_testPad.store(down, std::memory_order_relaxed);
+    }
+    uint32_t ours = s_padTaken.exchange(0, std::memory_order_relaxed);
+    for (int pad = 0; pad < 4; ++pad)
+    {
+        const uint32_t now = padNow(pad);
+        if ((now & kPs) != 0)
+            ours |= now & ~s_down[pad];
+        s_down[pad] = now;
+    }
+    for (uint32_t i = 0; i < kPadCount; ++i)
+        if (kPadButtons[i].withPs && (ours & 1u << i) != 0)
+            s_hidden |= 1u << (kPadButtons[i].field / 2u);
+    const double now = seconds();
+    uint32_t hide = 0;
+    if (s_menuOpen.load(std::memory_order_acquire))
+        s_listSeen = now;
+    if (now - s_listSeen < 0.25)
+        hide = 0xFu, s_hidden |= held & ~0xFu & ~(1u << 12); // the sticks only as long as the list is open
+    if (atTheDoor() > now)
+        rawTriangle() = rd<int16_t>(m, kPad + 0x1Eu) != 0, s_hidden |= held & 1u << 15;
+    s_hidden &= held;
+    hide |= s_hidden;
+    static uint32_t s_logged = 0;
+    if (padTest() && (held & ~0xFu) != s_logged) // tests only: what was pressed, and what of it the game gets
+    {
+        static constexpr const char *kNames[20] = {"", "", "", "", "L1", "L2", "R1", "R2", "Up", "Down", "Left", "Right", "Start", "Select", "Square", "Triangle", "Cross", "Circle", "L3", "R3"};
+        s_logged = held & ~0xFu;
+        std::string pressed, gets;
+        for (uint32_t i = 4; i < 20u; ++i)
+            if ((held >> i & 1u) != 0)
+                pressed += std::string(" ") + kNames[i], gets += (hide >> i & 1u) != 0 ? "" : std::string(" ") + kNames[i];
+        if (!pressed.empty())
+            std::fprintf(stderr, "[mods] pad:%s%s, the game gets%s\n", (padNow(0) & kPs) != 0 ? " PS +" : "", pressed.c_str(), gets.empty() ? " nothing" : gets.c_str());
+    }
+    for (uint32_t i = 0; i < 20u && hide != 0; ++i)
+        if ((hide >> i & 1u) != 0)
+            wr<int16_t>(m, kPad + 2u * i, 0), wr<int16_t>(m, kPad + kPadSize + 2u * i, 0);
+#else
+    (void)m;
 #endif
 }
 } // namespace gta_sa_mods

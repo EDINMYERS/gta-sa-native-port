@@ -7,7 +7,8 @@
 // Which places these are is known from the SA fork of PS2Recomp (batinium/gta-sa-ps2-recompiled, docs/SA_PATCHES.md, GPL-3.0),
 // from its descriptions only; no code was copied. Each place was looked up by its instructions in our ELF (v3.00).
 //
-// PS2X_GTA_STEP_FIXES=0: none of it. PS2X_GTA_STEP_FIXES=<names with commas>: only these (names in kFixes).
+// PS2X_GTA_STEP_FIXES=0: none of it. PS2X_GTA_STEP_FIXES=<names with commas>: only these (names in kFixes; "stillold" is "still" as it was
+// until 28 December 2026, for comparing only).
 
 namespace gta_sa_framerate
 {
@@ -74,6 +75,7 @@ namespace detail
         kWalk = 1u << 0, kSwim = 1u << 1, kEngine = 1u << 2, kJump = 1u << 3, kBoat = 1u << 4, kSpin = 1u << 5, kDamper = 1u << 6,
         kStill = 1u << 7, kRoll = 1u << 8, kBurnout = 1u << 9, kReverse = 1u << 10, kAimWalk = 1u << 11, kSky = 1u << 12, kIdleCam = 1u << 13,
         kFly = 1u << 14, kLanding = 1u << 15, kHud = 1u << 16, kEngineSound = 1u << 17, kDoors = 1u << 18, kScripts = 1u << 19, kRotor = 1u << 20,
+        kStillOld = 1u << 21,
     };
     constexpr struct
     {
@@ -81,64 +83,164 @@ namespace detail
         uint32_t fix;
     } kFixes[] = {{"walk", kWalk}, {"swim", kSwim}, {"engine", kEngine}, {"jump", kJump}, {"boat", kBoat}, {"spin", kSpin}, {"damper", kDamper},
                   {"still", kStill}, {"roll", kRoll}, {"burnout", kBurnout}, {"reverse", kReverse}, {"aimwalk", kAimWalk}, {"sky", kSky}, {"idlecam", kIdleCam},
-                  {"fly", kFly}, {"landing", kLanding}, {"hud", kHud}, {"enginesound", kEngineSound}, {"doors", kDoors}, {"scripts", kScripts}, {"rotor", kRotor}};
-    uint32_t s_fixes = ~0u;
+                  {"fly", kFly}, {"landing", kLanding}, {"hud", kHud}, {"enginesound", kEngineSound}, {"doors", kDoors}, {"scripts", kScripts}, {"rotor", kRotor},
+                  {"stillold", kStill | kStillOld}};
+    uint32_t s_fixes = ~static_cast<uint32_t>(kStillOld);
     bool fixOn(Fix fix) { return s_short && (s_fixes & fix) != 0u; }
 
     // ---- Standing still: the end of CAutomobile::ProcessControl and CBike::ProcessControl stops a vehicle without gas once its speed
     // is below 0.005 on each axis. One frame's gravity is less than that above 80 fps, so a hopping bike hung in the air at the top.
-    // The limit has to be 0.005 of a PS2 frame's; the speed the code has seen is the one after the last force.
+    // The limit has to be 0.005 of a PS2 frame's. The speed that was stopped is taken from the last ApplyMoveForce or ApplyTurnForce; on the
+    // wheels that is the tyres', after gravity and springs. A bike without a wheel on the ground gets none after gravity: it got back the
+    // speed from before it, each frame, and a fallen motorcycle rose for ever. For such a bike (free) every force is noted. The game does
+    // not stop a car without a wheel on the ground.
     struct
     {
-        uint32_t vehicle = 0u;
+        uint32_t vehicle = 0u; // the one whose control runs, or 0
         Vec move{};
         float turnZ = 0.0f;
+        bool givenBack = false, bike = false, free = false;
     } s_last;
     void noteSpeed(const uint8_t *rdram, uint32_t physical)
     {
+        if (physical == 0u || physical != s_last.vehicle)
+            return;
         s_last.move = rd<Vec>(rdram, physical + kMove);
         s_last.turnZ = rd<float>(rdram, physical + kTurn + 8u);
     }
+    // Undoes that stop, and no other: it leaves the turn speed on two axes, and takes no speed of 0.005 or more.
+    void giveBack(uint8_t *rdram, uint32_t physical)
+    {
+        if (physical == 0u || physical != s_last.vehicle)
+            return;
+        const Vec turn = rd<Vec>(rdram, physical + kTurn);
+        const float size = s_last.move.largest();
+        if (!rd<Vec>(rdram, physical + kMove).zero() || turn.z != 0.0f || (turn.x == 0.0f && turn.y == 0.0f) || !(size >= 0.005f * s_share) ||
+            (size >= 0.005f && s_last.free) || rdram[physical + kQuietFrames] >= 10u)
+            return;
+        wr<Vec>(rdram, physical + kMove, s_last.move);
+        wr<float>(rdram, physical + kTurn + 8u, s_last.turnZ);
+        s_last.givenBack = true;
+    }
+    // Before a force: the ones that balance a bike come after the stop.
+    void beforeForce(uint8_t *rdram, uint32_t physical)
+    {
+        if (s_last.free)
+            giveBack(rdram, physical);
+    }
 
-    void vehicleControl(GuestFn original, uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    // Abandoned or a wreck: only these come to rest for good.
+    bool isLeft(const uint8_t *rdram, uint32_t vehicle)
+    {
+        const uint32_t status = rdram[vehicle + kTypeStatus] >> 3;
+        return status == 4u || status == 5u;
+    }
+    // PS2X_GTA_STEP_LIFT=<speed>, for tests: a vehicle the player has left gets this speed upwards, once, after 3 s.
+    void liftLeft(uint8_t *rdram, uint32_t vehicle)
+    {
+        static const float s_lift = []() { const char *e = std::getenv("PS2X_GTA_STEP_LIFT"); return e != nullptr ? static_cast<float>(std::atof(e)) : 0.0f; }();
+        static uint32_t s_vehicle = 0u;
+        static double s_since = 0.0;
+        if (s_lift == 0.0f)
+            return;
+        if (!isLeft(rdram, vehicle))
+        {
+            if (vehicle == s_vehicle || (rdram[vehicle + kTypeStatus] >> 3) == 0u) // 0: the player's
+            {
+                s_vehicle = vehicle;
+                s_since = s_time;
+            }
+        }
+        else if (vehicle == s_vehicle && s_time - s_since >= 150.0)
+        {
+            s_vehicle = 0u;
+            wr<float>(rdram, vehicle + kMove + 8u, s_lift);
+            wr<float>(rdram, vehicle + kTurn, rd<float>(rdram, vehicle + kTurn) + 0.001f); // one that has rested does not turn at all
+            rdram[vehicle + kQuietFrames] = 0u;
+            std::fprintf(stderr, "[steps] left vehicle %x lifted with %.5f\n", vehicle, static_cast<double>(s_lift));
+        }
+    }
+    // PS2X_GTA_STEP_TRACE=3: the left vehicles that move, twice a second each, and once more when they rest.
+    void traceLeft(const uint8_t *rdram, uint32_t vehicle, bool givenBack)
+    {
+        static const bool s_trace = []() { const char *e = std::getenv("PS2X_GTA_STEP_TRACE"); return e != nullptr && *e == '3'; }();
+        if (!s_trace || !isLeft(rdram, vehicle))
+            return;
+        struct Left
+        {
+            uint32_t givenBack = 0u; // frames in a row
+            double next = 0.0;
+            bool moves = false;
+        };
+        static std::unordered_map<uint32_t, Left> s_left; // by vehicle
+        Left &left = s_left[vehicle];
+        left.givenBack = givenBack ? left.givenBack + 1u : 0u;
+        const Vec speed = rd<Vec>(rdram, vehicle + kMove);
+        const bool moves = rdram[vehicle + kQuietFrames] < 10u && !speed.zero();
+        if (s_time < left.next || (!moves && !left.moves))
+            return;
+        left.next = s_time + 25.0;
+        left.moves = moves;
+        const uint32_t matrix = rd<uint32_t>(rdram, vehicle + 0x14u);
+        std::fprintf(stderr, "[steps] left vehicle %x z %.3f speed z %.5f given back %u%s\n", vehicle,
+                     static_cast<double>(rd<float>(rdram, inRam(matrix) ? matrix + 0x38u : vehicle + 0xCu)), static_cast<double>(speed.z), left.givenBack,
+                     moves ? "" : " at rest");
+    }
+
+    void vehicleControl(GuestFn original, bool bike, uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t vehicle = getRegU32(ctx, 4);
-        if (!fixOn(kStill) || !inRam(vehicle))
+        if (!inRam(vehicle))
         {
             original(rdram, ctx, rt);
             return;
         }
+        liftLeft(rdram, vehicle);
+        if (!fixOn(kStill))
+        {
+            original(rdram, ctx, rt);
+            traceLeft(rdram, vehicle, false);
+            return;
+        }
         const auto outer = s_last;
         s_last.vehicle = vehicle;
+        s_last.givenBack = s_last.free = false;
+        s_last.bike = bike;
         noteSpeed(rdram, vehicle);
         const uint8_t quietBefore = rdram[vehicle + kQuietFrames];
         if (runWhole(original, rdram, ctx, rt))
         {
-            uint8_t &quiet = rdram[vehicle + kQuietFrames];
-            // That stop, and no other: it leaves the turn speed on two axes.
-            const Vec turn = rd<Vec>(rdram, vehicle + kTurn);
-            if (rd<Vec>(rdram, vehicle + kMove).zero() && turn.z == 0.0f && (turn.x != 0.0f || turn.y != 0.0f) &&
-                s_last.move.largest() >= 0.005f * s_share && quiet < 10u)
-            {
-                wr<Vec>(rdram, vehicle + kMove, s_last.move);
-                wr<float>(rdram, vehicle + kTurn + 8u, s_last.turnZ);
-            }
+            giveBack(rdram, vehicle);
             // After 11 quiet frames in a row an empty car is held as it is: 11 PS2 frames.
+            uint8_t &quiet = rdram[vehicle + kQuietFrames];
             if (!s_ps2Frame && quiet == quietBefore + 1u)
                 quiet = quietBefore;
         }
+        traceLeft(rdram, vehicle, s_last.givenBack);
         s_last = outer;
     }
 
     GuestFn s_carControl = nullptr, s_bikeControl = nullptr;
-    void carControlWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) { vehicleControl(s_carControl, rdram, ctx, rt); }
-    void bikeControlWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) { vehicleControl(s_bikeControl, rdram, ctx, rt); }
+    void carControlWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) { vehicleControl(s_carControl, false, rdram, ctx, rt); }
+    void bikeControlWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt) { vehicleControl(s_bikeControl, true, rdram, ctx, rt); }
+
+    // ---- CPhysical::ApplyForce(this, force, point, turn): springs, dampers and others. Only noted.
+    GuestFn s_force = nullptr;
+    void forceWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const uint32_t physical = getRegU32(ctx, 4);
+        beforeForce(rdram, physical);
+        s_force(rdram, ctx, rt);
+        if (s_last.free)
+            noteSpeed(rdram, physical);
+    }
 
     // ---- CPhysical::ApplyMoveForce(this, force): force / mass goes to the speed at once. By the caller:
     GuestFn s_moveForce = nullptr;
     void moveForceWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t physical = getRegU32(ctx, 4), force = getRegU32(ctx, 5);
+        beforeForce(rdram, physical);
         if (s_short && inRam(physical) && valueInRam(force))
         {
             Vec f = rd<Vec>(rdram, force);
@@ -182,8 +284,7 @@ namespace detail
                 wr<Vec>(rdram, force, f);
         }
         s_moveForce(rdram, ctx, rt);
-        if (physical == s_last.vehicle && physical != 0u)
-            noteSpeed(rdram, physical);
+        noteSpeed(rdram, physical);
     }
 
     // ---- CPhysical::ApplyTurnForce(this, force, point)
@@ -191,6 +292,7 @@ namespace detail
     void turnForceWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t physical = getRegU32(ctx, 4), caller = getRegU32(ctx, 31) - 8u;
+        beforeForce(rdram, physical);
         // 0x15CEB4: a car that turns on the spot in a burnout; 0x15CC10: the other half of the push back over.
         const bool perFrame = inRam(physical) && ((caller == 0x15CEB4u && fixOn(kBurnout)) || (caller == 0x15CC10u && fixOn(kStill)));
         if (!perFrame)
@@ -205,8 +307,7 @@ namespace detail
                                                      before.z + (after.z - before.z) * s_share});
             }
         }
-        if (physical == s_last.vehicle && physical != 0u)
-            noteSpeed(rdram, physical);
+        noteSpeed(rdram, physical);
     }
 
     // ---- CPhysical::ApplyAirResistance: the turn speed loses 1 % a frame (vehicles, and all with little air resistance).
@@ -214,16 +315,23 @@ namespace detail
     void airResistanceWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t physical = getRegU32(ctx, 4);
-        if (!fixOn(kSpin) || !inRam(physical))
-        {
+        const bool perFrame = fixOn(kSpin) && inRam(physical) &&
+                              (rd<float>(rdram, physical + kAirResistance) <= 0.1f || (rdram[physical + kTypeStatus] & 7u) == 2u);
+        if (!perFrame)
             s_airResistance(rdram, ctx, rt);
-            return;
-        }
-        const bool perFrame = rd<float>(rdram, physical + kAirResistance) <= 0.1f || (rdram[physical + kTypeStatus] & 7u) == 2u;
-        if (runWhole(s_airResistance, rdram, ctx, rt) && perFrame)
+        else if (runWhole(s_airResistance, rdram, ctx, rt))
         {
             const Vec turn = rd<Vec>(rdram, physical + kTurn);
             wr<Vec>(rdram, physical + kTurn, Vec{turn.x * s_spinKeep, turn.y * s_spinKeep, turn.z * s_spinKeep});
+        }
+        if (physical != 0u && physical == s_last.vehicle && s_last.bike && !fixOn(kStillOld))
+        {
+            s_last.free = true;
+            for (uint32_t i = 0u; i < 4u; ++i)
+                if (rd<float>(rdram, physical + 0x760u + 4u * i) < 1.0f) // this wheel touches the ground (0x326CFC)
+                    s_last.free = false;
+            if (s_last.free)
+                noteSpeed(rdram, physical); // gravity came right before this
         }
     }
 
@@ -752,7 +860,8 @@ namespace detail
             GuestFn wrap;
         } hooks[] = {
             {0x0014A960u, &s_carControl, &carControlWrap}, {0x00325390u, &s_bikeControl, &bikeControlWrap}, {0x0024C5E0u, &s_moveForce, &moveForceWrap},
-            {0x0024C6B0u, &s_turnForce, &turnForceWrap}, {0x0024DD90u, &s_airResistance, &airResistanceWrap}, {0x00257680u, &s_damper, &damperWrap},
+            {0x0024C6B0u, &s_turnForce, &turnForceWrap}, {0x0024C820u, &s_force, &forceWrap}, {0x0024DD90u, &s_airResistance, &airResistanceWrap},
+            {0x00257680u, &s_damper, &damperWrap},
             {0x00166730u, &s_drive, &driveWrap}, {0x00169010u, &s_carWheel, &carWheelWrap}, {0x00169940u, &s_bikeWheel, &bikeWheelWrap},
             {0x00469DD0u, &s_swim, &swimWrap}, {0x00405B80u, &s_gunMove, &gunMoveWrap}, {0x00406770u, &s_gunAnim, &gunAnimWrap},
             {0x002EC260u, &s_clouds, &cloudsWrap}, {0x00550948u, &s_rand, &randWrap}, {0x00207BF0u, &s_idleWait, &idleWaitWrap},

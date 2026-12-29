@@ -40,7 +40,9 @@ namespace gta_sa_mouselook
 {
 inline bool s_firstPerson = false; // wanted now (gta_sa_mods.inc sets it every frame)
 inline bool s_swimming = false;   // CJ swims: his eyes are ahead of him, not above (gta_sa_mods2.inc)
-inline bool s_onTwoWheels = false; // CJ rides a motorcycle, a quad or a bicycle
+inline float s_water = -1000.0f;  // how high the water is where he swims, without the waves; -1000 = not known
+enum Seat { kCar, kTwoWheels, kBoat, kPlane, kHelicopter }; // two wheels: motorcycles, the quad and bicycles
+inline int s_seat = kCar; // what CJ sits in (gta_sa_mods2.inc)
 namespace detail
 {
     constexpr float kRadPerPixel = 0.0025f; // at MouseSensitivity 3.0 and FOV 80
@@ -225,10 +227,25 @@ namespace detail
     constexpr uint32_t kSourceForBlend = 0x1A8u; // where a blend to the next view starts
     constexpr uint32_t kPlayerPed = 0x0070A160u, kPedFlags = 0x4A4u, kDucking = 0x04000000u;
     constexpr uint32_t kUp = 0x1B4u;
-    constexpr float kEyesUp = 0.66f, kEyesAhead = 0.20f, kDuck = 0.45f;
+    constexpr float kEyesUp = 0.66f, kEyesAhead = 0.20f, kDuck = 0.45f, kEyesOverWater = 0.45f;
     // From the seat. In a car the eyes are just outside the windscreen: its tinted glass would darken the whole picture. On a motorcycle they
     // are ahead of the head, or the helmet stands in the view.
-    constexpr float kDriverUp = 0.62f, kDriverAhead = 0.80f, kRiderAhead = 0.46f;
+    // In a boat they look over the windscreen, which is higher than the driver's own head; in a plane a little over the engine.
+    struct Eyes { float up, ahead; };
+    constexpr Eyes kSeats[] = {{0.62f, 0.80f}, {0.62f, 0.46f}, {1.10f, 0.15f}, {0.78f, 0.80f}, {0.62f, 0.80f}}; // as in Seat
+    constexpr uint32_t kSpeedZ = 0x4Cu, kWeapons = 0x5E0u, kActiveSlot = 0x758u, kParachute = 46u;
+    constexpr float kFallLook = 0.80f; // falling and under the parachute the ground is what one wants to see, not the sky
+    inline float s_fall = 0.0f, s_flat = 0.0f;
+    inline bool hasParachute(const uint8_t *m, uint32_t ped)
+    {
+        const uint32_t slot = m[(ped + kActiveSlot) & 0x01FFFFFFu];
+        return slot < 13u && rd32(m, ped + kWeapons + slot * 0x1Cu) == kParachute;
+    }
+    inline bool falls(const uint8_t *m, uint32_t ped)
+    {
+        const float speed = rdf(m, ped + kSpeedZ); // x 50 = metres a second
+        return speed < -0.14f || (speed < -0.02f && hasParachute(m, ped));
+    }
     inline PS2Runtime::RecompiledFunction s_zoomStep = nullptr;
     inline uint32_t s_vehicleCam = 0u; // like the next one, in a vehicle
     inline float s_swim = 0.0f;
@@ -255,13 +272,17 @@ namespace detail
         s_duck += (rd32(m, ped + kPedFlags) & kDucking) != 0 ? 0.08f : -0.08f;
         s_duck = std::fmin(std::fmax(s_duck, 0.0f), kDuck);
         s_swim = std::fmin(std::fmax(s_swim + (s_swimming ? 0.05f : -0.05f), 0.0f), 1.0f);
-        const float ahead = kEyesAhead + 0.35f * s_swim;
-        const float eyes[3] = {x / length * ahead, y / length * ahead, kEyesUp - s_duck - 0.42f * s_swim};
+        // Before the parachute opens he lies flat in the air: the head is ahead of him, and from above it one would see his back.
+        s_flat = std::fmin(std::fmax(s_flat + (rdf(m, ped + kSpeedZ) < -0.25f && hasParachute(m, ped) ? 0.06f : -0.06f), 0.0f), 1.0f);
+        const float ahead = kEyesAhead + 0.35f * s_swim + 0.85f * s_flat;
+        const float eyes[3] = {x / length * ahead, y / length * ahead, kEyesUp - s_duck - 0.42f * s_swim - 0.55f * s_flat};
         // Shots go where the game's own camera looks, so while he aims the view keeps its direction.
         const float ownPitch = std::asin(std::fmin(std::fmax(rdf(m, cam + kFront + 8u), -1.0f), 1.0f));
         if (s_aiming)
             s_eyePitch = ownPitch;
-        const float c = std::cos(s_eyePitch), s = std::sin(s_eyePitch), fx = x / length, fy = y / length;
+        s_fall = std::fmin(std::fmax(s_fall + (falls(m, ped) && !s_aiming ? 0.025f : -0.05f), 0.0f), 1.0f);
+        const float pitch = std::fmin(std::fmax(s_eyePitch - kFallLook * s_fall, -1.35f), 1.35f);
+        const float c = std::cos(pitch), s = std::sin(pitch), fx = x / length, fy = y / length;
         const float front[3] = {fx * c, fy * c, s}, up[3] = {-fx * s, -fy * s, c};
         for (uint32_t i = 0; i < 3u; ++i)
         {
@@ -269,7 +290,10 @@ namespace detail
             s_ownUp[i] = rdf(m, cam + kUp + i * 4u);
             wrf(m, cam + kFront + i * 4u, front[i]);
             wrf(m, cam + kUp + i * 4u, up[i]);
-            const float at = rdf(m, matrix + 0x30u + i * 4u) + eyes[i];
+            float at = rdf(m, matrix + 0x30u + i * 4u) + eyes[i];
+            // He swims lower than he looks: at the surface his eyes stay above the water. When he dives they go with him.
+            if (i == 2u && s_swim > 0.0f && s_water > -999.0f && at < s_water + kEyesOverWater && at > s_water - 1.5f)
+                at += (s_water + kEyesOverWater - at) * s_swim;
             s_ownSource[i] = rdf(m, cam + kSource + i * 4u);
             s_ownTarget[i] = rdf(m, cam + kTarget + i * 4u);
             wrf(m, cam + kSource + i * 4u, at);
@@ -311,10 +335,11 @@ namespace detail
         for (uint32_t i = 0; i < 3u; ++i)
             right[i] = ahead[(i + 1u) % 3u] * up[(i + 2u) % 3u] - ahead[(i + 2u) % 3u] * up[(i + 1u) % 3u];
         const float c = std::cos(pitch), s = std::sin(pitch), cs = std::cos(side), sn = std::sin(side);
-        const float forward = s_onTwoWheels ? kRiderAhead : kDriverAhead;
+        static const Eyes s_test = []() { Eyes e{0.0f, 0.0f}; const char *v = std::getenv("PS2X_GTA_MODS_TEST_EYES"); return v != nullptr && std::sscanf(v, "%f %f", &e.up, &e.ahead) == 2 ? e : Eyes{0.0f, 0.0f}; }();
+        const Eyes &eyes = s_test.up != 0.0f ? s_test : kSeats[s_seat]; // tests only
         for (uint32_t i = 0; i < 3u; ++i)
         {
-            const float flat = ahead[i] * cs - right[i] * sn, at = rdf(m, seat + 0x30u + i * 4u) + up[i] * kDriverUp + ahead[i] * forward;
+            const float flat = ahead[i] * cs - right[i] * sn, at = rdf(m, seat + 0x30u + i * 4u) + up[i] * eyes.up + ahead[i] * eyes.ahead;
             s_ownFront[i] = rdf(m, cam + kFront + i * 4u);
             s_ownUp[i] = rdf(m, cam + kUp + i * 4u);
             s_ownSource[i] = rdf(m, cam + kSource + i * 4u);

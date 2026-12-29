@@ -5,7 +5,7 @@
 # Works from Tools\port of the folder the setup built the game in, and from the folder that holds both branches (README.md).
 # Run it again on the same folder to bring in a new build; game, settings.ini and Logs stay as they are.
 #
-#   <Out>\Play GTA San Andreas.cmd, README.txt    from port\portable
+#   <Out>\Play GTA San Andreas.cmd, README.txt    from port\portable; MODS.md from the project
 #   <Out>\port\    exe, Microsoft's C++ runtime DLLs, Start-GtaSaNative.ps1 (the same launcher as here), game-files.txt
 #   <Out>\game\    the player's own disc files; empty without -WithMyGameFiles
 param(
@@ -57,7 +57,7 @@ foreach ($d in $port, $game) { [void][IO.Directory]::CreateDirectory($d) }
 Copy-Item -LiteralPath $list, $launcher, (Join-Path $project 'Tools\gxt\New-PcKeysGxt.ps1') -Destination $port -Force
 Copy-Item -LiteralPath (Get-ChildItem -LiteralPath $crt.FullName -Filter *.dll).FullName -Destination $port -Force
 Copy-Item -LiteralPath $Exe -Destination $port -Force
-Copy-Item -LiteralPath "$templates\Play GTA San Andreas.cmd", "$templates\README.txt" -Destination $Out -Force
+Copy-Item -LiteralPath "$templates\Play GTA San Andreas.cmd", "$templates\README.txt", "$project\MODS.md" -Destination $Out -Force
 $hint = 'PUT YOUR GAME FILES HERE.txt'
 if (-not $WithMyGameFiles) {
     if (-not (Test-Path -LiteralPath "$game\SLUS_209.46")) { Copy-Item -LiteralPath "$templates\$hint" -Destination $game -Force }

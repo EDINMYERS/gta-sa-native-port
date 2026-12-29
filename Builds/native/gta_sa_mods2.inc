@@ -6,7 +6,7 @@
 //             fill up; the nearest two are on the radar below 20 %. A fuel can: phone (F9), or the F7 list in the vehicle.
 //   SIGNALS   , and . = turn signals left and right, both = hazard lights, B = high beams. Controller: hold the PS button, L1 / R1 / Square.
 //   HELMET    CJ puts a helmet on when he rides a motorcycle and has his own hat back afterwards.
-//   BOOM      explosions near CJ shake the camera and leave more fire and smoke.
+//   BOOM      explosions near CJ shake the camera and burn higher.
 //   BETS      phone: two people nearby fight, a bet on one of them pays double.
 //   HOUSES    four houses in Grove Street can be entered: Triangle (Enter) at the door, the same inside to leave. Not during a mission.
 //   HANDLING  F7 in a car: softer springs, more roll, longer braking, as in GTA 4. Off at the start and during missions.
@@ -51,7 +51,7 @@ namespace detail
     }
 
     struct Tank { uint32_t vehicle = 0; int model = 0; float fuel = 1.0f; double seen = 0; bool stopped = false; };
-    struct Boom { float x, y, z, way; int kind; };
+    struct Boom { float x, y, z, way; int kind; double at; bool falls; }; // at: when
     struct Effect { int32_t handle; double until; };
     struct More
     {
@@ -92,6 +92,10 @@ namespace detail
         std::vector<Fallen> fallen;
         // houses
         int inside = -1;
+        int room = -1, shutHouse = -1; // on the way into or out of this house; the one whose own door is shut now
+        uint32_t door = 0, shut = 0;   // the game's door in its rooms; the same when we have shut it
+        float doorAt[2] = {};
+        bool stepped = false; // he was away from that door since he came in
         bool triangle = false;
         double nextHint = 0;
         double nextSwim = 0;
@@ -104,8 +108,8 @@ namespace detail
     struct Switches { bool fuel, signals, helmet, boom, bets, houses, handling, destroy; };
     inline Switches switches()
     {
-        static const bool handling = setting("PS2X_GTA_MODS_HANDLING", 1) != 0, destroy = setting("PS2X_GTA_MODS_DESTROY", 0) != 0;
-        return {on(kModFuel), on(kModSignals), on(kModHelmet), on(kModBoom), on(kModBets), on(kModHouses), handling && s_mod[kModAll].load(std::memory_order_relaxed), destroy};
+        static const bool handling = setting("PS2X_GTA_MODS_HANDLING", 1) != 0;
+        return {on(kModFuel), on(kModSignals), on(kModHelmet), on(kModBoom), on(kModBets), on(kModHouses), handling && s_mod[kModAll].load(std::memory_order_relaxed), on(kModDestroy)};
     }
 
     // ---- between the threads ----
@@ -158,10 +162,11 @@ namespace detail
                 return false;
         return model >= 400 && model <= 611;
     }
+    // The variable alone is not enough: missions 81 and 107 never set it, others do only after their first scene. So also: a mission's script runs.
     inline bool onMission(const uint8_t *m)
     {
         const uint32_t at = rd<uint32_t>(m, kHasMission);
-        return at != 0 && at < 0x20000u && rd<int32_t>(m, kGlobals + at) != 0;
+        return (at != 0 && at < 0x20000u && rd<int32_t>(m, kGlobals + at) != 0) || gta_sa_tour::detail::missionRuns(m);
     }
     struct Frame3 { float right[3], ahead[3], up[3], at[3], low[3], high[3]; }; // where a vehicle stands and how large it is
     inline bool frameOf(const uint8_t *m, uint32_t vehicle, Frame3 &f)
@@ -302,12 +307,14 @@ namespace detail
     }
 
     // ---- fuel ----
-    // The gas stations of San Andreas: where the pumps stand.
-    inline constexpr float kStations[][3] = {{1937.4f, -1773.2f, 13.1f},   {1004.0f, -939.3f, 42.2f},    {660.5f, -565.0f, 16.1f},   {1382.6f, 460.9f, 20.0f},
-                                             {-91.4f, -1169.9f, 2.1f},     {-1606.0f, -2714.3f, 48.3f},  {-2244.1f, -2560.6f, 31.6f}, {-1679.5f, 412.5f, 7.0f},
-                                             {-2407.1f, 976.2f, 45.0f},    {-1327.6f, 2677.4f, 49.8f},   {-1470.0f, 1864.2f, 32.4f}, {612.0f, 1692.0f, 7.0f},
-                                             {1595.5f, 2198.1f, 10.4f},    {2202.2f, 2472.7f, 10.6f},    {2115.2f, 920.0f, 10.5f},   {2640.7f, 1106.0f, 10.5f},
-                                             {2146.3f, 2748.3f, 10.5f}};
+    // The gas stations of San Andreas: the middle of the pumps, from the map's own placement files (models 1676, 1686, 3465), the ground there, and
+    // how far from the middle a vehicle at one of the pumps can stand. The second one (Mulholland) is part of the scenery and has no pumps of its own.
+    inline constexpr float kStations[][4] = {{1941.7f, -1772.8f, 13.1f, 12.0f}, {1004.0f, -939.3f, 42.2f, 14.0f},   {655.7f, -565.1f, 16.1f, 13.0f},
+                                             {1382.0f, 459.7f, 20.0f, 11.0f},   {-91.1f, -1169.3f, 2.1f, 14.0f},    {-1605.6f, -2714.4f, 48.3f, 15.0f},
+                                             {-2244.2f, -2561.0f, 31.6f, 11.0f}, {-1675.8f, 413.2f, 7.0f, 17.0f},   {-2410.8f, 976.2f, 45.0f, 12.0f},
+                                             {-1328.2f, 2677.4f, 49.8f, 15.0f}, {-1471.5f, 1864.0f, 32.4f, 14.0f},  {613.7f, 1692.3f, 7.0f, 24.0f},
+                                             {1596.2f, 2199.1f, 10.4f, 14.0f},  {2202.3f, 2475.1f, 10.6f, 14.0f},   {2114.9f, 920.1f, 10.5f, 14.0f},
+                                             {2639.9f, 1106.4f, 10.5f, 14.0f},  {2147.5f, 2747.9f, 10.5f, 14.0f}};
     inline constexpr int kStationCount = static_cast<int>(sizeof(kStations) / sizeof(kStations[0]));
     inline int nearestStation(const float (&at)[3], int notThis, float &way)
     {
@@ -331,7 +338,7 @@ namespace detail
                 t.seen = now;
                 return t;
             }
-            if (oldest == nullptr || t.seen < oldest->seen)
+            if (oldest == nullptr || (oldest->stopped && !t.stopped) || (oldest->stopped == t.stopped && t.seen < oldest->seen)) // a stopped one is still to be started again
                 oldest = &t;
         }
         if (x.tanks.size() < 64u)
@@ -347,6 +354,22 @@ namespace detail
             std::fprintf(stderr, "[mods] vehicle %u, model %d: tank %.0f %%\n", handle, model, oldest->fuel * 100.0f);
         return *oldest;
     }
+    inline void startAgain(uint8_t *m, More &x) // fuel is switched off: what stood still with an empty tank can drive
+    {
+        for (Tank &t : x.tanks)
+            if (t.stopped)
+            {
+                t.stopped = false;
+                const uint32_t v = fromHandle(m, t.vehicle);
+                if (v == 0 || rd<uint16_t>(m, v + 0x22u) != t.model)
+                    continue;
+                m[(v + 0x435u) & 0x01FFFFFFu] &= static_cast<uint8_t>(~2u);
+                if (v == vehicleOf(m)) // else the engine starts when somebody gets in
+                    m[(v + 0x430u) & 0x01FFFFFFu] |= 0x10u;
+                if (logging())
+                    std::fprintf(stderr, "[mods] fuel is off: vehicle %u can drive again\n", t.vehicle);
+            }
+    }
     inline void burn(uint8_t *m, State &s, More &x, uint32_t v, uint32_t handle, double passed, double now)
     {
         const int model = rd<uint16_t>(m, v + 0x22u);
@@ -361,12 +384,15 @@ namespace detail
         if (!onMission(m)) // nobody fails a mission because of this
             t.fuel = std::max(0.0f, t.fuel - static_cast<float>(passed) * (0.25f + 0.75f * std::min(speedOf(m, v) / 20.0f, 1.6f)) / (60.0f * minutes));
         s_fuel.store(t.fuel, std::memory_order_relaxed);
+        static double s_nextLine = 0;
+        if (logging() && now >= s_nextLine)
+            s_nextLine = now + 5.0, std::fprintf(stderr, "[mods] tank %.1f %%, engine %s, %.0f km/h%s\n", t.fuel * 100.0f, (rd<uint8_t>(m, v + 0x430u) & 0x10u) != 0 ? "runs" : "off", 3.6f * speedOf(m, v), onMission(m) ? ", mission" : "");
         if (before >= 0.2f && t.fuel < 0.2f)
             note("Fuel is running low: the next gas stations are on the radar", 4.0);
-        if (t.fuel <= 0.0f)
+        if (t.fuel <= 0.0f && !onMission(m))
         {
             if (!t.stopped)
-                note("Out of fuel. A fuel can: F7 here, or by phone (F9)", 6.0);
+                note("Out of fuel. Fuel can: F7 here, or get out and press F9", 6.0);
             t.stopped = true;
             m[(v + 0x435u) & 0x01FFFFFFu] |= 2u;
             m[(v + 0x430u) & 0x01FFFFFFu] &= static_cast<uint8_t>(~0x10u);
@@ -384,9 +410,14 @@ namespace detail
         const uint32_t v = fromHandle(m, x.vehicle);
         float at[3];
         Frame3 f;
-        if (v == 0 || !hasTank(rd<uint16_t>(m, v + 0x22u)) || !position(m, at) || !frameOf(m, v, f) || std::hypot(f.at[0] - at[0], f.at[1] - at[1]) > 12.0f)
+        if (v == 0 || !position(m, at) || !frameOf(m, v, f) || std::hypot(f.at[0] - at[0], f.at[1] - at[1]) > 12.0f)
         {
             note("Stand next to your vehicle");
+            return false;
+        }
+        if (!hasTank(rd<uint16_t>(m, v + 0x22u)))
+        {
+            note("This vehicle needs no fuel");
             return false;
         }
         Tank &t = tankOf(s, x, x.vehicle, rd<uint16_t>(m, v + 0x22u), seconds());
@@ -398,6 +429,8 @@ namespace detail
         t.fuel = std::min(1.0f, t.fuel + 0.35f);
         pay(s, price);
         note("The fuel can is in the tank");
+        if (logging())
+            std::fprintf(stderr, "[mods] fuel can: tank %.0f %%\n", t.fuel * 100.0f);
         return true;
     }
     // At the pump. True = a piece of script was queued.
@@ -406,7 +439,7 @@ namespace detail
         const bool tank = v != 0 && hasTank(rd<uint16_t>(m, v + 0x22u));
         float at[3] = {}, way = 1e9f;
         const int near = tank && position(m, at) ? nearestStation(at, -1, way) : -1;
-        const bool stands = near >= 0 && way < 13.0f && std::fabs(kStations[near][2] - at[2]) < 6.0f && speedOf(m, v) < 0.5f;
+        const bool stands = near >= 0 && way < kStations[near][3] && std::fabs(kStations[near][2] - at[2]) < 6.0f && speedOf(m, v) < 0.5f;
         Tank *t = tank ? &tankOf(s, x, x.vehicle, rd<uint16_t>(m, v + 0x22u), now) : nullptr;
         if (!stands)
             x.stoodSince = 0;
@@ -470,7 +503,11 @@ namespace detail
                     c.op(0x0164).i32(static_cast<uint32_t>(old));
                 if (next >= 0)
                     c.op(0x018A).f(kStations[next][0]).f(kStations[next][1]).f(kStations[next][2]).local(0);
-            }, [&x, i, next](const Results &r) { x.blips[i] = next >= 0 ? r.i[0] : 0; });
+            }, [&x, i, next](const Results &r) {
+                x.blips[i] = next >= 0 ? r.i[0] : 0;
+                if (logging())
+                    std::fprintf(stderr, "[mods] radar: gas station %d, mark %d\n", next, x.blips[i]);
+            });
             return true;
         }
         return false;
@@ -495,7 +532,7 @@ namespace detail
             });
             return true;
         }
-        if (x.helmet && onFoot && now - x.outSince > 0.6)
+        if (x.helmet && onFoot && (now - x.outSince > 0.6 || onMission(m)))
         {
             x.helmet = false;
             x.nextHelmet = now + 2.0;
@@ -514,7 +551,8 @@ namespace detail
     }
 
     // ---- explosions ----
-    inline void watchExplosions(const uint8_t *m, More &x)
+    inline bool collapse(uint8_t *m, More &x, const Boom &b);
+    inline void watchExplosions(uint8_t *m, More &x, bool run, double now)
     {
         float at[3];
         const bool known = position(m, at);
@@ -522,37 +560,40 @@ namespace detail
         {
             const uint32_t e = kExplosions + i * 0x7Cu, bit = 1u << i;
             const bool burns = rd<uint8_t>(m, e + 0x28u) != 0;
-            if (burns && (x.burning & bit) == 0 && known && x.booms.size() < 6u)
+            if (run && burns && (x.burning & bit) == 0 && known) // what happens in a scene is never counted, not even afterwards
             {
-                Boom b{rd<float>(m, e + 4u), rd<float>(m, e + 8u), rd<float>(m, e + 12u), 0, rd<int32_t>(m, e)};
+                Boom b{rd<float>(m, e + 4u), rd<float>(m, e + 8u), rd<float>(m, e + 12u), 0, rd<int32_t>(m, e), now, false};
                 b.way = std::hypot(b.x - at[0], b.y - at[1], b.z - at[2]);
-                if (b.way < 110.0f && b.kind != 1 && b.kind != 11) // a molotov and the small ones have nothing to add
+                // The house at once, not when its fire has its turn: a mission can be over by then (its own rockets leave every house standing), or ten fires burn already.
+                b.falls = b.way < 110.0f && switches().destroy && !onMission(m) && (b.kind == 2 || b.kind == 3 || b.kind == 10) && collapse(m, x, b);
+                if (b.way < 110.0f && switches().boom && x.booms.size() < 6u && b.kind != 1 && b.kind != 11) // a molotov and the small ones have nothing to add
                     x.booms.push_back(b);
             }
             x.burning = burns ? x.burning | bit : x.burning & ~bit;
         }
     }
-    inline bool collapse(uint8_t *m, More &x, const Boom &b);
-    inline bool boom(uint8_t *m, State &s, More &x, double now)
+    inline bool boom(State &s, More &x, double now)
     {
+        while (!x.booms.empty() && (now - x.booms.front().at > 2.0 || !switches().boom)) // a scene or something of ours was in between: too late for it
+            x.booms.erase(x.booms.begin());
         if (!x.booms.empty() && now >= x.nextBoom && x.effects.size() < 10u)
         {
             const Boom b = x.booms.front();
             x.booms.erase(x.booms.begin());
             x.nextBoom = now + 0.15;
-            const bool falls = switches().destroy && (b.kind == 2 || b.kind == 3 || b.kind == 10) && collapse(m, x, b);
-            const int shake = static_cast<int>((falls ? 900.0f : b.kind == 0 ? 260.0f : 460.0f) * std::pow(std::max(0.0f, 1.0f - b.way / 110.0f), 1.5f));
+            const int shake = static_cast<int>((b.falls ? 900.0f : b.kind == 0 ? 260.0f : 460.0f) * std::pow(std::max(0.0f, 1.0f - b.way / 110.0f), 1.5f));
+            // Only fire: the game's own smoke is dark and gone after five seconds. The large ones of the effects file (PRT_SMOKE_HUGE) are pale by day,
+            // grow for more than ten and hide half the street.
             add(s, [b, shake](Code &c) {
                 if (shake > 20)
                     c.op(0x0003).shortest(shake);
                 c.op(0x064B).type(14).raw("\x0F" "EXPLOSION_LARGE", 16).f(b.x).f(b.y).f(b.z + 0.8f).i8(1).local(0);
                 c.op(0x064C).local(0);
             }, [&x, b, shake, now](const Results &r) {
-                for (const int k : {0, 1})
-                    if (r.i[k] != 0)
-                        x.effects.push_back({r.i[k], now + (k == 0 ? 5.0 : 7.0)});
+                if (r.i[0] != 0)
+                    x.effects.push_back({r.i[0], now + 4.0});
                 if (logging())
-                    std::fprintf(stderr, "[mods] explosion of kind %d, %.0f m away: shake %d, effects %d %d\n", b.kind, b.way, shake, r.i[0], r.i[1]);
+                    std::fprintf(stderr, "[mods] explosion of kind %d, %.0f m away: shake %d, effect %d, %zu of ours\n", b.kind, b.way, shake, r.i[0], x.effects.size());
             });
             return true;
         }
@@ -561,7 +602,9 @@ namespace detail
             {
                 const uint32_t handle = static_cast<uint32_t>(x.effects[i].handle);
                 x.effects.erase(x.effects.begin() + static_cast<std::ptrdiff_t>(i));
-                add(s, [handle](Code &c) { c.op(0x0650).i32(handle); });
+                add(s, [handle](Code &c) { c.op(0x0650).i32(handle); }); // ended and taken out of the game's list
+                if (logging())
+                    std::fprintf(stderr, "[mods] effect %u removed, %zu of ours left\n", handle, x.effects.size());
                 return true;
             }
         return false;
@@ -577,6 +620,10 @@ namespace detail
                 c.op(0x0164).i32(c2);
             c.op(0x01C2).i32(a);
             c.op(0x01C2).i32(b);
+            c.op(0x010B).i8(0).local(0);
+        }, [](const Results &r) {
+            if (logging())
+                std::fprintf(stderr, "[mods] the bet is over, money %d\n", r.i[0]);
         });
         x.fighter[0] = x.fighter[1] = x.mark[0] = x.mark[1] = x.stake = 0;
         if (say != nullptr)
@@ -616,9 +663,11 @@ namespace detail
     inline void push(State &s, const More &x, bool first)
     {
         const uint32_t a = static_cast<uint32_t>(x.fighter[0]), b = static_cast<uint32_t>(x.fighter[1]);
-        add(s, [a, b, first](Code &c) {
-            if (first)
-                c.op(0x0223).i32(a).i8(50), c.op(0x0223).i32(b).i8(50); // a fair fight, and a short one
+        add(s, [a, b, first, backed = x.backed](Code &c) {
+            static const int test = setting("PS2X_GTA_MODS_TEST_BET", 0); // tests only: 1 = the one with the bet on him wins, 2 = he loses
+            const int strong = test == 0 ? -1 : (test == 1) == (backed == 0) ? 0 : 1;
+            if (first) // a fair fight, and a short one
+                c.op(0x0223).i32(a).shortest(strong == 0 ? 900 : strong == 1 ? 3 : 50), c.op(0x0223).i32(b).shortest(strong == 1 ? 900 : strong == 0 ? 3 : 50);
             c.op(0x05E2).i32(a).i32(b);
             c.op(0x05E2).i32(b).i32(a);
         });
@@ -662,9 +711,64 @@ namespace detail
         {{2523.3f, -1679.3f, 14.5f}, 1, {2527.0f, -1679.2f, 1014.5f}}, // Sweet's own hall
         {{2498.6f, -1642.8f, 12.8f}, 1, {223.0f, 1289.3f, 1081.2f}},   // a living room with a blue light
         {{2469.5f, -1646.8f, 12.8f}, 10, {2259.4f, -1135.8f, 1049.6f}}}; // a run-down flat
+    inline constexpr uint32_t kOwnDoor = 0x7CCu; // of a character: the game's own door he came in by, 0 = none (command 094B reads it, 0x527418)
+    // The game has its own door in these rooms. It is the way back of burglars and leads to any house of Los Santos, or to San Fierro. While CJ is in by
+    // ours it is shut (then it has no arrow either) and walking up to it leads out as Triangle does. Open again as soon as he is out. Nothing of it can be
+    // saved in there, and loading a game sets these bits anew from the file (0x8992A0).
+    // The list: gp+0x141C, entries of 0x3C bytes: +8 +0xC +0x10 +0x14 box, +0x18 height, +0x30 bits (0x4000 = open, asked at 0x4BB780 and 0x4BCA7C), +0x32 rooms.
+    inline constexpr uint32_t kDoors = 0x0066CC8Cu, kDoorSize = 0x3Cu, kDoorBits = 0x30u, kDoorOpen = 0x4000u;
+    inline uint32_t doorIn(const uint8_t *m, const House &h, float (&middle)[2])
+    {
+        const uint32_t list = rd<uint32_t>(m, kDoors);
+        if (!validPtr(list))
+            return 0;
+        const uint32_t first = rd<uint32_t>(m, list), used = rd<uint32_t>(m, list + 4u), count = std::min(rd<uint32_t>(m, list + 8u), 1000u);
+        uint32_t found = 0;
+        float nearest = 4.0f;
+        for (uint32_t i = 0; validPtr(first) && validPtr(used) && i < count; ++i)
+        {
+            const uint32_t e = first + i * kDoorSize;
+            if ((rd<uint8_t>(m, used + i) & 0x80u) != 0 || rd<uint8_t>(m, e + 0x32u) != h.area || !(std::fabs(rd<float>(m, e + 0x18u) - h.in[2]) < 3.0f))
+                continue;
+            const float x = 0.5f * (rd<float>(m, e + 8u) + rd<float>(m, e + 0x10u)), y = 0.5f * (rd<float>(m, e + 0xCu) + rd<float>(m, e + 0x14u));
+            if (const float way = std::hypot(x - h.in[0], y - h.in[1]); way < nearest)
+                nearest = way, found = e, middle[0] = x, middle[1] = y;
+        }
+        return found;
+    }
+    inline void shutDoor(uint8_t *m, More &x, int house) // -1 = open what we have shut
+    {
+        if (house != x.shutHouse)
+        {
+            if (x.shut != 0)
+            {
+                wr<uint16_t>(m, x.shut + kDoorBits, static_cast<uint16_t>(rd<uint16_t>(m, x.shut + kDoorBits) | kDoorOpen));
+                if (logging())
+                    std::fprintf(stderr, "[mods] the game's door of house %d is open again\n", x.shutHouse);
+            }
+            x.shut = 0, x.shutHouse = house;
+            x.door = house >= 0 ? doorIn(m, kHouses[house], x.doorAt) : 0u;
+        }
+        if (x.door == 0 || (rd<uint16_t>(m, x.door + kDoorBits) & kDoorOpen) == 0)
+            return;
+        wr<uint16_t>(m, x.door + kDoorBits, static_cast<uint16_t>(rd<uint16_t>(m, x.door + kDoorBits) & ~kDoorOpen));
+        x.shut = x.door;
+        if (logging())
+            std::fprintf(stderr, "[mods] the game's door of house %d (%.8s, %.1f %.1f) is shut\n", house, reinterpret_cast<const char *>(m + (x.door & 0x01FFFFFFu)), x.doorAt[0], x.doorAt[1]);
+    }
+    inline void watchDoor(uint8_t *m, const State &s, More &x) // every frame
+    {
+        const uint32_t ped = rd<uint32_t>(m, kPlayerPed);
+        const uint8_t area = validPtr(ped) ? rd<uint8_t>(m, ped + kArea) : 0u;
+        if (x.inside >= 0 && !s.busy && area != kHouses[x.inside].area) // home by taxi, dead, taken along by a mission
+            x.inside = -1;
+        if (x.inside < 0 && !s.busy)
+            x.room = -1;
+        shutDoor(m, x, onMission(m) ? -1 : x.inside >= 0 ? x.inside : s.busy ? x.room : -1);
+    }
     inline bool houses(const uint8_t *m, State &s, More &x, int32_t handle, bool onFoot, double now)
     {
-        const bool down = rd<int16_t>(m, 0x7016C0u + 0x1Eu) != 0, pressed = down && !x.triangle;
+        const bool down = atTheDoor() > now ? rawTriangle() : rd<int16_t>(m, 0x7016C0u + 0x1Eu) != 0, pressed = down && !x.triangle;
         x.triangle = down;
         const uint32_t ped = rd<uint32_t>(m, kPlayerPed);
         float at[3];
@@ -673,21 +777,42 @@ namespace detail
         const int area = rd<uint8_t>(m, ped + kArea);
         if (area == 0)
             x.inside = -1;
+        // Our memory of it is gone after another game was loaded: the rooms and the place say which house it is. Missions and burglaries use
+        // the same rooms: then a mission runs, or CJ came in by a door of the game, and the way out is theirs.
+        else if (x.inside < 0 && !s.busy && !onMission(m) && rd<uint32_t>(m, ped + kOwnDoor) == 0)
+            for (int i = 0; i < static_cast<int>(sizeof(kHouses) / sizeof(kHouses[0])) && x.inside < 0; ++i)
+                if (const House &h = kHouses[i]; h.area == area && std::hypot(h.in[0] - at[0], h.in[1] - at[1]) < 40.0f && std::fabs(h.in[2] - at[2]) < 8.0f)
+                {
+                    x.inside = i, x.stepped = false;
+                    if (logging())
+                        std::fprintf(stderr, "[mods] CJ stands in house %d\n", i);
+                }
         if (x.inside >= 0)
         {
             const House &h = kHouses[x.inside];
-            if (std::hypot(h.in[0] - at[0], h.in[1] - at[1]) > 1.8f)
+            if (std::fabs(h.in[2] - at[2]) > 2.5f)
                 return false;
-            if (now >= x.nextHint)
-                x.nextHint = now + 0.5, note("Triangle (Enter): go out", 0.7);
-            if (!pressed)
-                return false;
-            x.inside = -1;
+            const float toDoor = x.door != 0 && x.shutHouse == x.inside ? std::hypot(x.doorAt[0] - at[0], x.doorAt[1] - at[1]) : 9.0f;
+            x.stepped = x.stepped || toDoor > 1.0f; // in house 4 he comes in right at the door
+            const bool through = x.stepped && toDoor < 0.65f; // the game's own box is about as large; in house 1 he comes in 1.06 m from it
+            if (!through)
+            {
+                if (std::hypot(h.in[0] - at[0], h.in[1] - at[1]) > 2.5f && toDoor > 2.5f) // in Sweet's hall the door is 3 m from where he comes in, and 2.7 m wide
+                    return false;
+                if (now >= x.nextHint)
+                    x.nextHint = now + 0.5, note("Triangle (Enter): go out", 0.7);
+                atTheDoor() = now + 0.4;
+                if (!pressed)
+                    return false;
+            }
+            if (logging())
+                std::fprintf(stderr, "[mods] out of house %d%s\n", x.inside, through ? " through the door" : "");
+            x.room = x.inside, x.inside = -1;
             s.busy = true;
             goTo(s, handle, 0, h.door[0], h.door[1], h.door[2], [&s] { s.busy = false; });
             return true;
         }
-        if (area != 0 || onMission(m))
+        if (area != 0 || onMission(m) || !switches().houses) // switched off inside: out again, but not in
             return false;
         for (int i = 0; i < static_cast<int>(sizeof(kHouses) / sizeof(kHouses[0])); ++i)
         {
@@ -696,11 +821,13 @@ namespace detail
                 continue;
             if (now >= x.nextHint)
                 x.nextHint = now + 0.5, note("Triangle (Enter): go in", 0.7);
+            atTheDoor() = now + 0.4;
             if (!pressed)
                 return false;
             s.busy = true;
             if (logging())
                 std::fprintf(stderr, "[mods] into house %d\n", i);
+            x.room = i, x.stepped = false;
             goTo(s, handle, h.area, h.in[0], h.in[1], h.in[2], [&s, &x, i] { s.busy = false; x.inside = i; });
             return true;
         }
@@ -746,7 +873,10 @@ namespace detail
             const More::Fallen &f = x.fallen[i];
             if (from != nullptr && std::hypot(f.x - from[0], f.y - from[1]) < 500.0f)
                 continue;
-            if (rd<uint16_t>(m, f.building + 0x22u) == f.model) // the far parts of the map are taken out of memory; then there is nothing to do
+            const bool there = rd<uint16_t>(m, f.building + 0x22u) == f.model; // the far parts of the map are taken out of memory; then there is nothing to do
+            if (logging())
+                std::fprintf(stderr, "[mods] model %u stands again%s%s\n", f.model, from != nullptr ? ", CJ is far away" : "", there ? "" : " (it was taken out of memory)");
+            if (there)
                 m[(f.building + 0x1Cu) & 0x01FFFFFFu] |= f.flags & 0x81u;
             x.fallen.erase(x.fallen.begin() + static_cast<std::ptrdiff_t>(i));
         }
@@ -804,7 +934,7 @@ namespace detail
         };
         const uint32_t far = rd<uint32_t>(m, best + 0x30u);
         if (logging())
-            std::fprintf(stderr, "[mods] down comes model %u, %.0f cubic metres (far version %08x)\n", rd<uint16_t>(m, best + 0x22u), smallest, far);
+            std::fprintf(stderr, "[mods] down comes model %u, %.0f cubic metres (far version %08x, model %u)\n", rd<uint16_t>(m, best + 0x22u), smallest, far, validPtr(far) ? rd<uint16_t>(m, far + 0x22u) : 0u);
         hide(best, b.x, b.y);
         if (validPtr(far) && far >= first && (far - first) % 0x38u == 0 && (far - first) / 0x38u < count)
             hide(far, b.x, b.y);
@@ -819,7 +949,10 @@ inline bool choose(const uint8_t *m, gta_sa_mods::detail::State &s, int what, in
     switch (what)
     {
     case 10:
-        useCan(m, s, price);
+        if (!switches().fuel)
+            note(kSwitchedOff);
+        else
+            useCan(m, s, price);
         return true;
     case 11:
         s_drinks.fetch_add(3, std::memory_order_relaxed);
@@ -829,13 +962,19 @@ inline bool choose(const uint8_t *m, gta_sa_mods::detail::State &s, int what, in
     case 14:
     {
         More &x = more();
+        const uint32_t v = vehicleOf(m);
+        if (const int model = v != 0 ? rd<uint16_t>(m, v + 0x22u) : 0; model != 0 && (!hasTank(model) || isMotorcycle(model))) // as in handling()
+        {
+            note("Only for cars and trucks");
+            return true;
+        }
         x.heavy = switches().handling && !x.heavy;
         note(x.heavy ? "This session: heavy handling, as in GTA 4" : "The game's own handling again", 3.0);
         return true;
     }
     case 13:
         if (!switches().bets)
-            note("No bets");
+            note(kSwitchedOff);
         else
             findFighters(m, s, more());
         return true;
@@ -861,7 +1000,51 @@ inline void closed(gta_sa_mods::detail::State &s)
     if (x.fighter[0] != 0 && x.stake == 0)
         detail::endBet(s, x, nullptr);
 }
+inline bool askSwimming(const uint8_t *m, gta_sa_mods::detail::State &s, detail::More &x, bool onFoot, double now) // the first-person view wants to know
+{
+    using namespace detail;
+    if (!s.firstPerson || !onFoot || now < x.nextSwim)
+        return false;
+    x.nextSwim = now + 0.4;
+    const uint32_t ped = playerHandle(m);
+    float at[3] = {};
+    (void)position(m, at);
+    add(s, [ped, x = at[0], y = at[1]](Code &c) { c.op(0x092E).f(x).f(y).i8(1).local(0).op(0x0965).i32(ped); }, [](const Results &r) {
+        gta_sa_mouselook::s_swimming = r.yes;
+        gta_sa_mouselook::s_water = r.yes ? r.f(0) : -1000.0f;
+        if (logging() && r.yes)
+            std::fprintf(stderr, "[mods] swims, water at %.2f\n", r.f(0));
+    });
+    return true;
+}
+inline bool probe(const uint8_t *m, gta_sa_mods::detail::State &s, detail::More &x, double now) // tests only: is the way from here to there blocked by the map?
+{
+    using namespace detail;
+    static const char *const s_probe = std::getenv("PS2X_GTA_MODS_TEST_PROBE");
+    static double s_next = 0;
+    float p[6], at[3];
+    if (s_probe == nullptr || now < s_next || std::sscanf(s_probe, "%f %f %f %f %f %f", p, p + 1, p + 2, p + 3, p + 4, p + 5) != 6)
+        return false;
+    s_next = now + 1.0;
+    if (!position(m, at) || std::hypot(at[0] - p[0], at[1] - p[1]) >= 150.0f)
+        return false;
+    add(s, [p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], p4 = p[4], p5 = p[5]](Code &c) { c.op(0x06BD).f(p0).f(p1).f(p2).f(p3).f(p4).f(p5).i8(1).i8(0).i8(0).i8(0).i8(0); },
+        [&x](const Results &r) { std::fprintf(stderr, "[mods] probe: %s, %zu pieces of the map are down\n", r.yes ? "free" : "blocked", x.fallen.size()); });
+    return true;
+}
+inline float wayTo(const uint8_t *m, int32_t handle, const float (&at)[3]) // -1 = there is no such vehicle any more
+{
+    detail::Frame3 f;
+    const uint32_t v = detail::fromHandle(m, static_cast<uint32_t>(handle));
+    return v == 0 ? -1.0f : detail::frameOf(m, v, f) ? std::hypot(f.at[0] - at[0], f.at[1] - at[1]) : 0.0f;
+}
 inline bool inHouse() { return detail::more().inside >= 0; }
+inline bool missionOn(const uint8_t *m) { return detail::onMission(m); }
+inline void rebuildAll(uint8_t *m)
+{
+    if (!detail::more().fallen.empty())
+        detail::rebuild(m, detail::more(), nullptr);
+}
 // Before the save page opens: marks on the radar go into the file, and nobody would ever take them away again.
 inline void tidy(gta_sa_mods::detail::State &s)
 {
@@ -906,6 +1089,12 @@ inline void hideMarks(uint8_t *m, const gta_sa_mods::detail::State &s)
             std::fprintf(stderr, "[mods] radar mark %x %s\n", static_cast<uint32_t>(ours[i]), hide ? "not for the saved game" : "back");
     }
 }
+// The gas stations as the versions up to 2026-12-28 marked them.
+inline constexpr float kOldStations[][3] = {{1937.4f, -1773.2f, 13.1f},   {1004.0f, -939.3f, 42.2f},    {660.5f, -565.0f, 16.1f},   {1382.6f, 460.9f, 20.0f},
+                                             {-91.4f, -1169.9f, 2.1f},     {-1606.0f, -2714.3f, 48.3f},  {-2244.1f, -2560.6f, 31.6f}, {-1679.5f, 412.5f, 7.0f},
+                                             {-2407.1f, 976.2f, 45.0f},    {-1327.6f, 2677.4f, 49.8f},   {-1470.0f, 1864.2f, 32.4f}, {612.0f, 1692.0f, 7.0f},
+                                             {1595.5f, 2198.1f, 10.4f},    {2202.2f, 2472.7f, 10.6f},    {2115.2f, 920.0f, 10.5f},   {2640.7f, 1106.0f, 10.5f},
+                                             {2146.3f, 2748.3f, 10.5f}};
 // Marks that an older version left in a saved game. They are on places where no script of the game puts one: its numbers were searched.
 inline std::vector<uint32_t> oldMarks(const uint8_t *m)
 {
@@ -918,17 +1107,40 @@ inline std::vector<uint32_t> oldMarks(const uint8_t *m)
             continue;
         const float x = rd<float>(m, mark + 8u), y = rd<float>(m, mark + 12u);
         const auto here = [x, y](const float (&place)[3]) { return place[0] == x && place[1] == y; };
-        if (std::any_of(std::begin(kStations), std::end(kStations), here) || std::any_of(std::begin(kStops), std::end(kStops), here) ||
+        if (std::any_of(std::begin(kOldStations), std::end(kOldStations), here) || std::any_of(std::begin(kStops), std::end(kStops), here) ||
             (x == 1970.0f && y == -1200.0f)) // a pizza place of the first version
             found.push_back(static_cast<uint32_t>(rd<uint16_t>(m, mark + 0x14u)) << 16 | i);
     }
     return found;
+}
+// A mission runs and the player has the controls: what of ours would be in its way goes. True = something was queued.
+inline bool mission(uint8_t *m, gta_sa_mods::detail::State &s, bool onFoot, double now)
+{
+    using namespace detail;
+    More &x = more();
+    if (boom(s, x, now) || askSwimming(m, s, x, onFoot, now) || probe(m, s, x, now))
+        return true;
+    if (x.fighter[0] != 0)
+    {
+        if (x.stake > 0)
+            money(s, x.stake);
+        endBet(s, x, x.stake > 0 ? "The bet is off. Your money is back" : nullptr);
+        return true;
+    }
+    if (switches().fuel && markStations(m, s, x, false, now))
+        return true;
+    return x.helmet && helmet(m, s, x, 0u, true, now); // his own hat for the mission's scenes
 }
 inline void reset(uint8_t *m) // another game was loaded: its scripts, blips and effects are not ours. Handling and map are not loaded anew.
 {
     detail::More &x = detail::more();
     detail::normalHandling(m, x);
     detail::rebuild(m, x, nullptr);
+    // A new game begun out of one of our rooms may keep the list of doors as it was. Looked up again: the list can lie elsewhere now. Outside of missions the
+    // story leaves all four open (only LAHS1A is ever shut, by a mission that opens it again).
+    float middle[2];
+    if (const uint32_t door = x.shut != 0 ? detail::doorIn(m, detail::kHouses[x.shutHouse], middle) : 0u; door != 0)
+        detail::wr<uint16_t>(m, door + detail::kDoorBits, static_cast<uint16_t>(detail::rd<uint16_t>(m, door + detail::kDoorBits) | detail::kDoorOpen));
     const bool heavy = x.heavy;
     x = detail::More{};
     x.heavy = heavy;
@@ -944,8 +1156,12 @@ inline void frame(uint8_t *m, gta_sa_mods::detail::State &s, bool run, double pa
         lights(m, s, x, keys, run, now);
     else
         x.signal = 0, x.beams = false;
+    watchDoor(m, s, x);
+    watchExplosions(m, x, run, now);
     if (!run)
         return;
+    if (!switches().fuel)
+        startAgain(m, x);
     const uint32_t v = vehicleOf(m), handle = v != 0 ? handleOf(m, v) : 0u;
     if (v != 0 && handle != 0)
     {
@@ -953,7 +1169,12 @@ inline void frame(uint8_t *m, gta_sa_mods::detail::State &s, bool run, double pa
             x.satSince = now, x.signal = 0, x.beams = false;
         x.vehicle = handle;
         const int model = rd<uint16_t>(m, v + 0x22u);
-        gta_sa_mouselook::s_onTwoWheels = isMotorcycle(model) || model == 481 || model == 509 || model == 510;
+        const auto oneOf = [model](std::initializer_list<int> list) { return std::find(list.begin(), list.end(), model) != list.end(); };
+        gta_sa_mouselook::s_seat = isMotorcycle(model) || oneOf({481, 509, 510})                                          ? gta_sa_mouselook::kTwoWheels
+                                   : oneOf({430, 446, 452, 453, 454, 472, 473, 484, 493, 595})                            ? gta_sa_mouselook::kBoat
+                                   : oneOf({460, 476, 511, 512, 513, 519, 520, 553, 577, 592, 593})                       ? gta_sa_mouselook::kPlane
+                                   : oneOf({417, 425, 447, 469, 487, 488, 497, 548, 563})                                 ? gta_sa_mouselook::kHelicopter
+                                                                                                                          : gta_sa_mouselook::kCar;
         x.outSince = 0;
         if (switches().fuel)
             burn(m, s, x, v, handle, passed, now);
@@ -974,8 +1195,6 @@ inline void frame(uint8_t *m, gta_sa_mods::detail::State &s, bool run, double pa
         else if (position(m, at))
             rebuild(m, x, at);
     }
-    if (switches().boom)
-        watchExplosions(m, x);
 }
 // When nothing else of ours runs and the player has the controls. True = something was queued.
 inline bool idle(uint8_t *m, gta_sa_mods::detail::State &s, bool onFoot, double passed, double now)
@@ -983,19 +1202,16 @@ inline bool idle(uint8_t *m, gta_sa_mods::detail::State &s, bool onFoot, double 
     using namespace detail;
     More &x = more();
     const uint32_t v = vehicleOf(m);
-    if (switches().boom && boom(m, s, x, now))
+    if (probe(m, s, x, now))
         return true;
-    if (switches().houses && houses(m, s, x, static_cast<int32_t>(playerHandle(m)), onFoot, now))
+    if (boom(s, x, now)) // asks for the switch itself; fire of ours goes out also after it is off
+        return true;
+    if (houses(m, s, x, static_cast<int32_t>(playerHandle(m)), onFoot, now))
         return true;
     if (watchBet(s, x, now))
         return true;
-    if (s.firstPerson && onFoot && now >= x.nextSwim)
-    {
-        x.nextSwim = now + 0.4;
-        const uint32_t ped = playerHandle(m);
-        add(s, [ped](Code &c) { c.op(0x0965).i32(ped); }, [](const Results &r) { gta_sa_mouselook::s_swimming = r.yes; });
+    if (askSwimming(m, s, x, onFoot, now))
         return true;
-    }
     if (switches().fuel)
     {
         if (station(m, s, x, v, passed, now))
@@ -1017,12 +1233,12 @@ inline void keys()
     k |= IsKeyPressed(KEY_COMMA) ? kLeft : 0;
     k |= IsKeyPressed(KEY_PERIOD) ? kRight : 0;
     k |= IsKeyPressed(KEY_B) ? kBeams : 0;
-    for (int pad = 0; pad < 4; ++pad)
-        if (IsGamepadAvailable(pad) && IsGamepadButtonDown(pad, GAMEPAD_BUTTON_MIDDLE))
+    for (int pad = 0; pad < 4 && !s_menuOpen.load(std::memory_order_relaxed); ++pad)
+        if (padDown(pad, GAMEPAD_BUTTON_MIDDLE))
         {
-            k |= IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_TRIGGER_1) ? kLeft : 0;
-            k |= IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1) ? kRight : 0;
-            k |= IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT) ? kBeams : 0;
+            k |= padPressed(pad, GAMEPAD_BUTTON_LEFT_TRIGGER_1) ? kLeft : 0;
+            k |= padPressed(pad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1) ? kRight : 0;
+            k |= padPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT) ? kBeams : 0;
         }
     if (k != 0)
         s_keys2.fetch_or(k, std::memory_order_release);
