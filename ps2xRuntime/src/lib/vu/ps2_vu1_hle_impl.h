@@ -643,6 +643,7 @@ namespace hle
     Result runLitFX(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runLitFXPasses(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runLitPlain(Ctx &ctx, uint32_t entryPc, bool mscal);
+    Result runPrelitEnv(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runSprites(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runGrass(Ctx &ctx, uint32_t entryPc, bool mscal);
     Result runSea(Ctx &ctx, uint32_t entryPc, bool mscal);

@@ -361,6 +361,7 @@ namespace hle
         }
 
         // 0x0770 - 0x0910: strip cull (pair by pair). Returns vi02 (non-zero: all culled).
+        template <int32_t Stride = 3>
         int32_t runStripCull(Run &x)
         {
             Ctx &ctx = x.ctx;
@@ -375,7 +376,7 @@ namespace hle
             x.set(5, x.ADD(vf00, bc(R(31), 3), 0x4u), 0x4u);
             x.set(3, R(29), 0x3u);
             x.set(1, vmax(R(28), R(28)), 0x3u);
-            x.set(7, x.ldq(vi01 + 3), 0x7u);
+            x.set(7, x.ldq(vi01 + Stride), 0x7u);
             x.set(3, x.ADD(vf00, bc(R(29), 3), 0x4u), 0x4u);
             x.set(4, R(30), 0x3u);
             x.set(4, x.ADD(vf00, bc(R(30), 3), 0x4u), 0x4u);
@@ -385,13 +386,13 @@ namespace hle
             if (first != 0)
             {
                 const V m[4] = {c0, c1, c2, c3};
-                if (!bulk::cull<3>(ctx, vi01, first, m, culled))
+                if (!bulk::cull<Stride>(ctx, vi01, first, m, culled))
                 {
                     ctx.bulkFailed = true;
                     return 0;
                 }
-                vi01 = vi16(vi01 + 3 * (first - 2)); // the next triangle's first vertex
-                x.set(7, x.ldq(vi01 + 3), 0x7u);
+                vi01 = vi16(vi01 + Stride * (first - 2)); // the next triangle's first vertex
+                x.set(7, x.ldq(vi01 + Stride), 0x7u);
                 ctx.cycles += 15u * static_cast<uint32_t>(first);
             }
             // mulaw.xyz ACC, vf05, vf00w; maddax/madday.xyz ACC, vf01/vf03; maddz.xyz d, vf04
@@ -411,14 +412,14 @@ namespace hle
                 (void)fmac<AR_MADD>(R(6), bc(d, 1), acc, 0x4u, &f);
                 return static_cast<int32_t>(f.mac & 0x20u);
             };
-            int32_t vi04 = vi16(vi01 + 6);
+            int32_t vi04 = vi16(vi01 + 2 * Stride);
             x.set(7, xf(R(7)), 0x7u);
             x.set(8, x.ldq(vi04), 0x7u);
             x.set(8, xf(R(8)), 0x7u);
             x.set(9, x.ldq(vi01), 0x7u);
             x.set(10, xf(R(9)), 0x7u);
             acc = blend(acc, fmac<AR_OPMULA>(R(8), R(7), x.Z, 0x7u), 0x7u);
-            x.set(9, x.ldq(vi04 + 3), 0x7u);
+            x.set(9, x.ldq(vi04 + Stride), 0x7u);
             x.set(11, fmac<AR_OPMSUB>(R(7), R(8), acc, 0x7u), 0x7u);
             x.set(6, x.ADD(vf00, bc(vf00, 3), 0x4u), 0x4u);
             {
@@ -443,9 +444,9 @@ namespace hle
                 x.set(10, vmax(R(8), R(8)), 0x7u);
                 x.set(11, R(9), 0x7u);
                 acc = blend(acc, fmac<AR_OPMULA>(R(10), R(11), x.Z, 0x7u), 0x7u);
-                x.set(12, x.ldq(vi04 + 6), 0x7u);
+                x.set(12, x.ldq(vi04 + 2 * Stride), 0x7u);
                 x.set(8, fmac<AR_OPMSUB>(R(11), R(10), acc, 0x7u), 0x7u);
-                vi07 = vi16(vi04 + 3);
+                vi07 = vi16(vi04 + Stride);
                 vi06 = mac & vi03;
                 x.set(7, x.MUL(R(8), R(7), 0x7u), 0x7u);
                 x.set(12, xf(R(12)), 0x7u);
@@ -454,7 +455,7 @@ namespace hle
                 ctx.isw(vi04, vi05, 0x8u);
                 vi02 &= vi06;
                 mac = dot(R(7));
-                vi06 = ctx.ilw(vi04 + 3, 3);
+                vi06 = ctx.ilw(vi04 + Stride, 3);
                 ++tris;
                 if (vi07 == vi10)
                     break;
@@ -462,9 +463,9 @@ namespace hle
                 x.set(7, vmax(R(11), R(11)), 0x7u);
                 x.set(8, R(12), 0x7u);
                 acc = blend(acc, fmac<AR_OPMULA>(R(8), R(7), x.Z, 0x7u), 0x7u);
-                x.set(9, x.ldq(vi07 + 6), 0x7u);
+                x.set(9, x.ldq(vi07 + 2 * Stride), 0x7u);
                 x.set(11, fmac<AR_OPMSUB>(R(7), R(8), acc, 0x7u), 0x7u);
-                vi04 = vi16(vi07 + 3);
+                vi04 = vi16(vi07 + Stride);
                 vi05 = mac & vi03;
                 x.set(10, x.MUL(R(11), R(10), 0x7u), 0x7u);
                 x.set(9, xf(R(9)), 0x7u);
@@ -473,18 +474,19 @@ namespace hle
                 ctx.isw(vi07, vi06, 0x8u);
                 vi02 &= vi05;
                 mac = dot(R(10));
-                vi05 = ctx.ilw(vi07 + 3, 3);
+                vi05 = ctx.ilw(vi07 + Stride, 3);
                 ++tris;
                 if (vi04 == vi10)
                     break;
             }
-            x.vi(1) = vi01c;
-            x.vi(2) = vi02;
-            x.vi(3) = vi03;
-            x.vi(4) = vi04;
-            x.vi(5) = vi05;
-            x.vi(6) = vi06;
-            x.vi(7) = vi07;
+            constexpr uint32_t up = Stride == 3 ? 0u : 1u; // the prelit program has every number one higher
+            x.vi(1 + up) = vi01c;
+            x.vi(2 + up) = vi02;
+            x.vi(3 + up) = vi03;
+            x.vi(4 + up) = vi04;
+            x.vi(5 + up) = vi05;
+            x.vi(6 + up) = vi06;
+            x.vi(7 + up) = vi07;
             ctx.cycles += 40u + 15u * tris;
             return vi02;
         }
@@ -3868,6 +3870,426 @@ namespace hle
     Result runLitFX(Ctx &ctx, uint32_t entryPc, bool) { return runLit(ctx, entryPc, kLitFX, false, false); }
     Result runLitFXPasses(Ctx &ctx, uint32_t entryPc, bool) { return runLit(ctx, entryPc, kLitFX, false, true); }
     Result runLitPlain(Ctx &ctx, uint32_t entryPc, bool) { return runLit(ctx, entryPc, kLitPlain, true, false); }
+
+    // ---- the day/night pipeline for models with normals, with a reflection pass (GTA SA interiors) -------------------
+    //
+    // 4 qwords a vertex (position, uv, two colours, normal). The setup is buildingDN's with other buffers, the strip cull is
+    // buildingDN's word for word with 4 qwords a vertex and every integer register one higher (vi01 -> vi02 ...). Path 0xfd
+    // only (no clipper): projection into two packets, then the second one gets uv from the normals and one colour.
+    namespace
+    {
+        constexpr InitConsts kPrelitInit = {0x1C0, 0x2AC, 0x316, 0x236, 0x26B, {0x289, 0x287, 0x285, 0x148, 0xFB, 0xFD}};
+
+        // 0x0140 - 0x0340: decompression.
+        void runPrelitDecompress(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            const V vf00 = R(0), one = x.one;
+            V &acc = x.g.acc;
+            const int32_t vi01 = static_cast<int32_t>(ctx.s.top & 0x3FFu), vi09 = static_cast<int32_t>(ctx.s.itop & 0x3FFu);
+            const int32_t vi10 = vi16(vi01 + 4 * vi09);
+            int32_t vi02 = vi01, vi03 = 0;
+            x.set(14, x.ldq(963), 0x3u);
+            x.set(5, x.ldq(964), 0x7u);
+            x.set(4, x.ldq(1020), 0x1u);
+            x.set(3, x.ADD(vf00, bc(R(14), 0), 0x7u), 0x7u);
+            x.set(3, x.MUL(vf00, bc(R(14), 1), 0x8u), 0x8u);
+            x.set(4, x.MUL(R(5), bc(R(4), 0), 0x7u), 0x7u);
+            x.set(4, x.SUB(vf00, vf00, 0x8u), 0x8u);
+            R(5) = vmax(vf00, _mm_set1_ps(255.0f));
+            x.set(6, x.ADD(vf00, _mm_set1_ps(1.0f / 4096.0f), 0x1u), 0x1u);
+            x.set(7, x.ADD(vf00, _mm_set1_ps(1.0f / 256.0f), 0x2u), 0x2u);
+            x.set(8, x.ADD(vf00, _mm_set1_ps(256.0f), 0x4u), 0x4u);
+            x.g.i = 1.0f / 128.0f;
+            x.set(9, x.MUL(vf00, _mm_set1_ps(x.g.i), 0x8u), 0x8u);
+            R(1) = x.ldq(1019);
+            const V byte = bc(R(7), 1), high = bc(R(8), 2), uvScale = bc(R(6), 0), unit = bc(R(9), 3);
+            // Two colours in one: the high bytes are the one, the low bytes the other; mixed by vf03, plus the ambient.
+            auto highBytes = [&](V c) { return itof(ftoi(x.MUL(c, byte, 0xFu), 0), 0); };
+            auto lowBytes = [&](V c, V h) { acc = x.MUL(c, one, 0xFu); return x.MSUB(h, high, acc, 0xFu); };
+            auto mix = [&](V h, V l)
+            {
+                acc = x.ADD(l, x.Z, 0xFu);
+                acc = x.MSUB(l, R(3), acc, 0xFu);
+                const V m = x.MADD(h, R(3), acc, 0xFu);
+                acc = x.MUL(R(4), one, 0xFu);
+                return vmin(x.MADD(m, R(1), acc, 0xFu), R(5));
+            };
+            x.set(10, itof(x.ldq(vi02), 0), 0x7u);
+            R(14) = itof(x.ldq(vi02 + 2), 0);
+            x.set(12, x.ldq(vi02 + 1), 0x3u);
+            R(15) = x.ldq(vi02 + 3);
+            R(13) = highBytes(R(14));
+            x.set(11, itof(R(12), 0), 0x3u);
+            R(12) = itof(R(15), 0);
+            R(14) = lowBytes(R(14), R(13));
+            uint32_t verts = 0;
+            for (;;)
+            {
+                // 0x220: finish the vertex at vi02 (vf10 position, vf11 uv, vf13 / vf14 colours, vf12 normal), begin the next one
+                x.set(15, x.MUL(R(11), uvScale, 0x3u), 0x3u);
+                R(17) = x.ldq(vi02 + 6);
+                R(11) = itof(R(17), 0);
+                R(13) = mix(R(13), R(14));
+                R(14) = ftoi(x.MUL(R(11), byte, 0xFu), 0);
+                R(16) = x.MUL(R(12), unit, 0xFu);
+                ctx.store(vi02 + 1, R(15), 0x3u);
+                x.set(10, x.MUL(R(10), unit, 0x7u), 0x7u);
+                x.set(9, itof(x.ldq(vi02 + 4), 0), 0x7u);
+                x.set(8, itof(x.ldq(vi02 + 5), 0), 0x3u);
+                R(15) = itof(x.ldq(vi02 + 7), 0);
+                ctx.store(vi02 + 3, R(16), 0xFu);
+                R(16) = itof(R(14), 0);
+                ctx.store(vi02, R(10), 0x7u);
+                vi03 = vi16(vi02 + 4);
+                R(17) = lowBytes(R(11), R(16));
+                ctx.store(vi02 + 2, R(13), 0xFu);
+                ++verts;
+                if (vi03 == vi10)
+                    break;
+                // 0x2b0: the same with the registers of the other half
+                x.set(11, x.MUL(R(9), unit, 0x7u), 0x7u);
+                R(10) = x.ldq(vi03 + 6);
+                R(13) = x.MUL(R(15), unit, 0xFu);
+                R(15) = itof(R(10), 0);
+                R(16) = mix(R(16), R(17));
+                ctx.store(vi03 + 3, R(13), 0xFu);
+                R(13) = highBytes(R(15));
+                x.set(9, x.MUL(R(8), uvScale, 0x3u), 0x3u);
+                ctx.store(vi03 + 1, R(9), 0x3u);
+                R(12) = itof(x.ldq(vi03 + 7), 0);
+                x.set(8, x.ldq(vi03 + 5), 0x3u);
+                x.set(9, x.ldq(vi03 + 4), 0x7u);
+                ctx.store(vi03, R(11), 0x7u);
+                x.set(11, itof(R(8), 0), 0x3u);
+                x.set(10, itof(R(9), 0), 0x7u);
+                vi02 = vi16(vi03 + 4);
+                R(14) = lowBytes(R(15), R(13));
+                ctx.store(vi03 + 2, R(16), 0xFu);
+                ++verts;
+                if (vi02 == vi10)
+                    break;
+            }
+            x.vi(1) = vi01;
+            x.vi(9) = vi09;
+            x.vi(10) = vi10;
+            ctx.cycles += 50u + 18u * verts;
+        }
+
+        // 0x07e8 - 0x0a28: projection into the packets at vi14 and vi12, both kicks and the rotation of the buffers.
+        bool runPrelitProject(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            const V vf00 = R(0), one = x.one;
+            V &acc = x.g.acc;
+            float &Q = x.g.q;
+            const int32_t vi10 = x.vi(10), vi14 = x.vi(14), vi12 = x.vi(12);
+            int32_t vi02 = x.vi(11);
+            x.set(1, x.ldq(1018), 0xEu);
+            x.vi(9) = vi16(-32768 | x.vi(9));
+            x.set(3, R(31), 0x7u);
+            x.set(7, x.ldq(1014), 0xCu);
+            x.set(4, vmax(R(28), R(28)), 0x3u);
+            x.set(6, R(30), 0x7u);
+            const V z7 = bc(R(7), 2);
+            acc = blend(acc, x.MUL(vf00, _mm_set1_ps(255.0f), 0x8u), 0x8u);
+            for (uint32_t i = 0; i < 4u; ++i)
+            {
+                static constexpr uint32_t kFrom[4] = {31, 28, 29, 30};
+                x.set(3 + i, x.MUL(R(kFrom[i]), z7, 0x8u), 0x8u);
+            }
+            x.set(10, x.MUL(R(7), z7, 0x8u), 0x8u);
+            x.set(10, x.SUB(vf00, R(2), 0x7u), 0x7u);
+            x.set(5, R(29), 0x3u);
+            x.set(12, x.MADD(R(7), z7, acc, 0x8u), 0x8u);
+            x.g.i = 2048.5f;
+            acc = x.MUL(R(10), one, 0xFu);
+            R(11) = x.MSUB(vf00, _mm_set1_ps(x.g.i), acc, 0xFu);
+            const int32_t first = bulk::count(ctx, x.vi(9) & 0x3FF);
+            if (first != 0)
+            {
+                if (!bulk::project<4>(ctx, vi02, vi14 + 1, vi12 + 1, first, x.g.r))
+                {
+                    ctx.bulkFailed = true;
+                    return false;
+                }
+                vi02 = vi16(vi02 + 4 * first);
+            }
+            auto xf = [&](V v)
+            {
+                acc = x.MUL(R(3), one, 0xFu);
+                acc = blend(acc, x.MADD(R(4), bc(v, 0), acc, 0xBu), 0xBu);
+                acc = blend(acc, x.MADD(R(5), bc(v, 1), acc, 0xBu), 0xBu);
+                return x.MADD(R(6), bc(v, 2), acc, 0xFu);
+            };
+            auto timesQ = [&](uint32_t d, uint32_t s) { x.set(d, x.MUL(R(s), _mm_set1_ps(Q), 0x7u), 0x7u); };
+            auto divide = [&](uint32_t w) { Q = vdiv(lane(R(7), 2), lane(R(w), 3)); };
+            x.set(13, x.ldq(vi02), 0x7u);
+            x.set(9, x.ldq(vi02 + 5), 0x3u);
+            R(13) = xf(R(13));
+            R(15) = ftoi(x.ldq(vi02 + 2), 0);
+            x.set(12, x.ldq(vi02 + 4), 0x7u);
+            int32_t vi04 = ctx.ilw(vi02 + 4, 3), vi03 = ctx.ilw(vi02, 3);
+            R(16) = x.ldq(vi02 + 6);
+            divide(13);
+            x.set(13, vmax(R(13), R(10)), 0x8u);
+            x.set(8, x.ldq(vi02 + 1), 0x3u);
+            x.set(8, bc(vf00, 3), 0x4u);
+            x.set(9, bc(vf00, 3), 0x4u);
+            R(17) = xf(R(12));
+            ctx.store(vi14, R(1), 0xEu);
+            ctx.isw(vi14, x.vi(9), 0x1u);
+            x.set(13, vmin(R(13), R(12)), 0x8u);
+            timesQ(13, 13);
+            timesQ(14, 8);
+            int32_t vi05 = vi16(vi14 + 1 + 3 * first), vi06 = vi16(vi12 + 1 + 3 * first);
+            uint32_t verts = 0;
+            for (;;)
+            {
+                // 0x8d8
+                x.set(7, vmax(R(17), R(10)), 0x8u);
+                divide(17);
+                R(13) = x.SUB(R(13), vi03 != 0 ? R(11) : R(10), 0xFu);
+                ctx.store(vi05, R(14), 0x7u);
+                x.set(14, x.ldq(vi02 + 8), 0x7u);
+                R(20) = ftoi(R(13), 4);
+                ctx.store(vi06 + 1, R(15), 0xFu);
+                vi03 = ctx.ilw(vi02 + 8, 3);
+                R(18) = ftoi(R(16), 0);
+                x.set(8, x.ldq(vi02 + 9), 0x3u);
+                const int32_t vi07 = vi16(vi02 + 4);
+                ctx.store(vi05 + 2, R(20), 0xFu);
+                ctx.store(vi06 + 2, R(20), 0xFu);
+                R(20) = xf(R(14));
+                x.set(14, vmin(R(7), R(12)), 0x8u);
+                ctx.store(vi05 + 1, R(15), 0xFu);
+                timesQ(14, 17);
+                timesQ(12, 9);
+                R(19) = x.ldq(vi02 + 10);
+                ++verts;
+                if (vi07 == vi10)
+                    break;
+                // 0x958
+                x.set(7, vmax(R(20), R(10)), 0x8u);
+                divide(20);
+                R(21) = x.SUB(R(14), vi04 != 0 ? R(11) : R(10), 0xFu);
+                ctx.store(vi05 + 3, R(12), 0x7u);
+                ctx.store(vi05 + 4, R(18), 0xFu);
+                ctx.store(vi06 + 4, R(18), 0xFu);
+                x.set(16, x.ldq(vi07 + 8), 0x7u);
+                R(17) = ftoi(R(21), 4);
+                vi04 = ctx.ilw(vi07 + 8, 3);
+                x.set(9, x.ldq(vi07 + 9), 0x3u);
+                x.set(13, vmin(R(7), R(12)), 0x8u);
+                vi02 = vi16(vi07 + 4);
+                ctx.store(vi05 + 5, R(17), 0xFu);
+                ctx.store(vi06 + 5, R(17), 0xFu);
+                R(17) = xf(R(16));
+                R(16) = x.ldq(vi07 + 10);
+                R(15) = ftoi(R(19), 0);
+                timesQ(13, 20);
+                timesQ(14, 8);
+                vi05 = vi16(vi05 + 6);
+                vi06 = vi16(vi06 + 6);
+                ++verts;
+                if (vi02 == vi10)
+                    break;
+            }
+            // 0x9e8: the state for this material, the packet, and the buffers in turn
+            if (!ctx.kick(0x3C8) || !ctx.kick(vi14))
+                return false;
+            x.vi(7) = vi10;
+            x.vi(12) = x.vi(13);
+            x.vi(13) = vi14;
+            x.vi(14) = vi12;
+            x.vi(8) = 0x146;
+            ctx.cycles += 60u + 16u * verts + 16u * static_cast<uint32_t>(first);
+            return true;
+        }
+
+        // 0x16c8 - 0x1908: uv from the normals (vf05 - vf07) and one colour into the packet at vi14, whose positions the
+        // projection has written; Q comes from the packet just drawn (vi13).
+        bool runPrelitReflection(Run &x)
+        {
+            Ctx &ctx = x.ctx;
+            auto R = [&](uint32_t n) -> V & { return x.g.r[n]; };
+            const V vf00 = R(0), one = x.one;
+            V &acc = x.g.acc;
+            const int32_t vi07 = x.vi(7), vi14 = x.vi(14);
+            int32_t vi03 = x.vi(1), vi02 = vi16(x.vi(13) + 1), vi04 = vi16(vi14 + 1), vi05 = 0;
+            x.vi(6) = vi02;
+            x.set(1, x.ldq(971), 0xEu);
+            ctx.store(vi14, R(1), 0xEu);
+            ctx.isw(vi14, x.vi(9), 0x1u);
+            x.set(5, x.ldq(973), 0x8u);
+            x.set(5, x.ldq(972), 0x3u);
+            R(3) = x.ldq(975);
+            x.set(6, x.ldq(973), 0x3u);
+            x.set(7, x.ldq(974), 0x3u);
+            x.set(8, x.ldq(974), 0x8u);
+            x.set(9, vmax(vf00, _mm_set1_ps(192.0f)), 0x7u);
+            x.set(9, vmin(vf00, _mm_set1_ps(0.33f)), 0x8u);
+            x.set(9, x.MUL(R(9), bc(R(5), 3), 0x7u), 0x7u);
+            x.set(4, x.SUB(vf00, bc(R(3), 3), 0x2u), 0x2u);
+            x.set(4, x.SUB(vf00, bc(R(3), 2), 0x1u), 0x1u);
+            x.g.i = 255.0f;
+            const V limit = _mm_set1_ps(255.0f);
+            // the normal in register n through the two rows, less vf03: uv before the scale
+            auto look = [&](uint32_t d, uint32_t n)
+            {
+                acc = blend(acc, x.MUL(R(5), bc(R(n), 0), 0x3u), 0x3u);
+                acc = blend(acc, x.MADD(R(6), bc(R(n), 1), acc, 0x3u), 0x3u);
+                acc = blend(acc, x.MADD(R(7), bc(R(n), 2), acc, 0x3u), 0x3u);
+                x.set(d, x.MSUB(R(3), one, acc, 0x3u), 0x3u);
+            };
+            auto shade = [&](uint32_t d, uint32_t s) { x.set(d, x.MUL(R(s), bc(R(8), 3), 0x7u), 0x7u); };
+            auto clamp = [&](uint32_t d, uint32_t s) { x.set(d, vmin(R(s), limit), 0x7u); };
+            auto scale = [&](uint32_t d, uint32_t s) { x.set(d, x.MUL(R(4), bc(R(s), 2), 0x3u), 0x3u); };
+            auto plus0 = [&](uint32_t d, uint32_t s) { x.set(d, x.ADD(vf00, R(s), 0x3u), 0x3u); };
+            auto times = [&](uint32_t d, uint32_t a, uint32_t b) { x.set(d, x.MUL(R(a), R(b), 0x3u), 0x3u); };
+            x.set(10, x.ldq(vi03 + 3), 0x7u);
+            look(1, 10);
+            R(10) = vmax(R(9), R(9));
+            x.set(11, x.ldq(vi02), 0xCu);
+            R(15) = R(9);
+            shade(10, 10);
+            scale(13, 11);
+            x.set(14, x.ldq(vi03 + 7), 0x7u);
+            shade(16, 15);
+            plus0(12, 1);
+            clamp(10, 10);
+            uint32_t verts = 0;
+            for (;;)
+            {
+                // 0x1788: four vertices, each with its own registers
+                times(11, 12, 13);
+                R(17) = R(9);
+                R(10) = ftoi(R(10), 0);
+                x.set(1, x.ldq(vi02 + 3), 0xCu);
+                look(1, 14);
+                x.set(8, x.ldq(vi03 + 11), 0x7u);
+                clamp(15, 16);
+                vi05 = vi16(vi03 + 4);
+                scale(19, 1);
+                ctx.store(vi04, R(11), 0xFu);
+                shade(20, 17);
+                plus0(18, 1);
+                ctx.store(vi04 + 1, R(10), 0xFu);
+                ++verts;
+                if (vi05 == vi07)
+                    break;
+                // 0x17d8
+                R(15) = ftoi(R(15), 0);
+                R(21) = R(9);
+                times(1, 18, 19);
+                x.set(11, x.ldq(vi02 + 6), 0xCu);
+                look(11, 8);
+                x.set(12, x.ldq(vi05 + 11), 0x7u);
+                clamp(17, 20);
+                vi03 = vi16(vi05 + 4);
+                scale(14, 11);
+                ctx.store(vi04 + 4, R(15), 0xFu);
+                shade(16, 21);
+                plus0(13, 11);
+                ctx.store(vi04 + 3, R(1), 0xFu);
+                ++verts;
+                if (vi03 == vi07)
+                    break;
+                // 0x1828
+                R(17) = ftoi(R(17), 0);
+                R(10) = R(9);
+                times(11, 13, 14);
+                x.set(1, x.ldq(vi02 + 9), 0xCu);
+                look(1, 12);
+                x.set(8, x.ldq(vi03 + 11), 0x7u);
+                clamp(21, 16);
+                vi05 = vi16(vi03 + 4);
+                scale(19, 1);
+                ctx.store(vi04 + 7, R(17), 0xFu);
+                shade(20, 10);
+                plus0(18, 1);
+                ctx.store(vi04 + 6, R(11), 0xFu);
+                ++verts;
+                if (vi05 == vi07)
+                    break;
+                // 0x1878
+                x.set(11, x.ldq(vi02 + 12), 0xCu);
+                R(16) = ftoi(R(21), 0);
+                R(15) = R(9);
+                times(1, 18, 19);
+                look(11, 8);
+                x.set(14, x.ldq(vi05 + 11), 0x7u);
+                vi03 = vi16(vi05 + 4);
+                vi02 = vi16(vi02 + 12);
+                clamp(10, 20);
+                ctx.store(vi04 + 10, R(16), 0xFu);
+                scale(13, 11);
+                ctx.store(vi04 + 9, R(1), 0xFu);
+                plus0(12, 11);
+                shade(16, 15);
+                vi04 = vi16(vi04 + 12);
+                ++verts;
+                if (vi03 == vi07)
+                    break;
+            }
+            // 0x18d0
+            if (!ctx.kick(0x3C5) || !ctx.kick(vi14))
+                return false;
+            const int32_t vi12 = x.vi(12);
+            x.vi(12) = x.vi(13);
+            x.vi(13) = vi14;
+            x.vi(14) = vi12;
+            x.vi(2) = 0x3C5;
+            x.vi(3) = vi03;
+            x.vi(4) = vi04;
+            x.vi(5) = vi05;
+            x.vi(15) = 0x28;
+            ctx.cycles += 50u + 11u * verts;
+            return true;
+        }
+    }
+
+    Result runPrelitEnv(Ctx &ctx, uint32_t entryPc, bool)
+    {
+        static const bool off = []() { const char *v = std::getenv("PS2X_VU1_HLE_PRELIT"); return v && v[0] == '0'; }();
+        VU1State &s = ctx.s;
+        const bool init = entryPc == 0u;
+        if (off || (!init && (entryPc != 0x1468u || s.vi[15] != 0x28)))
+            return Result::Decline;
+        const int32_t itop = static_cast<int32_t>(s.itop & 0x3FFu), flags = ctx.ilw(1023, 0), cull = ctx.ilw(1023, 3);
+        const int32_t path = init ? ((flags & 3) == 1 ? 0xFD : 0) : ctx.ilw(1023, 1);
+        if (itop == 0 || path != 0xFD || (cull != 0 && ((flags & 4) != 0 || itop < 3)))
+            return Result::Decline;
+        thread_local Regs g;
+        for (uint32_t i = 0; i < 32u; ++i)
+            g.r[i] = ld(s.vf[i]);
+        g.r[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+        g.acc = ld(s.acc);
+        g.q = s.q;
+        g.i = s.i;
+        for (uint32_t i = 0; i < 16u; ++i)
+            g.vi[i] = s.vi[i];
+        Run x{ctx, g};
+        if (init)
+            runInit(x, kPrelitInit);
+        runPrelitDecompress(x);
+        g.vi[11] = static_cast<int32_t>(s.top & 0x3FFu);
+        if (cull != 0)
+            (void)runStripCull<4>(x); // all culled: drawn anyway, as in buildingDN
+        if (ctx.bulkFailed || !runPrelitProject(x) || !runPrelitReflection(x))
+            return Result::Rollback;
+        for (uint32_t i = 1; i < 32u; ++i)
+            st(s.vf[i], g.r[i]);
+        st(s.acc, g.acc);
+        s.q = g.q;
+        s.i = g.i;
+        for (uint32_t i = 1; i < 16u; ++i)
+            s.vi[i] = vi16(g.vi[i]);
+        s.pc = 0x1468u;
+        return Result::Done;
+    }
 
     // The skin pipeline's MSCAL init (0x0000 - 0x0138, the same code with its own buffers and paths).
     void runSkinInit(Ctx &ctx)

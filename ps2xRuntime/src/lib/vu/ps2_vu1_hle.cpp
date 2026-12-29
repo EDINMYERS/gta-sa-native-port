@@ -69,6 +69,9 @@ namespace hle
             // RenderWare PS2 lit pipeline for uncompressed models (GTA SA interiors: furniture). Several variants share [0, 0x3978).
             // pc 0: MSCAL, 0x3968: MSCNT. Path without clipping only.
             {"litRW", 0x3978u, 0xad2db4a4be13b0c9ull, {0x0000u, 0x3968u, ~0u, ~0u}, &runLitRW},
+            // Day/night pipeline for models with normals and a reflection pass (GTA SA interiors). Two variants share [0, 0x1910).
+            // pc 0: MSCAL, 0x1468: MSCNT. Path without clipping only.
+            {"prelitEnv", 0x1910u, 0xcef7cc790ce74167ull, {0x0000u, 0x1468u, ~0u, ~0u}, &runPrelitEnv},
         };
 
         struct CacheEntry
