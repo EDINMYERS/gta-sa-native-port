@@ -85,7 +85,7 @@ The mods keep out of its way:
 Built, but not confirmed in play yet:
 
 - the controller buttons of the mods
-- houses standing again after an arrest and after switching the mod off
+- houses standing again after an arrest
 - every rule for missions in the list above
 - 10 of the 17 gas stations
 
