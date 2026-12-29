@@ -197,7 +197,6 @@ also on the Las Venturas Strip at night and at the beach; 56 to 60 in the centre
 **Known faults in this version**
 
 - Repaired on 27 December: a copy of CJ's weapons hung in the air where you had saved, one more with each save. Load an older save and the copies are gone; the next save is without them.
-- One room is slower than the rest: Burger Shot (about 51 fps instead of 60).
 - Most missions have been started but not played to their end by us, and a controller has not been used for a long session.
 - Nobody has tried yet: Windows 10, Windows in another language than English, 8 GB of memory, Intel processors, NVIDIA and Intel graphics, Windows on ARM, and the page that installs
   the build tools (our PC had them already). They should work; for ARM that is a guess.
