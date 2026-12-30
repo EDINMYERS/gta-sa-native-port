@@ -96,6 +96,7 @@ namespace gta_sa_pcmenu
     constexpr uint8_t kActWidescreen = 0x0Du;
     constexpr uint32_t kPageAdvanced = 28u; // FES "format failed", see the top
 
+    int s_stickAsPs2 = 0; // right stick up looks down, as on the PS2
     // The first kRowCount have a row on the advanced page; the others are only kept in the settings file.
     enum Opt : int
     {
@@ -104,7 +105,7 @@ namespace gta_sa_pcmenu
         kResolution,
 #endif
         kFpsCounter,
-        kRowCount, kMouseInvert = kRowCount, kOptCount
+        kRowCount, kMouseInvert = kRowCount, kStickAsPs2, kOptCount
     };
 #if GTA_HAVE_GS_SCALE
     struct Resolution { const char *text; int width, height, scale; };
@@ -222,6 +223,7 @@ namespace gta_sa_pcmenu
 #endif
         {"PCX_FPS", "FPS Counter", "FpsCounter", "PS2X_GTA_SHOW_FPS"},
         {nullptr, nullptr, "InvertMouseY", "PS2X_MOUSE_INVERT_Y"},
+        {nullptr, nullptr, "StickUpLooksDown", "PS2X_STICK_AS_PS2"}, // 1: as on the PS2; "Invert Look" in the game's menu switches it
     };
 
     // The game's own Display fields, saved with ours: FEM offset, size (1 or 4 bytes), ini name.
@@ -280,6 +282,7 @@ namespace gta_sa_pcmenu
 #endif
         case kFpsCounter: return g_showFps.load(std::memory_order_relaxed) != 0;
         case kMouseInvert: return g_ps2xMouseInvertY.load(std::memory_order_relaxed) != 0;
+        case kStickAsPs2: return s_stickAsPs2;
         default: return 0;
         }
     }
@@ -309,6 +312,7 @@ namespace gta_sa_pcmenu
 #endif
         case kFpsCounter: g_showFps.store(v, std::memory_order_relaxed); break;
         case kMouseInvert: g_ps2xMouseInvertY.store(v, std::memory_order_relaxed); break;
+        case kStickAsPs2: s_stickAsPs2 = v; break;
         default: break;
         }
     }
@@ -558,8 +562,21 @@ namespace gta_sa_pcmenu
             saveSettings(now);
     }
 
+    // The game has "Invert Look" off in a new game and may take it from a saved one. Ours counts; a change made in the menu becomes ours.
+    void keepStick(uint8_t *rdram, bool inMenu)
+    {
+        static int s_last = -1;
+        uint8_t &upLooksUp = ram(rdram, 0x0066C038u)[0];
+        if (inMenu && s_last >= 0 && upLooksUp != s_last)
+            s_stickAsPs2 = upLooksUp ? 0 : 1;
+        else
+            upLooksUp = s_stickAsPs2 ? 0u : 1u;
+        s_last = upLooksUp;
+    }
+
     void restoreGameFields(uint8_t *rdram) // called on every gameplay frame
     {
+        keepStick(rdram, false);
 #if GTA_HAVE_GS_SCALE
         followWindow();
 #endif
@@ -837,6 +854,7 @@ namespace gta_sa_pcmenu
             restoreGameFields(rdram);
         else
         {
+            keepStick(rdram, true);
             // Menu frames only: save when any Display setting changed (toggles, sliders, radar, F11 included).
             // A slider changes on almost every frame while its key is held: write once the values have rested for 10
             // menu frames, not on each step.

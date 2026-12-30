@@ -5,16 +5,19 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 
 > **There is no game in here.** You need your own disc of the PS2 game. Your PC builds the game from it, once. Please do not ask for the game, an
 > `.iso` or a finished `.exe`: the `.exe` contains the game's own code and may not be passed on.
+>
+> **Only one disc works: PlayStation 2, USA, version 3.00, "Greatest Hits" (SLUS-20946).** Not the first USA discs (1.03), not Europe (PAL), not Japan, and not the PC,
+> Xbox or phone game. Every version has its code in other places; ours is made for this one.
 
 **Contents:** [What you need](#1-what-you-need) · [Install](#2-install-step-by-step) · [Play](#3-play) · [Controls](#4-controls) · [Mods](#5-mods) ·
 [Settings](#6-settings) · [Update](#7-update-to-a-new-version) · [Another PC](#8-play-on-another-pc-of-yours) · [Problems](#9-problems-and-answers) · [Remove](#10-remove-it) · [How you can help](#how-you-can-help)
 
 ## Progress
 
-![Progress: the game 99 %, work list 18 of 23 steps](Documentation/progress.png)
+![Progress: the game 99 %, work list 21 of 23 steps](Documentation/progress.png)
 
 Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** The yellow bars are work that is not in this version yet.
-Not in the picture: controllers. Every button of a PS4 pad answers, but nobody has played for long with one yet.
+Not in the picture: controllers. We have played with a PS4 controller, but not for hours yet.
 Known faults and what changed last: [notes of 29 December](Documentation/changes_2026-12-29.md) and [of 28 December](Documentation/changes_2026-12-28.md).
 
 **Did we get something wrong, or does it run differently for you?** [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues): what you did, what you saw, your processor and graphics card. Corrections are welcome; here is [how you can help](#how-you-can-help). Please attach no game files.
@@ -28,7 +31,7 @@ Known faults and what changed last: [notes of 29 December](Documentation/changes
 | **Free space** | 15 GB for the game and about 7 GB for Microsoft's free build tools (the 7 GB are an estimate) |
 | **Memory** | 16 GB. 8 GB should work and take longer, but nobody has tried it yet |
 | **Graphics card** | OpenGL 4.5 with its newest driver |
-| **Processor** | The faster the better. A Ryzen 7 3700X holds 60 fps in most of the places we measured, and 30 in all of them |
+| **Processor** | The faster the better. A Ryzen 7 3700X holds 60 fps in nearly all places we measured. Eight cores are best: the game then gives its four busiest parts a core each |
 | **Internet** | Only for the installation |
 | **Time** | Once. Our test PC (8 cores, 16 GB) needs about 13 minutes; a slower one needs longer. The free build tools come on top. The PC works by itself |
 
@@ -52,7 +55,8 @@ Never done anything like this? The [guide](GUIDE.md) explains every click and wh
 
 You closed the window, or the PC was switched off? Open `Play GTA San Andreas.cmd` again and press **Go on**. It goes on where it stopped.
 
-The same window has **Settings** (resolution, 60 fps, mods on or off), **Controls** (the picture of all keys), **Help** and **Open my saves**.
+The same window has **Settings** (resolution, 60 fps, mods on or off), **Controls** (the picture of all keys), **My saves** and **Help**. Once your disc has been read it shows the
+loading screens and the letters of the game. They come from your own disc; there is nothing of the game in this download.
 
 No window appears? Hold Shift, right-click the empty space in the folder, choose "Open in Terminal" or "Open PowerShell window here", and enter
 `& ".\Play GTA San Andreas.cmd" /console`. The same setup then runs there and asks its questions as text.
@@ -62,7 +66,7 @@ No window appears? Hold Shift, right-click the empty space in the folder, choose
 - Double-click **`Play GTA San Andreas.cmd`** and press **Play**.
 - The very first start can stand still for up to two minutes while the graphics driver prepares itself.
 - **Save** at the save points in the houses, as on the PS2, or with **F6** (sleep and save).
-- Your saves are in `Documents\GTA San Andreas User Files\PS2` (button **Open my saves**). Copy this folder to keep a backup.
+- Your saves are in `Documents\GTA San Andreas User Files\PS2` (**My saves** in the window). Copy this folder to keep a backup.
 - **Close the game:** Esc, Game, Quit Game.
 
 ## 4. Controls
@@ -81,7 +85,7 @@ Keyboard, mouse and controller work at the same time; you can switch at any mome
 | Look and snow (off at the start) | F8 | Triangle |
 | **Mod menu: every mod on or off** | Insert | Cross |
 
-The keys are tested. The controller buttons of the mods are built, but nobody has tried them yet. An Xbox controller has no button for them: Windows keeps its guide button for itself.
+The keys are tested. While you hold the PS button, the game lists them. We have tested them with simulated presses, not for long by hand. An Xbox controller has no button for them: Windows keeps its guide button for itself.
 The mod menu opens on foot, not during a mission.
 
 ## 5. Mods
@@ -174,9 +178,10 @@ We test on one PC. You do not have to be a programmer; every item here helps.
 
 | What | Why |
 |---|---|
+| **You own another version of the PS2 disc: USA 1.03, Europe (PAL) or Japan?** [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues) and test for us | We want the port to work with every version, but we only have the USA disc 3.00. Tell us which one you own. Please never send the game itself, no `.iso` and no files from it |
 | Run it on another PC and tell us the frame rate (F5) in the city, on the Strip at night and in CJ's house | We have only measured one processor and one AMD card. Wanted most: Intel, NVIDIA, laptops, 8 GB of memory |
 | Play missions to their end | All of them start; most have not been finished by us |
-| Play a long session with a PS4, PS5 or Xbox controller | Every button of a PS4 pad answers, but nobody has played for long |
+| Play a long session with a PS4, PS5 or Xbox controller | We have played with a PS4 controller only for short times |
 | Compare with a real PS2: colours, sounds, speed of cars and people | Differences are easy to miss when you see only one of them |
 | Follow the [installation guide](GUIDE.md) and tell us where you got stuck | A sentence that is not clear is a fault too |
 | Install it on Windows 10, on a PC with 8 GB, or from a real disc in a drive | We have only one PC: Windows 11, 16 GB, no disc drive. Tell us how long it took and whether it stopped |
@@ -195,8 +200,8 @@ We test on one PC. You do not have to be a programmer; every item here helps.
 ## Status
 
 Work in progress. You can play in the whole map: the game boots, plays the intro, cutscenes and missions, saves and loads. 310 places have been visited in test tours; every
-mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in most of the places we measured,
-also on the Las Venturas Strip at night and at the beach; 56 to 60 in the centre of Los Santos in the rain, 60 inside CJ's house. What changed last: [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
+mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in nearly all places we measured,
+also in the centre of Los Santos in the rain, on the Las Venturas Strip at night and inside CJ's house. The hardest place we know, a pile-up with burning cars on the Strip at night, still falls to about 46 for some seconds. What changed last: [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
 
 **Known faults in this version**
 

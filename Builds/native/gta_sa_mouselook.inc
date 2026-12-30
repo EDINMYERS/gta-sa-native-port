@@ -167,9 +167,9 @@ namespace detail
         {
             const float scale = kRadPerPixel * std::fmin(std::fmax(rdf(m, cam + kFov), 5.0f), 120.0f) / 80.0f;
             dh = -dx * scale;
-            // Mouse up looks up (the right stick is the other way round: stick up looks down). F3, InvertMouseY and the
-            // game's own option each turn it over.
-            dv = (m[kInvertLookY] != 0 ? dy : -dy) * scale * kVerticalRatio;
+            // Up looks up, with the mouse as with the right stick. On the PS2 stick up looks down; the game's own option
+            // "Invert Look" turns that over, so here it is on from the start (keepStick below). F3 and InvertMouseY are for the mouse only.
+            dv = (m[kInvertLookY] != 0 ? -dy : dy) * scale * kVerticalRatio;
             s_eyePitch = std::fmin(std::fmax(s_eyePitch + dv, -1.35f), 1.35f);
             if (view.onVehicle)
                 s_eyeSide = std::fmin(std::fmax(s_eyeSide + dh, -2.8f), 2.8f);

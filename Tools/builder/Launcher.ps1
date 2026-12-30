@@ -1,11 +1,13 @@
 # The window of the port: choose the disc image, watch the installation, play, settings, controls, help.
 # "Play GTA San Andreas.cmd" starts it. The work is done by Install.ps1 in a process of its own, which tells this window
 # how far it is through Logs\builder\status.txt; without a window the same work runs in the console ("... .cmd" /console).
-# Only parts of Windows are used (Windows PowerShell 5.1 and WPF).
+# Only parts of Windows are used (Windows PowerShell 5.1 and WPF). The pictures behind it and the letters of the menu are read from
+# the player's own disc (DiscArt.cs); without them, before the installation, the window is plain.
 param(
     [string]$Source = $env:GTA_SOURCE, # .iso, or a folder or drive with the files of the disc
     [string]$Shot = '',                # for tests: draws every page into this folder as .png and ends
     [string]$Root = '',                # for tests: another folder than the one this file is in
+    [switch]$Away,                    # for tests: the window stands beside the screen and works as usual
     [double]$Scale = 1                 # for tests: draws the pictures as at this screen scale on a screen of 1920 x 1080
 )
 $ErrorActionPreference = 'Stop'
@@ -31,9 +33,33 @@ try {
 
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="GTA San Andreas" Width="920" Height="660" MinWidth="640" MinHeight="420" WindowStartupLocation="CenterScreen"
-        Background="#15171B" Foreground="#F2F2F2" FontFamily="Segoe UI" FontSize="17" AllowDrop="True" UseLayoutRounding="True">
+        Title="GTA San Andreas" Width="1180" Height="700" MinWidth="760" MinHeight="460" WindowStartupLocation="CenterScreen" WindowStyle="None"
+        Background="#0B0C0E" Foreground="#F2F2F2" FontFamily="Segoe UI" FontSize="17" AllowDrop="True" UseLayoutRounding="True">
+  <WindowChrome.WindowChrome><WindowChrome CaptionHeight="44" ResizeBorderThickness="6" GlassFrameThickness="0,0,0,1" CornerRadius="0" UseAeroCaptionButtons="False"/></WindowChrome.WindowChrome>
   <Window.Resources>
+    <Style x:Key="Word" TargetType="Button">
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="HorizontalAlignment" Value="Left"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Grid Background="Transparent" RenderTransformOrigin="0,0.5"><Grid.RenderTransform><TranslateTransform x:Name="go"/></Grid.RenderTransform>
+          <Image x:Name="n" Source="{Binding Content, RelativeSource={RelativeSource TemplatedParent}}" Stretch="Uniform" HorizontalAlignment="Left" RenderOptions.BitmapScalingMode="HighQuality"/>
+          <Image x:Name="h" Source="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Stretch="Uniform" HorizontalAlignment="Left" Visibility="Hidden" RenderOptions.BitmapScalingMode="HighQuality"/></Grid>
+        <ControlTemplate.Triggers>
+          <MultiTrigger><MultiTrigger.Conditions><Condition Property="IsMouseOver" Value="True"/><Condition Property="IsEnabled" Value="True"/></MultiTrigger.Conditions><Setter TargetName="h" Property="Visibility" Value="Visible"/><Setter TargetName="n" Property="Visibility" Value="Hidden"/>
+            <MultiTrigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="go" Storyboard.TargetProperty="X" To="10" Duration="0:0:0.12"/></Storyboard></BeginStoryboard></MultiTrigger.EnterActions>
+            <MultiTrigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="go" Storyboard.TargetProperty="X" To="0" Duration="0:0:0.2"/></Storyboard></BeginStoryboard></MultiTrigger.ExitActions></MultiTrigger>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="h" Property="Visibility" Value="Visible"/><Setter TargetName="n" Property="Visibility" Value="Hidden"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="n" Property="Opacity" Value="0.45"/></Trigger>
+        </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ScrollBar"><Setter Property="Width" Value="10"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
+      <Track x:Name="PART_Track" IsDirectionReversed="True"><Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="#6A7280" CornerRadius="5" Margin="1"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb></Track></ControlTemplate></Setter.Value></Setter>
+      <Style.Triggers><Trigger Property="Orientation" Value="Horizontal"><Setter Property="Width" Value="Auto"/><Setter Property="Height" Value="10"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
+        <Track x:Name="PART_Track"><Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="#6A7280" CornerRadius="5" Margin="1"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb></Track></ControlTemplate></Setter.Value></Setter></Trigger></Style.Triggers></Style>
+    <Style x:Key="Bar" TargetType="Button">
+      <Setter Property="Foreground" Value="#E8E8E8"/><Setter Property="Width" Value="46"/><Setter Property="Height" Value="34"/><Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/><Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border x:Name="b" Background="#66000000"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#C8640A"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+    </Style>
     <Style TargetType="Button">
       <Setter Property="Foreground" Value="#F2F2F2"/><Setter Property="Background" Value="#2A2E36"/>
       <Setter Property="Padding" Value="17,9"/><Setter Property="Margin" Value="0,0,10,0"/><Setter Property="Cursor" Value="Hand"/>
@@ -52,20 +78,52 @@ try {
     <Style x:Key="Big" TargetType="TextBlock"><Setter Property="FontSize" Value="27"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="0,0,0,12"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
     <Style x:Key="Text" TargetType="TextBlock"><Setter Property="Foreground" Value="#C9CDD4"/><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="LineHeight" Value="25"/><Setter Property="Margin" Value="0,0,0,12"/></Style>
     <Style x:Key="Label" TargetType="TextBlock"><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Margin" Value="0,9"/></Style>
-    <Style TargetType="ComboBox"><Setter Property="Margin" Value="0,6"/><Setter Property="Padding" Value="8,5"/><Setter Property="Width" Value="360"/><Setter Property="HorizontalAlignment" Value="Left"/></Style>
-    <Style TargetType="CheckBox"><Setter Property="Foreground" Value="#F2F2F2"/><Setter Property="Margin" Value="0,9"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
+    <Style TargetType="ComboBoxItem"><Setter Property="Foreground" Value="#F2F2F2"/><Setter Property="Padding" Value="12,7"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem"><Border x:Name="b" Background="Transparent" Padding="{TemplateBinding Padding}"><ContentPresenter/></Border>
+        <ControlTemplate.Triggers><Trigger Property="IsHighlighted" Value="True"><Setter TargetName="b" Property="Background" Value="#C8640A"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
+    <Style TargetType="ComboBox"><Setter Property="Margin" Value="0,6"/><Setter Property="Width" Value="360"/><Setter Property="HorizontalAlignment" Value="Left"/><Setter Property="Foreground" Value="#F2F2F2"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox"><Grid>
+        <ToggleButton Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"><ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><Border Background="#2A2E36" CornerRadius="4" BorderBrush="#4A505B" BorderThickness="1"><Path HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,0" Data="M0,0 L10,0 5,6 Z" Fill="#ACCBF1"/></Border></ControlTemplate></ToggleButton.Template></ToggleButton>
+        <Border x:Name="f" BorderThickness="2" CornerRadius="4" BorderBrush="Transparent" IsHitTestVisible="False"/>
+        <ContentPresenter IsHitTestVisible="False" Margin="12,7,36,7" VerticalAlignment="Center" Content="{TemplateBinding SelectionBoxItem}"/>
+        <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False"><Border Background="#1D2026" BorderBrush="#4A505B" BorderThickness="1" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="360"><ScrollViewer VerticalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer></Border></Popup></Grid>
+        <ControlTemplate.Triggers><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="f" Property="BorderBrush" Value="#FFFFFF"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
+    <Style TargetType="CheckBox"><Setter Property="Foreground" Value="#F2F2F2"/><Setter Property="Margin" Value="0,9"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox"><StackPanel Orientation="Horizontal" Background="Transparent">
+        <Border x:Name="b" Width="22" Height="22" CornerRadius="4" Background="#2A2E36" BorderBrush="#4A505B" BorderThickness="1" VerticalAlignment="Center"><Path x:Name="m" Data="M4,10 L9,15 17,5" Stroke="#FFFFFF" StrokeThickness="2.6" Visibility="Hidden"/></Border>
+        <ContentPresenter Margin="12,0,0,0" VerticalAlignment="Center" RecognizesAccessKey="True"/></StackPanel>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsChecked" Value="True"><Setter TargetName="m" Property="Visibility" Value="Visible"/><Setter TargetName="b" Property="Background" Value="#C8640A"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#ACCBF1"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#FFFFFF"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+        </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
   </Window.Resources>
-  <DockPanel>
-    <Border DockPanel.Dock="Top" Background="#0E1013" Padding="28,16">
-      <DockPanel>
-        <StackPanel x:Name="Tabs" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-          <Button x:Name="TabHome" Content="_Start"/><Button x:Name="TabSettings" Content="Se_ttings"/>
-          <Button x:Name="TabControls" Content="_Controls"/><Button x:Name="TabHelp" Content="_Help" Margin="0"/>
-        </StackPanel>
-        <StackPanel><TextBlock Text="GTA San Andreas" FontSize="25" FontWeight="Bold"/><TextBlock x:Name="Sub" Text="PC port of the PS2 version" Foreground="#9AA0AA" FontSize="15"/></StackPanel>
-      </DockPanel>
-    </Border>
-    <Grid Margin="28,22">
+  <Grid x:Name="Whole">
+    <Grid x:Name="Art" HorizontalAlignment="Right" ClipToBounds="True">
+      <Image x:Name="ArtA" Stretch="UniformToFill" HorizontalAlignment="Right" RenderOptions.BitmapScalingMode="HighQuality" RenderTransformOrigin="0.6,0.4"><Image.RenderTransform><ScaleTransform/></Image.RenderTransform></Image>
+      <Image x:Name="ArtB" Stretch="UniformToFill" HorizontalAlignment="Right" RenderOptions.BitmapScalingMode="HighQuality" RenderTransformOrigin="0.6,0.4" Opacity="0"><Image.RenderTransform><ScaleTransform/></Image.RenderTransform></Image>
+      <Rectangle HorizontalAlignment="Left" Width="240"><Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#FF0B0C0E" Offset="0"/><GradientStop Color="#B00B0C0E" Offset="0.35"/><GradientStop Color="#000B0C0E" Offset="1"/></LinearGradientBrush></Rectangle.Fill></Rectangle>
+      <Rectangle VerticalAlignment="Bottom" Height="90"><Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#000B0C0E" Offset="0"/><GradientStop Color="#C80B0C0E" Offset="1"/></LinearGradientBrush></Rectangle.Fill></Rectangle>
+    </Grid>
+    <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="292"/><ColumnDefinition/></Grid.ColumnDefinitions>
+    <DockPanel Margin="40,58,0,26">
+      <TextBlock x:Name="Sub" DockPanel.Dock="Bottom" Text="PC port of the PS2 version" Foreground="#9AA0AA" FontSize="13"/>
+      <StackPanel x:Name="Tabs" VerticalAlignment="Center">
+        <Button x:Name="Play" Style="{StaticResource Word}" Height="78" Margin="0,0,0,22"/>
+        <Button x:Name="TabHome" Style="{StaticResource Word}" Height="60" Margin="0,0,0,22"/>
+        <Button x:Name="TabSettings" Style="{StaticResource Word}" Height="44" Margin="0,0,0,12"/>
+        <Button x:Name="TabControls" Style="{StaticResource Word}" Height="44" Margin="0,0,0,12"/>
+        <Button x:Name="OpenSaves" Style="{StaticResource Word}" Height="44" Margin="0,0,0,12"/>
+        <Button x:Name="TabHelp" Style="{StaticResource Word}" Height="44" Margin="0,0,0,12"/>
+        <Button x:Name="Quit" Style="{StaticResource Word}" Height="44"/>
+      </StackPanel>
+    </DockPanel>
+    <Border x:Name="Sheet" Grid.Column="1" Margin="0,52,26,26" Background="#EE101215" CornerRadius="6"/>
+    <DockPanel x:Name="Pages" Grid.Column="1" Margin="28,68,54,48">
+    <Image x:Name="Head" DockPanel.Dock="Top" Height="62" Margin="-4,0,0,12" HorizontalAlignment="Left" RenderOptions.BitmapScalingMode="HighQuality"/>
+    <Grid>
       <Grid x:Name="PageChoose" Visibility="Collapsed">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <StackPanel>
@@ -95,7 +153,6 @@ try {
       <Grid x:Name="PageWork" Visibility="Collapsed">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <StackPanel>
-          <TextBlock x:Name="WorkTitle" Style="{StaticResource Big}" Text="Installing"/>
           <ProgressBar x:Name="Bar" Height="30" Maximum="100" Foreground="#E0780F" Background="#2A2E36" BorderThickness="0"/>
           <DockPanel Margin="0,10,0,16"><TextBlock x:Name="Left" DockPanel.Dock="Right" FontWeight="SemiBold"/><TextBlock x:Name="WorkText" TextTrimming="CharacterEllipsis"/></DockPanel>
           <TextBlock Style="{StaticResource Text}" Margin="0,0,0,6" Text="You have to do nothing. You can use the PC meanwhile; it is faster without a browser and other large programs. The PC stays awake; do not close the lid of a laptop. You may close this window: what is finished is kept, and it goes on here the next time."/>
@@ -105,15 +162,13 @@ try {
         <StackPanel Grid.Row="2" Orientation="Horizontal"><Button x:Name="Stop" Content="S_top"/><Button x:Name="ShowDetails" Content="Show _details"/></StackPanel>
       </Grid>
       <Grid x:Name="PageHome" Visibility="Collapsed">
-        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-          <Button x:Name="Play" Style="{StaticResource Main}" Content="_Play" FontSize="30" Padding="90,20" Margin="0,0,0,18" HorizontalAlignment="Center"/>
-          <TextBlock x:Name="HomeText" Style="{StaticResource Text}" TextAlignment="Center" MaxWidth="620" Text="The first start can stand still for up to two minutes while the graphics driver prepares itself."/>
-          <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,14,0,0"><Button x:Name="Update" Content="_Update the game" Visibility="Collapsed"/><Button x:Name="OpenSaves" Content="Open my sa_ves" Margin="0"/></StackPanel>
-        </StackPanel>
+        <Border x:Name="Note" VerticalAlignment="Bottom" HorizontalAlignment="Right" MaxWidth="560" Background="#D8101215" CornerRadius="6" Padding="20,14">
+          <StackPanel><TextBlock x:Name="HomeText" Style="{StaticResource Text}" Margin="0" FontSize="15" Text="The first start can stand still for up to two minutes while the graphics driver prepares itself."/>
+          <Button x:Name="Update" Style="{StaticResource Main}" Content="_Update the game" Visibility="Collapsed" HorizontalAlignment="Left" Margin="0,12,0,0"/></StackPanel>
+        </Border>
       </Grid>
       <ScrollViewer x:Name="PageSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
         <StackPanel>
-          <TextBlock Style="{StaticResource Big}" Text="Settings"/>
           <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="200"/><ColumnDefinition/></Grid.ColumnDefinitions>
             <Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
             <TextBlock Style="{StaticResource Label}" Text="Resolution"/><ComboBox x:Name="SetResolution" Grid.Column="1" AutomationProperties.Name="Resolution"/>
@@ -144,7 +199,13 @@ try {
         <WrapPanel Grid.Row="2" Margin="0,16,0,0"><Button x:Name="Retry" Style="{StaticResource Main}" Content="_Go on"/><Button x:Name="OtherDisc" Style="{StaticResource Main}" Content="_Choose another .iso"/><Button x:Name="CopyError" Content="Copy the te_xt"/><Button x:Name="ErrorLogs" Content="_Log files"/><Button x:Name="ErrorReport" Content="As_k for help"/></WrapPanel>
       </Grid>
     </Grid>
-  </DockPanel>
+    </DockPanel>
+    </Grid>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
+      <Button x:Name="Small" Style="{StaticResource Bar}" AutomationProperties.Name="Minimize"><Path Data="M0,0 H11" Stroke="#E8E8E8" StrokeThickness="1.4"/></Button>
+      <Button x:Name="Close" Style="{StaticResource Bar}" AutomationProperties.Name="Close"><Path Data="M0,0 L10,10 M10,0 L0,10" Stroke="#E8E8E8" StrokeThickness="1.4"/></Button>
+    </StackPanel>
+  </Grid>
 </Window>
 '@
 $window = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $xaml))
@@ -161,11 +222,97 @@ $script:retry = 'home'     # what "Go on" on the page for errors does: home, set
 $script:found = ''         # the disc that Find-Disc has found
 $script:search = $null     # looking for it
 
+# ---- the look: the loading screens and the letters of the game, from the player's own disc
+$models = Join-Path $Root 'Runtime\run_2026-11-28\MODELS'
+$script:letters = $null    # @{ Block; Gothic }, once the files of the disc are there
+$script:art = @()          # the loading screens
+$script:artAt = 0
+$script:words = @{}        # button -> its word now
+try { Add-Type -Path (Join-Path $builder 'DiscArt.cs'); [DiscTaskBar]::Own('EDINMYERS.GtaSaNativePort') } catch { } # without it: plain letters, no picture
+function New-Picture([int]$width, [int]$height, [byte[]]$bytes, [double]$dpiX = 96, [double]$dpiY = 96) {
+    $picture = [Windows.Media.Imaging.BitmapSource]::Create($width, $height, $dpiX, $dpiY, [Windows.Media.PixelFormats]::Bgra32, $null, $bytes, $width * 4)
+    $picture.Freeze()
+    return $picture
+}
+# A word as a picture: in the letters of the game, or in those of Windows while the disc is not there.
+function New-Word([string]$text, [int]$colour, [switch]$Gothic) {
+    if ($script:letters) {
+        $size = New-Object int[] 2
+        $font = if ($Gothic) { $script:letters.Gothic } else { $script:letters.Block }
+        $bytes = $font.Line($text, $colour, 7, $size)
+        return New-Picture $size[0] $size[1] $bytes
+    }
+    $brush = New-Object Windows.Media.SolidColorBrush ([Windows.Media.Color]::FromRgb($colour -shr 16, ($colour -shr 8) -band 255, $colour -band 255))
+    $face = New-Object Windows.Media.Typeface (New-Object Windows.Media.FontFamily 'Segoe UI Black, Segoe UI'), 'Normal', 'Bold', 'Normal'
+    $line = New-Object Windows.Media.FormattedText $text, ([Globalization.CultureInfo]::InvariantCulture), 'LeftToRight', $face, 72, $brush
+    $visual = New-Object Windows.Media.DrawingVisual
+    $context = $visual.RenderOpen(); $context.DrawText($line, (New-Object Windows.Point 8, 12)); $context.Close()
+    $picture = New-Object Windows.Media.Imaging.RenderTargetBitmap ([int]$line.Width + 16), 120, 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
+    $picture.Render($visual); $picture.Freeze()
+    return $picture
+}
+function Set-Word([string]$name, [string]$text, [int]$colour = 0xACCBF1) {
+    $script:words[$name] = @($text, $colour)
+    $ui[$name].Content = New-Word $text $colour
+    $ui[$name].Tag = New-Word $text 0xF0A030
+    [Windows.Automation.AutomationProperties]::SetName($ui[$name], $text)
+}
+$heads = @{ PageChoose = 'Your disc'; PageTools = 'Tools'; PageWork = 'Installing'; PageSettings = 'Settings'; PageControls = 'Controls'; PageHelp = 'Help'; PageError = 'Mission failed' }
+$script:headPictures = @{}
+function Read-Look {
+    if ($script:letters -or -not ('DiscTexture' -as [type]) -or -not (Test-Path -LiteralPath "$models\FONTS.TXD") -or -not (Test-Path -LiteralPath "$models\TXD\LOADSCS.TXD")) { return }
+    try {
+        $sheets = @([DiscTexture]::Read("$models\FONTS.TXD"))
+        $block = $sheets | Where-Object Name -eq 'font1' | Select-Object -First 1
+        $gothic = $sheets | Where-Object Name -eq 'font2' | Select-Object -First 1
+        # loadsc0 is the page with the small print. A picture is 512 x 512 and is shown as 4:3.
+        $pictures = @([DiscTexture]::Read("$models\TXD\LOADSCS.TXD") | Where-Object Name -ne 'loadsc0')
+        if (-not $block -or -not $gothic -or -not $pictures) { return } # still being copied: the next try finds them
+        $script:art = @($pictures | Sort-Object { Get-Random } | ForEach-Object { New-Picture $_.Width $_.Height $_.Bgra 96 128 })
+        $script:letters = @{ Block = New-Object DiscFont $block, $true; Gothic = New-Object DiscFont $gothic, $false }
+        $hud = Join-Path $models 'HUD.TXD'
+        $icon = if (Test-Path -LiteralPath $hud) { [DiscTexture]::Read($hud) | Where-Object Name -eq 'fist' | Select-Object -First 1 }
+        if ($icon) { $window.Icon = New-Picture $icon.Width $icon.Height $icon.Bgra }
+    } catch { $script:letters = $null; $script:art = @(); return }
+    $script:headPictures = @{}
+    foreach ($name in @($script:words.Keys)) { Set-Word $name $script:words[$name][0] $script:words[$name][1] }
+    if ($script:page) { Show-Head $script:page }
+    Show-Art -Now
+}
+function Show-Head([string]$page) {
+    $ui.Sheet.Visibility = if ($page -eq 'PageHome') { 'Collapsed' } else { 'Visible' }
+    $ui.Head.Visibility = $ui.Sheet.Visibility
+    if (-not $heads[$page]) { return }
+    if (-not $script:headPictures[$page]) { $script:headPictures[$page] = New-Word $heads[$page] 0xFFFFFF -Gothic }
+    $ui.Head.Source = $script:headPictures[$page]
+}
+# The next loading screen fades in and comes slowly nearer. Without the animations of Windows it only changes.
+function Show-Art([switch]$Now) {
+    if (-not $script:art) { return }
+    $new, $old = if ($script:artAt % 2) { $ui.ArtB, $ui.ArtA } else { $ui.ArtA, $ui.ArtB }
+    $new.Source = $script:art[$script:artAt % $script:art.Count]
+    $script:artAt++
+    $moves = [Windows.SystemParameters]::ClientAreaAnimation -and -not $Shot
+    [Windows.Controls.Panel]::SetZIndex($new, 0); [Windows.Controls.Panel]::SetZIndex($old, -1)
+    $new.BeginAnimation([Windows.UIElement]::OpacityProperty, $null); $new.Opacity = 1
+    foreach ($p in [Windows.Media.ScaleTransform]::ScaleXProperty, [Windows.Media.ScaleTransform]::ScaleYProperty) {
+        $new.RenderTransform.BeginAnimation($p, $(if ($moves) { New-Object Windows.Media.Animation.DoubleAnimation 1.0, 1.07, ([TimeSpan]::FromSeconds(11)) }))
+    }
+    if ($moves -and -not $Now) { $new.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Object Windows.Media.Animation.DoubleAnimation 0.0, 1.0, ([TimeSpan]::FromSeconds(1.4)))) }
+}
+
 $pages = 'PageChoose', 'PageTools', 'PageWork', 'PageHome', 'PageSettings', 'PageControls', 'PageHelp', 'PageError'
 function Show-Page([string]$page) {
     foreach ($p in $pages) { $ui[$p].Visibility = if ($p -eq $page) { 'Visible' } else { 'Collapsed' } }
     # While something is installed only the pages that do not touch it can be opened.
-    $ui.TabSettings.IsEnabled = Test-Installed
+    $installed = Test-Installed
+    $ui.TabSettings.IsEnabled = $installed
+    $ui.Play.Visibility = $ui.OpenSaves.Visibility = if ($installed) { 'Visible' } else { 'Collapsed' }
+    $ui.TabHome.Visibility = if ($installed) { 'Collapsed' } else { 'Visible' }
+    $last = if ($installed -and $page -notin 'PageHome', 'PageWork') { 'back' } else { 'quit' } # the last word of the menu
+    if ($script:words['Quit'][0] -ne $last) { Set-Word 'Quit' $last }
+    $ui.Note.Visibility = if ($ui.HomeText.Text -or $ui.Update.Visibility -eq 'Visible') { 'Visible' } else { 'Collapsed' }
+    Show-Head $page
     $script:page = $page
 }
 function Test-Installed {
@@ -418,7 +565,7 @@ function Start-Game {
     if ((Read-Ini $playerSettings).Mods -eq '0') { $info.EnvironmentVariables['PS2X_GTA_MODS'] = '0' }
     $script:game = [Diagnostics.Process]::Start($info)
     $ui.Play.IsEnabled = $false
-    $ui.Play.Content = 'Running'
+    Set-Word 'Play' 'running' 0xFFFFFF
     $window.WindowState = 'Minimized'
 }
 function Update-Game {
@@ -426,10 +573,10 @@ function Update-Game {
     $code = $script:game.ExitCode
     $script:game = $null
     $ui.Play.IsEnabled = $true
-    $ui.Play.Content = '_Play'
+    Set-Word 'Play' 'play' 0xFFFFFF
     if ($code -eq 5) { $ui.HomeText.Text = "The game stopped because of an error. The newest file in this folder says more:`n$logs" }
-    elseif ($ui.Update.Visibility -eq 'Visible') { Show-Home } # says again that a new version waits
-    else { $ui.HomeText.Text = '' } # the first start is over
+    elseif ($ui.Update.Visibility -ne 'Visible') { $ui.HomeText.Text = '' } # the first start is over
+    if ($script:page -eq 'PageHome') { Show-Home } # says again that a new version waits
     if ($code -notin 0, 5) { # Start-GtaSaNative.ps1 says the reasons it knows in a window of its own: 5, or 0 when nothing is wrong
         $ui.ErrorText.Text = "The game stopped with an error (code $code).`n`nInstall the newest driver of your graphics card and try again. The reason is in the newest file in the folder:`n$logs"
         $ui.ErrorTitle.Text = 'The game stopped'
@@ -468,7 +615,7 @@ $help = @(
     'The memory ran out during the installation', 'Close all other programs, above all the browser, and press "Go on". What is finished is kept.'
     'The tools cannot be installed', 'Install them yourself: "Visual Studio 2022 Build Tools" with "Desktop development with C++", and Git. "Open the guide" has the links. Then open this window again.'
     'Windows or a virus scanner blocks the game', 'The game is made on your PC and has no signature of a company. Allow it in the virus scanner. "Smart App Control" of Windows 11 can only be turned off in Windows Security.'
-    'Where are my saves?', '"Open my saves" on the first page. Copy this folder to keep a backup.'
+    'Where are my saves?', '"My saves" in the menu on the left. Copy this folder to keep a backup.'
 )
 for ($i = 0; $i -lt $help.Count; $i += 2) {
     $head = New-Object Windows.Controls.TextBlock -Property @{ Text = $help[$i]; FontWeight = 'SemiBold'; FontSize = 16; Margin = '0,0,0,3'; TextWrapping = 'Wrap' }
@@ -480,6 +627,18 @@ foreach ($r in $resolutions) { [void]$ui.SetResolution.Items.Add(($r -replace 'x
 foreach ($t in '30 frames a second (as on the PS2)', '60 frames a second') { [void]$ui.SetFps.Items.Add($t) }
 foreach ($t in 'Off', 'FXAA (fast)', 'X2', 'X4', 'X8', 'X16 (slowest)') { [void]$ui.SetAa.Items.Add($t) }
 
+# Said only before the game has run here once.
+if (Get-ChildItem -LiteralPath $logs -Filter 'gta_sa_native_*.log' -ErrorAction SilentlyContinue | Select-Object -First 1) { $ui.HomeText.Text = '' }
+Set-Word 'Play' 'play' 0xFFFFFF; Set-Word 'TabHome' 'install' 0xFFFFFF; Set-Word 'TabSettings' 'settings'; Set-Word 'TabControls' 'controls'
+Set-Word 'OpenSaves' 'my saves'; Set-Word 'TabHelp' 'help'; Set-Word 'Quit' 'quit'
+# Alt and the first letter, as before. The words are pictures.
+foreach ($key in @{ P = 'Play'; T = 'TabSettings'; C = 'TabControls'; V = 'OpenSaves'; H = 'TabHelp'; Q = 'Quit' }.GetEnumerator()) { [Windows.Input.AccessKeyManager]::Register($key.Key, $ui[$key.Value]) }
+$ui.Quit.Add_Click({ if ($script:words['Quit'][0] -eq 'back') { Show-Home } else { $window.Close() } }); $ui.Close.Add_Click({ $window.Close() })
+$ui.Small.Add_Click({ $window.WindowState = 'Minimized' })
+$window.Add_PreviewKeyDown({ if ($_.Key -eq 'Escape' -and $script:page -in 'PageSettings', 'PageControls', 'PageHelp') { Show-Home; $_.Handled = $true } })
+# The picture is 4:3 and as high as the window. A window without a frame is larger than the screen when it is maximized.
+$window.Add_SizeChanged({ $ui.Art.Width = [Math]::Min($ui.Whole.ActualWidth, $ui.Whole.ActualHeight * 4 / 3) })
+$window.Add_StateChanged({ $ui.Whole.Margin = if ($window.WindowState -eq 'Maximized') { '7' } else { '0' } })
 $ui.TabHome.Add_Click({ Show-Home })
 $ui.TabSettings.Add_Click({ Show-Settings })
 $ui.TabControls.Add_Click({ Show-Controls })
@@ -537,7 +696,12 @@ $timer.Add_Tick({
     if ($script:setup) { Update-Setup }
     if ($script:game) { Update-Game }
     if ($script:search) { Update-Search }
+    if (-not $script:letters) { Read-Look } # the installation has just copied them
+    # A new picture every nine seconds, only while the window is seen: nothing is drawn beside the game.
+    if ($script:art -and $window.WindowState -ne 'Minimized' -and -not $script:game -and ((Get-Date) - $script:artSince).TotalSeconds -ge 9) { $script:artSince = Get-Date; Show-Art }
 })
+$script:artSince = Get-Date
+Read-Look
 
 if ($Shot) { # every page as a picture, without showing the window on the screen
     [void][IO.Directory]::CreateDirectory($Shot)
@@ -551,6 +715,8 @@ if ($Shot) { # every page as a picture, without showing the window on the screen
     foreach ($p in $pages + 'PageFound') {
         if ($p -eq 'PageSettings') { Show-Settings } elseif ($p -eq 'PageControls') { Show-Controls }
         elseif ($p -eq 'PageFound') { $script:found = "$Root\GTA San Andreas.iso"; Show-Choose '' } else { Show-Page $p }
+        $ui.Art.Width = [Math]::Min($ui.Whole.ActualWidth, $ui.Whole.ActualHeight * 4 / 3)
+        if ($p -ne 'PageHome') { Show-Art -Now }
         $window.UpdateLayout()
         $window.Dispatcher.Invoke([Action] {}, 'ApplicationIdle')
         $bitmap = New-Object Windows.Media.Imaging.RenderTargetBitmap ([int]($window.ActualWidth * $Scale)), ([int]($window.ActualHeight * $Scale)), (96 * $Scale), (96 * $Scale), ([Windows.Media.PixelFormats]::Pbgra32)
@@ -583,6 +749,7 @@ if ($running.pid -and $running.state -eq 'work') {
 # On a small screen, or with everything enlarged to 200 %, the window may not be larger than the screen.
 $area = [Windows.SystemParameters]::WorkArea
 $window.Height = [Math]::Min($window.Height, $area.Height); $window.Width = [Math]::Min($window.Width, $area.Width)
+if ($Away) { $window.WindowStartupLocation = 'Manual'; $window.Left = -4000; $window.Top = 0; $window.ShowInTaskbar = $false; $window.ShowActivated = $false }
 Show-Home
 try { [void]$window.ShowDialog() }
 catch { [void][Windows.MessageBox]::Show("This window had to close:`n$($_.Exception.Message)`n`nThe setup also works without it: open a command prompt in the folder of the game and enter`n""Play GTA San Andreas.cmd"" /console", 'GTA San Andreas'); exit 1 }

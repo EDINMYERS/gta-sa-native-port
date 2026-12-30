@@ -2,7 +2,7 @@
 
 All of them are written for this port. They were inspired by PC mods shown in videos, but no file and no code of any PC mod is in here: those change the PC program
 and cannot run in this version. Every mod has a key and a button on a PS4 controller (hold the **PS button** and press the button in the table).
-The keys are tested; nobody has tried the controller buttons yet.
+Both are tested, the controller with simulated presses. While you hold the PS button, a small list shows them.
 
 State: 29 December 2026.
 
@@ -84,7 +84,6 @@ The mods keep out of its way:
 
 Built, but not confirmed in play yet:
 
-- the controller buttons of the mods
 - houses standing again after an arrest
 - every rule for missions in the list above
 - 10 of the 17 gas stations

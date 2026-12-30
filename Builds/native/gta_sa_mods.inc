@@ -376,7 +376,7 @@ namespace detail
     inline double &atTheDoor() { static double until = 0; return until; } // CJ stands at a door of ours: Triangle is for it, not for a car nearby
     inline bool &rawTriangle() { static bool down = false; return down; }
     inline std::atomic<int> s_look{0}; // 0 off: the picture of the game as it is, 1 on, 2 with snow
-    inline std::atomic<bool> s_menuOpen{false}, s_playing{false}; // playing: no menu, no scene of the game
+    inline std::atomic<bool> s_menuOpen{false}, s_playing{false}, s_walking{false}; // playing: no menu, no scene of the game; walking: on foot
     inline std::atomic<int> s_menuKind{0}, s_menuRow{0}, s_money{0}, s_jail{0}, s_meals{0}, s_drinks{0}, s_job{0}, s_jobTime{0}, s_jobWay{0};
     inline std::atomic<const char *> s_note{nullptr};
     inline std::atomic<double> s_noteUntil{0};
@@ -430,13 +430,55 @@ namespace detail
     }
     inline bool padDown(int pad, int button) { return (pads().down[pad] & bitOf(button)) != 0; }
     inline bool padPressed(int pad, int button) { return (pads().down[pad] & ~pads().before[pad] & bitOf(button)) != 0; }
+    // The texts name the buttons of the controller or the keys, whichever was used last.
+    inline std::atomic<bool> s_byPad{false};
+    inline const char *byPad(const char *controller, const char *keyboard) { return s_byPad.load(std::memory_order_relaxed) ? controller : keyboard; }
+    // The PS button alone does nothing, and the D-pad alone is the game's. While the PS button is held and nothing else has been pressed yet, a list shows what
+    // it does; whoever presses only the D-pad is told to hold the PS button as well, three times at most.
+    inline bool padHelp()
+    {
+        static double s_since = -1.0, s_nextHint = 0.0;
+        static int s_hints = 3;
+        static bool s_used = false;
+        constexpr uint32_t kDirections = 15u; // the first four of kPadButtons
+        const double now = seconds();
+        bool held = false;
+        for (int pad = 0; pad < 4; ++pad)
+        {
+            const uint32_t down = pads().down[pad], fresh = down & ~pads().before[pad];
+            if ((down & kPs) != 0)
+            {
+                held = true;
+                if ((fresh & ~kPs) != 0)
+                    s_used = true, s_hints = 0;
+            }
+            else if ((fresh & kDirections) != 0 && s_hints > 0 && now >= s_nextHint && s_playing.load(std::memory_order_relaxed) && s_walking.load(std::memory_order_relaxed) &&
+                     !s_menuOpen.load(std::memory_order_relaxed))
+            {
+                const char *name = padTest() ? nullptr : GetGamepadName(pad); // Windows keeps the button of an Xbox controller to itself
+                const bool xbox = name != nullptr && (std::strstr(name, "Xbox") != nullptr || std::strstr(name, "XInput") != nullptr || std::strstr(name, "X-Box") != nullptr);
+                --s_hints, s_nextHint = now + 15.0;
+                note(xbox ? "Phone: F9, vehicles: F7, sleep: F6, mods: Insert (keyboard)" : "Phone and lists: HOLD the PS button, then press the D-pad", 5.0);
+            }
+        }
+        if (!held)
+            s_since = -1.0, s_used = false;
+        else if (s_since < 0.0)
+            s_since = now;
+        return held && !s_used && now - s_since > 0.15 && s_playing.load(std::memory_order_relaxed) && !s_menuOpen.load(std::memory_order_relaxed);
+    }
     inline void lookAtPads()
     {
         PadView &v = pads();
+        for (const int key : {KEY_W, KEY_A, KEY_S, KEY_D, KEY_UP, KEY_DOWN, KEY_ENTER, KEY_SPACE, KEY_F6, KEY_F7, KEY_F9, KEY_F10, KEY_INSERT})
+            if (IsKeyPressed(key))
+                s_byPad.store(false, std::memory_order_relaxed);
         for (int pad = 0; pad < 4; ++pad)
         {
             v.before[pad] = v.down[pad];
             v.down[pad] = padNow(pad);
+            if ((v.down[pad] & ~v.before[pad]) != 0)
+                s_byPad.store(true, std::memory_order_relaxed);
             if ((v.down[pad] & kPs) != 0) // a short tap, down and up between two looks of the game
                 for (uint32_t i = 0; i < kPadCount; ++i)
                     if (kPadButtons[i].withPs && (v.down[pad] & ~v.before[pad] & 1u << i) != 0)
@@ -476,7 +518,7 @@ namespace detail
     // The number plate of the vehicles CJ buys: typed in the list of vehicles, kept beside the settings. The window thread writes it while
     // s_typing is set, the game thread reads it only when it is not.
     inline std::atomic<bool> s_typing{false};
-    inline constexpr const char *kSwitchedOff = "Switched off in the mod menu (Insert)";
+    inline const char *switchedOff() { return byPad("Switched off in the mod menu (HOLD the PS button + Cross)", "Switched off in the mod menu (Insert)"); }
     inline char s_plate[9] = "GROVE 4L";
     inline std::string plateFile()
     {
@@ -639,6 +681,7 @@ namespace detail
     inline void overlay(PS2Runtime &rt, float x, float y, float w, float h)
     {
         lookAtPads();
+        const bool help = padHelp();
         const bool typing = s_typing.load(std::memory_order_acquire);
         if (typing)
             typePlate();
@@ -743,14 +786,28 @@ namespace detail
                 if (row < static_cast<int>(sizeof(kFigures) / sizeof(kFigures[0])))
                     std::snprintf(t, sizeof(t), "%d km/h, engine %d of 10, %d seats", kFigures[row].speed, kFigures[row].engine, kFigures[row].seats);
                 else
-                    std::snprintf(t, sizeof(t), typing ? "Type 8 letters, then Enter" : "Enter = type a new one");
+                    std::snprintf(t, sizeof(t), "%s", typing ? byPad("D-pad = letters, then Cross", "Type 8 letters, then Enter") : byPad("Cross = type a new one", "Enter = type a new one"));
                 text(t, left + 8 * unit, top + (count + 2) * line + 4 * unit, Color{170, 200, 235, 255});
             }
             if (kind == 4)
-                std::snprintf(t, sizeof(t), "Enter = on / off   Insert = close");
+                std::snprintf(t, sizeof(t), "%s", byPad("Cross = on / off   Circle = close", "Enter = on / off   Insert = close"));
             else
-                std::snprintf(t, sizeof(t), "You have $%d   Enter = OK", s_money.load(std::memory_order_relaxed));
+                std::snprintf(t, sizeof(t), "You have $%d   %s = OK", s_money.load(std::memory_order_relaxed), byPad("Cross", "Enter"));
             text(t, left + 8 * unit, top + (count + (kind == 0 ? 3 : 2)) * line + 8 * unit, Color{200, 200, 200, 255});
+        }
+        else if (help)
+        {
+            static constexpr const char *kHelp[][2] = {{"D-pad up", "Phone"}, {"D-pad right", "Vehicles"}, {"D-pad down", "Sleep and save"}, {"D-pad left", "First person"}, {"Cross", "Mods on / off"},
+                                                       {"Triangle", "Fresh look, snow"}, {"L1, R1, Square", "Signals, beams"}};
+            constexpr int count = static_cast<int>(sizeof(kHelp) / sizeof(kHelp[0]));
+            const int width = 210 * unit, left = static_cast<int>(x) + 14 * unit, top = static_cast<int>(y) + 40 * unit;
+            DrawRectangle(left, top, width, (count + 3) * line, Color{0, 0, 0, 175});
+            text("KEEP HOLDING PS, AND PRESS", left + 8 * unit, top + 6 * unit, Color{250, 215, 90, 255});
+            for (int i = 0; i < count; ++i)
+            {
+                text(kHelp[i][0], left + 8 * unit, top + (i + 2) * line, WHITE);
+                text(kHelp[i][1], left + width - 8 * unit - MeasureText(kHelp[i][1], size), top + (i + 2) * line, Color{140, 220, 140, 255});
+            }
         }
         if (const int job = s_job.load(std::memory_order_relaxed); job > 0 && s_playing.load(std::memory_order_relaxed))
         {
@@ -1044,16 +1101,19 @@ namespace detail
         default: return 0;
         }
     }
+    // Place and angles in degrees while he stands, seen from the middle of his body: right, ahead, up.
+    inline constexpr float kPlace[3][6] = {
+        {-0.02f, -0.19f, 0.22f, 0.0f, 55.0f, 0.0f}, {0.04f, -0.15f, 0.20f, 0.0f, 125.0f, 0.0f}, {0.21f, 0.02f, -0.06f, 0.0f, 75.0f, 90.0f}};
     // In a mission nothing is loaded or given back: 0249 would take a model away that the mission has asked for and waits for. CJ's own weapons are in memory.
     inline bool loaded(const uint8_t *m, int model) { return (rd<uint8_t>(m, 0x007C4806u + 12u * static_cast<uint32_t>(model)) & 7u) == 1u; } // as command 0248
     inline void weapons(const uint8_t *m, State &s, int32_t handle, bool visible)
     {
         int32_t want[3] = {};
         const uint32_t ped = rd<uint32_t>(m, kPlayerPed);
-        if (visible && validPtr(ped) && (rd<uint32_t>(m, ped + kPedFlags) & kDucking) == 0)
+        if (visible && validPtr(ped))
         {
             const int active = static_cast<int8_t>(rd<uint8_t>(m, ped + kPedActiveSlot));
-                        const auto held = [&](int slot) {
+            const auto held = [&](int slot) {
                 const uint32_t w = ped + kPedWeapons + static_cast<uint32_t>(slot) * 0x1Cu;
                 return slot != active && rd<int32_t>(m, w + 0xCu) > 0 ? modelOf(rd<int32_t>(m, w)) : 0;
             };
@@ -1063,8 +1123,6 @@ namespace detail
             want[1] = held(3) != 0 ? held(3) : held(4);
             want[2] = held(2);
         }
-        static constexpr float kPlace[3][6] = {
-            {-0.02f, -0.19f, 0.22f, 0.0f, 55.0f, 0.0f}, {0.04f, -0.15f, 0.20f, 0.0f, 125.0f, 0.0f}, {0.21f, 0.02f, -0.06f, 0.0f, 75.0f, 90.0f}};
         for (int i = 0; i < 3; ++i)
         {
             if (want[i] == s.shown[i])
@@ -1110,6 +1168,60 @@ namespace detail
         }
     }
 
+    // The game fastens an object to the place and the heading of a character, not to his body: when CJ bends down to get into a car or climbs,
+    // it stays where his back was. So its place is worked out anew every frame from the bone it hangs on: the upper back, the hips for the pistol.
+    struct Pose { float x[3], y[3], z[3], at[3]; };
+    inline float dot(const float *p, const float *q) { return p[0] * q[0] + p[1] * q[1] + p[2] * q[2]; }
+    inline Pose poseAt(const uint8_t *m, uint32_t matrix)
+    {
+        Pose p;
+        for (uint32_t i = 0; i < 3u; ++i)
+            p.x[i] = rd<float>(m, matrix + 4u * i), p.y[i] = rd<float>(m, matrix + 0x10u + 4u * i), p.z[i] = rd<float>(m, matrix + 0x20u + 4u * i), p.at[i] = rd<float>(m, matrix + 0x30u + 4u * i);
+        return p;
+    }
+    // The skeleton: clump, its first atomic, the list of 32 bones with their matrices in the world.
+    inline uint32_t bonesOf(const uint8_t *m, uint32_t ped)
+    {
+        const uint32_t clump = rd<uint32_t>(m, ped + 0x18u), atomic = validPtr(clump) ? rd<uint32_t>(m, clump + 8u) : 0u;
+        const uint32_t skeleton = validPtr(atomic) ? rd<uint32_t>(m, atomic + 0x3Cu) : 0u;
+        const uint32_t bones = validPtr(skeleton) && rd<uint32_t>(m, skeleton + 4u) == 32u ? rd<uint32_t>(m, skeleton + 8u) : 0u;
+        return validPtr(bones) ? bones : 0u;
+    }
+    inline void fasten(uint8_t *m, uint32_t ped, uint32_t object, int which)
+    {
+        const uint32_t matrix = rd<uint32_t>(m, ped + 0x14u), bones = bonesOf(m, ped);
+        if (bones == 0 || !validPtr(matrix))
+            return;
+        const Pose body = poseAt(m, matrix), bone = poseAt(m, bones + (which == 2 ? 1u : 3u) * 0x40u);
+        // The bone as the body sees it.
+        const auto seen = [&body](const float *v, float *to) { to[0] = dot(v, body.x), to[1] = dot(v, body.y), to[2] = dot(v, body.z); };
+        const float way[3] = {bone.at[0] - body.at[0], bone.at[1] - body.at[1], bone.at[2] - body.at[2]};
+        if (!(dot(way, way) < 4.0f) || !(dot(bone.x, bone.x) > 0.5f && dot(bone.x, bone.x) < 2.0f))
+            return;
+        Pose now;
+        seen(bone.x, now.x), seen(bone.y, now.y), seen(bone.z, now.z), seen(way, now.at);
+        // Standing, the bone's x points up, y ahead and z to the left; the back is 0.21 above the middle of the body, the hips 0.02.
+        const float *place = kPlace[which];
+        const float rest[3] = {which == 2 ? 0.0f : -0.01f, 0.0f, which == 2 ? 0.02f : 0.21f};
+        const auto carried = [&now](const float *v, float *to) { // from the body of a standing man to the bone, and with the bone to where it is now
+            const float a = v[2], b = v[1], c = -v[0];
+            for (int i = 0; i < 3; ++i)
+                to[i] = a * now.x[i] + b * now.y[i] + c * now.z[i];
+        };
+        const float ry = place[4] * 0.01745329f, rz = place[5] * 0.01745329f;
+        const float right[3] = {std::cos(rz) * std::cos(ry), std::sin(rz) * std::cos(ry), -std::sin(ry)}, ahead[3] = {-std::sin(rz), std::cos(rz), 0.0f},
+                    up[3] = {std::cos(rz) * std::sin(ry), std::sin(rz) * std::sin(ry), std::cos(ry)}, from[3] = {place[0] - rest[0], place[1] - rest[1], place[2] - rest[2]};
+        float r[3], f[3], u[3], at[3];
+        carried(right, r), carried(ahead, f), carried(up, u), carried(from, at);
+        const float sx = std::fmin(std::fmax(f[2], -1.0f), 1.0f);
+        const bool upright = std::fabs(sx) > 0.999f;
+        const float angles[3] = {std::asin(sx), upright ? 0.0f : std::atan2(-r[2], u[2]), upright ? std::atan2(r[1], r[0]) : std::atan2(-f[0], f[1])};
+        for (uint32_t i = 0; i < 3u; ++i)
+        {
+            wr<float>(m, object + kAttachedTo + 4u + 4u * i, at[i] + now.at[i]);
+            wr<float>(m, object + kAttachedTo + 0x10u + 4u * i, angles[i]);
+        }
+    }
     // How bright the ground makes an object is worked out by the game (0x1B2B80), but not for one that is fastened to
     // somebody: it keeps the 1.0 of a new one and shines, twice as bright as anything by day, more at night. So a weapon on
     // the body gets the value of CJ himself, which is also the one of the weapon in his hand.
@@ -1118,18 +1230,20 @@ namespace detail
         const uint32_t ped = rd<uint32_t>(m, kPlayerPed);
         if (!validPtr(ped))
             return;
-        for (const int32_t handle : s.objects)
+        const bool atWardrobe = rd<uint8_t>(m, ped + kArea) != 0 && rd<uint16_t>(m, kControlsOff) != 0; // he stands behind the door of the changing room
+        for (int which = 0; which < 3; ++which)
         {
-            const uint32_t object = objectOf(m, handle);
+            const uint32_t object = objectOf(m, s.objects[which]);
             if (object != 0 && rd<uint32_t>(m, object + kAttachedTo) == ped)
             {
+                fasten(m, ped, object, which);
                 wr<float>(m, object + kBrightness, rd<float>(m, ped + kBrightness));
                 // Objects of type 2 go into a saved game. A menu is open: it may be the save page, so they get the type of the
                 // shops' objects, which the game treats alike but does not save.
                 m[(object + kObjectType) & 0x01FFFFFFu] = static_cast<uint8_t>(s.menuSince != 0 ? 6u : 2u);
                 // Hidden with him in a scene (0x66C7F8: a cutscene runs, somebody else plays CJ in it), and in the same rooms as he.
                 uint8_t &flags = m[(object + 0x1Cu) & 0x01FFFFFFu];
-                const bool seen = (rd<uint8_t>(m, ped + 0x1Cu) & 0x80u) != 0 && rd<uint8_t>(m, 0x0066C7F8u) == 0;
+                const bool seen = !atWardrobe && (rd<uint8_t>(m, ped + kPedFlags + 1u) & 1u) == 0 && (rd<uint8_t>(m, ped + 0x1Cu) & 0x80u) != 0 && rd<uint8_t>(m, 0x0066C7F8u) == 0;
                 flags = static_cast<uint8_t>(seen ? flags | 0x80u : flags & ~0x80u);
                 m[(object + kArea) & 0x01FFFFFFu] = rd<uint8_t>(m, ped + kArea);
             }
@@ -1656,6 +1770,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     if (playing)
         s.lastPlaying = now;
     s_playing.store(playing || still, std::memory_order_relaxed);
+    s_walking.store(onFoot, std::memory_order_relaxed);
     if (player != 0u) // dead or arrested
     {
         s.firstPerson = false;
@@ -1792,7 +1907,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
         else if (keys & (kSleep | kShop | kMods))
             note("Not during a mission");
         else if (off)
-            note(kSwitchedOff);
+            note(switchedOff());
         else if ((keys & kPhone) && onFoot)
             openShop(m, s, 2);
         else if (keys & kPhone)
@@ -1830,7 +1945,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
             openShop(m, s, 4);
     }
     else if (off)
-        note(kSwitchedOff);
+        note(switchedOff());
     else if ((keys & kSleep) && onFoot && gta_sa_mods2::inHouse())
         note("Not in the house of somebody else"); // a game saved in here could not be continued
     else if ((keys & kSleep) && onFoot)

@@ -78,6 +78,9 @@ namespace
         std::unordered_map<uint32_t, uint64_t> sysCallers, runtimeRvas; // exe RVA -> samples
         std::unordered_map<uint64_t, uint64_t> sysPairs;                // (caller RVA << 32 | its caller RVA) -> samples
         uint64_t total = 0, other = 0, failed = 0, system = 0;
+        // PS2X_EE_SAMPLER_ALL=<file>: every function of the exe seen since the start with its samples, for hot_functions.txt.
+        const char *allFile = std::getenv("PS2X_EE_SAMPLER_ALL");
+        std::unordered_map<uint32_t, uint64_t> all;
         // The exe image: host code outside it is Windows/driver code (mostly waits: events, sleeps, GL).
         const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(GetModuleHandleW(nullptr));
         const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(reinterpret_cast<const uint8_t *>(dos) + dos->e_lfanew);
@@ -193,6 +196,8 @@ namespace
                 // The runtime's code lies right after the last game function, so distance alone is not enough: the first
                 // runtime functions used to be counted as that game function (586940).
                 const uintptr_t start = hostFunctionStart(rip);
+                if (allFile)
+                    ++all[static_cast<uint32_t>((start != 0 ? start : rip) - imageLo)];
                 if (it == index.begin() || rip - std::prev(it)->host > kMaxFnBytes || (start != 0 && start > std::prev(it)->host))
                 {
                     ++other;
@@ -249,6 +254,12 @@ namespace
                 dumpRvas("runtime-rvas", runtimeRvas);
                 hits.clear();
                 total = other = system = 0;
+                if (FILE *f = allFile ? std::fopen(allFile, "w") : nullptr)
+                {
+                    for (const auto &[rva, count] : all)
+                        std::fprintf(f, "%X %llu\n", rva, static_cast<unsigned long long>(count));
+                    std::fclose(f);
+                }
             }
         }
     }

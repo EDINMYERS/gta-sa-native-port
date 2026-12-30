@@ -58,6 +58,11 @@ namespace detail
 
     constexpr double kCyclesPerNs = 0.147456; // the clock counts bus cycles: 0x24000 a ms (set at 0x27B49C)
     constexpr float kLowestStep = 0.1f;
+    // The game's own floor. A scene (CUTSCENE overlay) moves its figures by speed * step with speed = way / step, but below 0.5 it takes
+    // speed = 2 * way (0x890FB0), so a shorter first frame loses a part of the way: the officer of the opening scenes, who comes from 10 m
+    // away in its first 0.1 s, stood 0.16 to 0.37 m too high until its end. SetupCutsceneToStart calls Update twice before it sets kCutscene.
+    constexpr float kSceneStep = 0.5f;
+    constexpr uint32_t kSceneStart = 0x008905D0u, kSceneStart2 = 0x008905D8u; // where these two calls return to
 
     GuestFn s_runQueue = nullptr, s_vsync = nullptr, s_update = nullptr, s_clock = nullptr;
     bool s_installed = false;
@@ -230,7 +235,7 @@ namespace detail
             const float least = rdram[kSlowMotion] != 0u ? 0.0f : 0.3f, timeScale = static_cast<float>(scale), used = std::max(timeScale, least);
             step = static_cast<float>(own / 20.0) * (timeScale > 0.0f ? used / timeScale : 0.0f);
             if (rdram[kSlowMotion] == 0u)
-                step = std::max(step, kLowestStep);
+                step = std::max(step, rdram[kCutscene] != 0u || frame.ra == kSceneStart || frame.ra == kSceneStart2 ? kSceneStep : kLowestStep);
             step = wholeMs(step);
             s_ps2StepNow = std::min(used * 5.0f / 3.0f, 3.0f);
             wr<float>(rdram, kStepReal, step);

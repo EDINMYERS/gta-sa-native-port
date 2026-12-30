@@ -7,6 +7,8 @@ The names of buttons of Windows are given in English. If your Windows speaks ano
 **What happens?** Your PC makes the game itself, once, from **your own PS2 disc**. On our PC (8 cores, 16 GB of memory) that takes about 13 minutes; a slower PC needs longer. After that it starts like any other game.
 There is no game in the download, and nobody may give you one: please do not ask for an `.iso` or a finished `.exe`.
 
+**Which disc?** Only the PS2 game from the **USA, version 3.00, "Greatest Hits" (SLUS-20946)**. No other version works.
+
 ![How far the port is](Documentation/progress.png)
 
 **Is it finished?** You can play in the whole map, with sound, saves and all controls, but it is not free of faults. The picture shows our own numbers, measured on our test PC: 100 % means that everything
@@ -266,7 +268,7 @@ You did nothing wrong when you see one of these:
 
 - In a save made before 27 December a copy of CJ's weapons can hang in the air where you saved, and a mark of the mods can stay on the map. Load the save: both are gone, and your next save is without them.
 - We have started all missions, but not played most of them to their end. If one cannot be finished, please tell us which.
-- We have tried every button of a PS4 controller, but nobody has played with one for hours, and nobody has tried the buttons of the extras on it. An Xbox controller has no button for the extras: use the keys.
+- We have played with a PS4 controller, but not for hours yet. The buttons of the extras are tested with simulated presses. An Xbox controller has no button for the extras: use the keys.
 - A house that you brought down with a rocket is gone without a ruin. Go about 500 m away and come back, and it stands again.
 
 **What nobody has tried yet.** We have one PC (Ryzen 7 3700X, 16 GB, Radeon RX 6900 XT, Windows 11). These should work, but we do not know it:
@@ -296,7 +298,7 @@ How: like [Ask for help](#ask-for-help), with your processor, graphics card and 
 
 ## Good to know
 
-- **Where are my saves?** In `Documents\GTA San Andreas User Files\PS2`; the button **Open my saves** goes there. They are not in the folder of the game: copy this folder from time to time as a backup.
+- **Where are my saves?** In `Documents\GTA San Andreas User Files\PS2`; **My saves** in the window goes there. They are not in the folder of the game: copy this folder from time to time as a backup.
 - **How much space does it take when it is finished?** About 7 GB. Do not delete anything inside the folder of the game: the next update needs it.
 - **May I delete the `.iso` afterwards?** The game does not need it any more. Keep it anyway, or keep the disc: you need it if you install again.
 - **May I move the folder?** Yes, while the game and the window are closed. The game then still starts. The next update builds everything again from the start.

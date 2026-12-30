@@ -92,6 +92,7 @@ namespace detail
         std::vector<Fallen> fallen;
         // houses
         int inside = -1;
+        int dressing = -1; // the house whose wardrobe he uses: the game takes him into other rooms and back by a door of its own
         int room = -1, shutHouse = -1; // on the way into or out of this house; the one whose own door is shut now
         uint32_t door = 0, shut = 0;   // the game's door in its rooms; the same when we have shut it
         float doorAt[2] = {};
@@ -392,7 +393,7 @@ namespace detail
         if (t.fuel <= 0.0f && !onMission(m))
         {
             if (!t.stopped)
-                note("Out of fuel. Fuel can: F7 here, or get out and press F9", 6.0);
+                note(byPad("Out of fuel. Fuel can: HOLD the PS button and press D-pad right", "Out of fuel. Fuel can: F7 here, or get out and press F9"), 6.0);
             t.stopped = true;
             m[(v + 0x435u) & 0x01FFFFFFu] |= 2u;
             m[(v + 0x430u) & 0x01FFFFFFu] &= static_cast<uint8_t>(~0x10u);
@@ -760,8 +761,10 @@ namespace detail
     {
         const uint32_t ped = rd<uint32_t>(m, kPlayerPed);
         const uint8_t area = validPtr(ped) ? rd<uint8_t>(m, ped + kArea) : 0u;
-        if (x.inside >= 0 && !s.busy && area != kHouses[x.inside].area) // home by taxi, dead, taken along by a mission
-            x.inside = -1;
+        if (x.inside >= 0 && !s.busy && area != kHouses[x.inside].area) // home by taxi, dead, taken along by a mission, or at the wardrobe
+            x.dressing = x.inside, x.inside = -1;
+        if (area == 0)
+            x.dressing = -1;
         if (x.inside < 0 && !s.busy)
             x.room = -1;
         shutDoor(m, x, onMission(m) ? -1 : x.inside >= 0 ? x.inside : s.busy ? x.room : -1);
@@ -779,9 +782,10 @@ namespace detail
             x.inside = -1;
         // Our memory of it is gone after another game was loaded: the rooms and the place say which house it is. Missions and burglaries use
         // the same rooms: then a mission runs, or CJ came in by a door of the game, and the way out is theirs.
-        else if (x.inside < 0 && !s.busy && !onMission(m) && rd<uint32_t>(m, ped + kOwnDoor) == 0)
+        // After the wardrobe the last door was one of the game, and into house 4 no door of the game leads at all: its own one there only puts CJ back into the room.
+        else if (x.inside < 0 && !s.busy && !onMission(m))
             for (int i = 0; i < static_cast<int>(sizeof(kHouses) / sizeof(kHouses[0])) && x.inside < 0; ++i)
-                if (const House &h = kHouses[i]; h.area == area && std::hypot(h.in[0] - at[0], h.in[1] - at[1]) < 40.0f && std::fabs(h.in[2] - at[2]) < 8.0f)
+                if (const House &h = kHouses[i]; (rd<uint32_t>(m, ped + kOwnDoor) == 0 || x.dressing == i || i == 3) && h.area == area && std::hypot(h.in[0] - at[0], h.in[1] - at[1]) < 40.0f && std::fabs(h.in[2] - at[2]) < 8.0f)
                 {
                     x.inside = i, x.stepped = false;
                     if (logging())
@@ -950,7 +954,7 @@ inline bool choose(const uint8_t *m, gta_sa_mods::detail::State &s, int what, in
     {
     case 10:
         if (!switches().fuel)
-            note(kSwitchedOff);
+            note(switchedOff());
         else
             useCan(m, s, price);
         return true;
@@ -974,7 +978,7 @@ inline bool choose(const uint8_t *m, gta_sa_mods::detail::State &s, int what, in
     }
     case 13:
         if (!switches().bets)
-            note(kSwitchedOff);
+            note(switchedOff());
         else
             findFighters(m, s, more());
         return true;
