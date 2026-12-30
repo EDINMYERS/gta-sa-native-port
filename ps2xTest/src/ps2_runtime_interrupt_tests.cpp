@@ -992,7 +992,7 @@ void register_ps2_runtime_interrupt_tests()
                 t.IsTrue(g_frameTimerRan >= due, "it should not run before its time");
                 late = std::min<int64_t>(late, g_frameTimerRan - due);
             }
-            t.IsTrue(late < 8'000'000, "it should run at its time");
+            t.IsTrue(late < 8'000'000, "it should run at its time, the best try was late by " + std::to_string(late / 1000) + " us");
         });
 
         tc.Run("a frame timer waits while the guest holds back the VBlank interrupt", [](TestCase &t)
