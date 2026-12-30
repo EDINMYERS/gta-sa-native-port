@@ -743,10 +743,6 @@ namespace fastimpl
         f("viWReg", d.viWReg); f("viLat", d.viLat); f("delaysBranch", d.delaysBranch); f("accWLanes", d.accWLanes);
     }
 
-    // Scalar long double path for platforms where long double is wider than double (the reference
-    // computes its "exact" values in long double).
-    inline constexpr bool kLongDoubleIsDouble = sizeof(long double) == sizeof(double);
-
     inline float vuEatan(float value)
     {
         constexpr float coefficients[] = {0.999999344348907f, -0.333298563957214f, 0.199465364217758f, -0.13085337519646f,
@@ -1933,81 +1929,40 @@ struct ps2vu::FastVu::Impl
         ExactFlags ef{};
         uint32_t extraSticky = 0u;
 
-        if constexpr (kLongDoubleIsDouble)
+        const __m128d slo = _mm_cvtps_pd(left), shi = _mm_cvtps_pd(_mm_movehl_ps(left, left));
+        const __m128d tlo = _mm_cvtps_pd(right), thi = _mm_cvtps_pd(_mm_movehl_ps(right, right));
+        __m128d elo, ehi;
+        switch (arith)
         {
-            const __m128d slo = _mm_cvtps_pd(left), shi = _mm_cvtps_pd(_mm_movehl_ps(left, left));
-            const __m128d tlo = _mm_cvtps_pd(right), thi = _mm_cvtps_pd(_mm_movehl_ps(right, right));
-            __m128d elo, ehi;
-            switch (arith)
-            {
-            case AR_ADD: elo = _mm_add_pd(slo, tlo); ehi = _mm_add_pd(shi, thi); break;
-            case AR_SUB: elo = _mm_sub_pd(slo, tlo); ehi = _mm_sub_pd(shi, thi); break;
-            case AR_MADD:
-            case AR_MSUB:
-            case AR_OPMSUB:
-            {
-                const __m128d alo = _mm_cvtps_pd(a), ahi = _mm_cvtps_pd(_mm_movehl_ps(a, a));
-                const __m128d plo = _mm_mul_pd(slo, tlo), phi = _mm_mul_pd(shi, thi);
-                if (arith == AR_MADD)
-                {
-                    elo = _mm_add_pd(alo, plo);
-                    ehi = _mm_add_pd(ahi, phi);
-                }
-                else
-                {
-                    elo = _mm_sub_pd(alo, plo);
-                    ehi = _mm_sub_pd(ahi, phi);
-                }
-                // calculateFmacProductSticky: flags of each exact product, OPMSUB's w included.
-                const ExactFlags pf = exactFlags(plo, phi);
-                const uint32_t z = (pf.zero | pf.under) & destC, s = pf.sign & destC, u = pf.under & destC, o = pf.over & destC;
-                extraSticky = statusFromFlags(z, s, u, o);
-                break;
-            }
-            default: elo = _mm_mul_pd(slo, tlo); ehi = _mm_mul_pd(shi, thi); break;
-            }
-            if (cross)
-                ehi = _mm_unpacklo_pd(ehi, _mm_setzero_pd()); // w of OPMSUB/OPMULA is exactly 0
-            ef = exactFlags(elo, ehi);
-        }
-        else
+        case AR_ADD: elo = _mm_add_pd(slo, tlo); ehi = _mm_add_pd(shi, thi); break;
+        case AR_SUB: elo = _mm_sub_pd(slo, tlo); ehi = _mm_sub_pd(shi, thi); break;
+        case AR_MADD:
+        case AR_MSUB:
+        case AR_OPMSUB:
         {
-            alignas(16) float l[4], rr[4], aa[4];
-            _mm_store_ps(l, left);
-            _mm_store_ps(rr, right);
-            _mm_store_ps(aa, a);
-            for (uint32_t c = 0; c < 4u; ++c)
+            const __m128d alo = _mm_cvtps_pd(a), ahi = _mm_cvtps_pd(_mm_movehl_ps(a, a));
+            const __m128d plo = _mm_mul_pd(slo, tlo), phi = _mm_mul_pd(shi, thi);
+            if (arith == AR_MADD)
             {
-                long double e;
-                const long double pl = static_cast<long double>(l[c]) * static_cast<long double>(rr[c]);
-                switch (arith)
-                {
-                case AR_ADD: e = static_cast<long double>(l[c]) + static_cast<long double>(rr[c]); break;
-                case AR_SUB: e = static_cast<long double>(l[c]) - static_cast<long double>(rr[c]); break;
-                case AR_MADD: e = static_cast<long double>(aa[c]) + pl; break;
-                case AR_MSUB:
-                case AR_OPMSUB: e = static_cast<long double>(aa[c]) - pl; break;
-                default: e = pl; break;
-                }
-                if (cross && c == 3u)
-                    e = 0.0L;
-                const long double mag = std::fabs(e);
-                const uint32_t bit = 1u << c;
-                if (std::signbit(e)) ef.sign |= bit;
-                if (mag == 0.0L) ef.zero |= bit;
-                else if (mag > static_cast<long double>(std::numeric_limits<float>::max())) ef.over |= bit;
-                else if (mag < static_cast<long double>(std::numeric_limits<float>::min())) ef.under |= bit;
-                if (d.uProduct && (destC & bit))
-                {
-                    const long double pm = std::fabs(pl);
-                    uint32_t f = std::signbit(pl) ? 2u : 0u;
-                    if (pm == 0.0L) f |= 1u;
-                    else if (pm > static_cast<long double>(std::numeric_limits<float>::max())) f |= 8u;
-                    else if (pm < static_cast<long double>(std::numeric_limits<float>::min())) f |= 5u;
-                    extraSticky |= f;
-                }
+                elo = _mm_add_pd(alo, plo);
+                ehi = _mm_add_pd(ahi, phi);
             }
+            else
+            {
+                elo = _mm_sub_pd(alo, plo);
+                ehi = _mm_sub_pd(ahi, phi);
+            }
+            // calculateFmacProductSticky: flags of each exact product, OPMSUB's w included.
+            const ExactFlags pf = exactFlags(plo, phi);
+            const uint32_t z = (pf.zero | pf.under) & destC, s = pf.sign & destC, u = pf.under & destC, o = pf.over & destC;
+            extraSticky = statusFromFlags(z, s, u, o);
+            break;
         }
+        default: elo = _mm_mul_pd(slo, tlo); ehi = _mm_mul_pd(shi, thi); break;
+        }
+        if (cross)
+            ehi = _mm_unpacklo_pd(ehi, _mm_setzero_pd()); // w of OPMSUB/OPMULA is exactly 0
+        ef = exactFlags(elo, ehi);
 
         const uint32_t zc = (ef.zero | ef.under) & destC;
         const uint32_t sc = ef.sign & destC;

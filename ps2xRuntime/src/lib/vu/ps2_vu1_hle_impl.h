@@ -275,7 +275,6 @@ namespace hle
     VU_NOINLINE inline __m128 fmacExactPath(uint32_t arith, __m128 left, __m128 right, __m128 a, __m128 r, uint32_t destC,
                                             bool product, FmacFlags *flags)
     {
-        static_assert(kLongDoubleIsDouble, "VU1 HLE needs long double == double (as the fast engine's SSE exact path)");
         const bool cross = arith == AR_OPMSUB || arith == AR_OPMULA;
         uint32_t extraSticky = 0u;
         const __m128d slo = _mm_cvtps_pd(left), shi = _mm_cvtps_pd(_mm_movehl_ps(left, left));

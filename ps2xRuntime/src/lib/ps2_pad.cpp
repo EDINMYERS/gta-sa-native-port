@@ -14,6 +14,10 @@
 #include <mutex>
 #include <vector>
 
+#if !defined(_WIN32)
+#define strtok_s strtok_r // the same function under its POSIX name
+#endif
+
 #if defined(_WIN32)
 // Declared by hand: windows.h and raylib.h define the same names (CloseWindow, ShowCursor, Rectangle...).
 extern "C"

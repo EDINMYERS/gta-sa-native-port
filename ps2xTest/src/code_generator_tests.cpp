@@ -4,6 +4,7 @@
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/types.h"
 #include <array>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <regex>

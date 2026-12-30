@@ -425,7 +425,8 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
 
     const auto operand = [this](float value)
     {
-        return static_cast<long double>(normalizeOperand(value));
+        // double on every platform: long double is wider on Linux, and the other engines would no longer agree.
+        return static_cast<double>(normalizeOperand(value));
     };
     const auto vs = [&](uint32_t lane)
     {
@@ -440,8 +441,8 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
         return operand(m_state.acc[lane]);
     };
 
-    const long double q = operand(m_state.q);
-    const long double i = operand(m_state.i);
+    const double q = operand(m_state.q);
+    const double i = operand(m_state.i);
 
     if (op < 0x3Cu)
     {
@@ -674,7 +675,7 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
         }
 
         float product = left * right;
-        const long double exactProduct = static_cast<long double>(left) * static_cast<long double>(right);
+        const double exactProduct = static_cast<double>(left) * static_cast<double>(right);
         const uint8_t productFlags = normalizeFmacExactResult(product, exactProduct);
         // Product-sum instructions report Z/S/U/O from the add/subtract result
         // as current flags, while every product condition accumulates into the

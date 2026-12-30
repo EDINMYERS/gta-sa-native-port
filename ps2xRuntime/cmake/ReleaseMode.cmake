@@ -19,7 +19,6 @@ function(EnableFastReleaseMode TargetName)
                 /Zc:inline # remove unreferenced inline
                 /fp:precise # the VU and the rasterizer have to be exact to the last bit: /fp:fast makes unit tests of the rasterizer fail
                 /DNDEBUG
-                /arch:AVX2 # Advanced Vector Extensions 2
                 /GS- # Disable Buffer Security Check (faster)
                 /Qspectre- # Disable Spectre mitigations (faster)
             >
