@@ -33,10 +33,21 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-msse4.1 -DCMAKE_CXX_FLAGS=-msse4.1
 
       - name: Build
-        run: cmake --build build --config Release
+        shell: bash
+        run: |
+          cmake --build build --config Release -- -k 0 2>&1 | tee build.log || {
+            # The log of a run can only be read with an account; these lines everybody can see.
+            grep -E 'error|undefined reference|cannot find' build.log | grep -vE '^\[|Werror|ninja: ' | sort -u | head -9 | while IFS= read -r line; do echo "::error::${line:0:400}"; done
+            exit 1
+          }
 
       - name: Tests
-        run: ./build/ps2xTest/ps2x_tests
+        shell: bash
+        run: |
+          ./build/ps2xTest/ps2x_tests 2>&1 | tee tests.log || {
+            grep -aA3 '\[Failed\]' tests.log | grep -aE '^ +- ' | head -9 | while IFS= read -r line; do echo "::error::${line:0:400}"; done
+            exit 1
+          }
 
   windows-msvc:
     strategy:
