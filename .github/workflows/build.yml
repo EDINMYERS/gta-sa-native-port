@@ -26,11 +26,13 @@ jobs:
           if [ "${{ matrix.compiler }}" = "gcc" ]; then
             export CC=gcc
             export CXX=g++
+            LTO=ON
           else
             export CC=clang
             export CXX=clang++
+            LTO=OFF # the linker of Ubuntu cannot read the LTO files of clang
           fi
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-msse4.1 -DCMAKE_CXX_FLAGS=-msse4.1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2X_ENABLE_LTO=$LTO -DCMAKE_C_FLAGS=-msse4.1 -DCMAKE_CXX_FLAGS=-msse4.1
 
       - name: Build
         shell: bash

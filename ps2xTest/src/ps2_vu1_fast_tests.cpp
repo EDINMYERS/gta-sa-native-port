@@ -329,7 +329,8 @@ namespace
             ref.sink.bytes.clear();
             fast.sink.bytes.clear();
 
-            const uint32_t budgets[5] = {1u + rng() % 40u, 1u + rng() % 200u, 4000u, rerun ? 1u + rng() % 300u : 0u, 4000u};
+            const uint32_t budgets[5] = {static_cast<uint32_t>(1u + rng() % 40u), static_cast<uint32_t>(1u + rng() % 200u), 4000u,
+                                         rerun ? static_cast<uint32_t>(1u + rng() % 300u) : 0u, 4000u};
             const int calls = rerun ? 5 : 3;
             for (int call = 0; call < calls; ++call)
             {
