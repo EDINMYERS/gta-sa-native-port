@@ -49,6 +49,8 @@ Still in desktop mode. Nobody here has these menus in front of them: the names c
 3. In the same window under **Compatibility** tick **Force the use of a specific Steam Play compatibility tool** and choose the newest Proton.
 4. Go back to gaming mode: double-click **Return to Gaming Mode** on the desktop. The game is in the library under **Non-Steam**. Press **Play**. The first start takes longer: Proton makes its own folder, and the graphics driver prepares itself.
 
+The game begins with a start screen in the look of San Andreas: **Play, Settings, Controls, Quit**. D-pad or left stick moves, A chooses, B goes back. Its pictures and letters come from your own disc. (It was tried on a PC with a keyboard, not yet on a handheld.) To begin without it, write `PS2X_GTA_START=0` and a space in front of the launch options.
+
 ## 4. Buttons
 
 SteamOS shows its buttons to the game as an Xbox controller, so the game itself needs no setup: A is cross, B is circle, X is square, Y is triangle.

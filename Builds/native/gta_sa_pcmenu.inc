@@ -73,6 +73,11 @@ extern std::atomic<int> g_ps2xLetterboxRows;   // ps2_runtime.cpp: rows of 448 c
 #endif
 extern std::atomic<int> g_ps2xMouseInvertY; // ps2_pad.cpp: 1 = mouse up/down inverted (F3 flips it)
 
+namespace gta_sa_start
+{
+    void run(); // gta_sa_start.inc, included at the end of gta_sa_wheels.inc
+}
+
 namespace gta_sa_pcmenu
 {
     using gta_sa_frontend::entryAddr;
@@ -906,6 +911,7 @@ namespace gta_sa_pcmenu
         }
         s_enabled = true;
         restoreOptions(); // the save folder is known: the ELF is loaded before the overrides are applied
+        gta_sa_start::run(); // Linux, Steam Deck, Legion Go: the start screen; nothing on Windows (gta_sa_start.inc)
         if (!makeTexts(runtime.memory().getRDRAM(), runtime))
         {
             s_bad = true;

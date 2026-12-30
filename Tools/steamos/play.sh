@@ -13,6 +13,7 @@ win() { printf 'Z:%s' "${1//\//\\}"; } # the same path as a Windows program unde
 export PS2X_PERF_LOG=1 PS2X_GS_ASYNC=1 PS2X_GS_BACKEND=gpu
 export PS2X_VU1_ASYNC=2 PS2X_VU1_ASYNC_VBLANK=lag PS2X_VU1_ASYNC_LAG_DEPTH=2 PS2X_VU1_ASYNC_PATH3=1 PS2X_VU1_HLE=1
 export PS2X_GS_CSR_NOSYNC=1 PS2X_VSYNC_CATCHUP=1 PS2X_VBLANK_BACKLOG=6 PS2X_IOP_WAIT_REPAY=1
+export PS2X_GTA_START="${PS2X_GTA_START:-1}" # the start screen: Play, Settings, Controls; 0 = the game begins at once
 unset PS2X_GS_STATS PS2X_TRACE_CALLS PS2X_GS_THREADS PS2X_VFS_REDIRECT
 
 # Saves and settings lie in the folder of the game and not inside Proton's own folders: they stay when Steam throws those away.

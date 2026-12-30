@@ -1371,3 +1371,11 @@ void drawOverlay(PS2Runtime &runtime)
 
 #endif // GTA_SA_WHEELS_LOGIC_ONLY
 } // namespace gta_sa_wheels
+
+#if !defined(GTA_SA_WHEELS_LOGIC_ONLY)
+#if defined(GTA_WHEELS_HAVE_RAYLIB)
+#include "gta_sa_start.inc" // the start screen on Linux and handhelds (called by gta_sa_pcmenu::apply)
+#else
+namespace gta_sa_start { void run() {} }
+#endif
+#endif
