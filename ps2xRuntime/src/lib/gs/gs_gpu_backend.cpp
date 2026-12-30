@@ -1,5 +1,6 @@
 // GPU (OpenGL 4.5) GS raster backend. Design: docs/gs_gpu_design.md.
 #include "runtime/gs/gs_gpu_backend.h"
+#include "../ps2_cores.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
@@ -797,6 +798,35 @@ struct GSGpuBackend::Impl
     uint32_t clutCbp[2]{0u, 0u};
     PageSet transferPages;
 
+    // Palettes loaded again. GTA SA's smoke and fire load theirs before every puff: 160,000 loads a second beside two burning
+    // cars, each a small job for the graphics card with a barrier behind it, and the end of a batch of draws. So what a slot
+    // holds is written down (which load filled each block of 16 entries, low halves then high ones), and so is when each page
+    // of local memory was last written on the graphics card. A load that would make a content some slot still has takes that
+    // slot. PS2X_GS_GPU_CLUT_REUSE: 1 (default) on, 0 off, 2 loads all the same, compares the two slots and counts.
+    using ClutContent = std::array<uint64_t, 32>;
+    struct ClutLoad
+    {
+        std::array<uint32_t, 6> key{};
+        uint64_t id = 0; // 0: not known yet
+        uint64_t stamp = 0; // pageWrites when the content got its id
+        PageSet pages;
+        std::vector<uint32_t> pageList;
+    };
+    static constexpr uint64_t kClutReuseAge = kClutSlots * 3u / 4u;
+    const int clutReuse = []() { const char *e = std::getenv("PS2X_GS_GPU_CLUT_REUSE"); return e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 1; }();
+    std::vector<ClutLoad> clutLoads = std::vector<ClutLoad>(1024u);
+    std::vector<ClutContent> clutContents = std::vector<ClutContent>(kClutSlots); // of each slot
+    std::vector<uint64_t> clutByHash = std::vector<uint64_t>(4096u);              // hash of a content -> number of the load
+    uint64_t clutIds = 0;
+    uint64_t clutNewest = 0;  // number of the last load that took a slot; its slot is the number modulo kClutSlots
+    uint64_t clutCurrent = 0; // number of the load whose slot is in use
+    uint64_t clutOldest = 0;  // smallest number of a slot in use since the last kick: loads run before draws, so it must not be filled anew
+    std::vector<std::array<uint32_t, 2>> clutChecks; // mode 2: slot that would have been taken, slot loaded instead
+    uint64_t clutChecked = 0, clutDiffer = 0;
+    std::array<uint64_t, kPages> pageWritten{};
+    uint64_t pageWrites = 0;
+    std::atomic<uint64_t> statClutReused{0};
+
     // Current batch
     bool batchValid = false;
     bool batchSkip = false;
@@ -1121,6 +1151,7 @@ struct GSGpuBackend::Impl
         cpu->SetRasterThreads(1u);
         ready->set_value(true);
         SetThreadDescription(GetCurrentThread(), L"GS-GPU"); // for profilers
+        ps2x_cores::claim(ps2x_cores::Role::Renderer);
         WorkList work;
         for (;;)
         {
@@ -1442,6 +1473,9 @@ struct GSGpuBackend::Impl
             statUp.fetch_add(q - p, std::memory_order_relaxed);
             p = q;
         }
+        ++pageWrites;
+        for (const auto &[page, count] : op.runs)
+            std::fill_n(pageWritten.begin() + page, count, pageWrites);
         cpuDirty.reset();
         ops.push_back(std::move(op));
         clutOp = kNoClutOp;
@@ -1470,8 +1504,14 @@ struct GSGpuBackend::Impl
         op.args[3] = static_cast<uint32_t>(r.y1 + 1);
         ops.push_back(std::move(op));
         clutOp = kNoClutOp;
-        addRectPages(gpuDirty, rt->psm, rt->fbp * 32u, rt->fbw, static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0),
+        PageSet flushed;
+        addRectPages(flushed, rt->psm, rt->fbp * 32u, rt->fbw, static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0),
                      static_cast<uint32_t>(r.x1), static_cast<uint32_t>(r.y1));
+        gpuDirty |= flushed;
+        ++pageWrites;
+        for (uint32_t p = 0; p < kPages; ++p)
+            if (flushed.test(p))
+                pageWritten[p] = pageWrites;
         statRtFlush.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -2680,20 +2720,78 @@ struct GSGpuBackend::Impl
         const bool thirtyTwo = tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
         if (!sixteen && !thirtyTwo)
             return;
-        PageSet src;
-        if (tex0.csm == 0u)
-            addRectPages(src, tex0.cpsm, tex0.cbp, 1u, 0u, 0u, 15u, 15u);
-        else
-            addRectPages(src, tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u), texclut.cou * 16u, texclut.cov,
-                         texclut.cou * 16u + 255u, texclut.cov);
+        const uint32_t area = tex0.csm == 0u ? 0u : (texclut.cbw & 0xFFu) | ((texclut.cou & 0xFFu) << 8u) | (static_cast<uint32_t>(texclut.cov) << 16u);
+        const std::array<uint32_t, 6> key{tex0.cbp, tex0.cpsm, tex0.csm, tex0.csa, tex0.psm, area};
+        ClutLoad &load = clutLoads[(tex0.cbp ^ (tex0.csa << 5u) ^ (tex0.psm << 3u) ^ (tex0.cpsm << 7u) ^ (area >> 9u)) & 1023u];
+        if (load.id == 0u || load.key != key)
+        {
+            load.key = key;
+            load.id = 0u;
+            load.pages.reset();
+            if (tex0.csm == 0u)
+                addRectPages(load.pages, tex0.cpsm, tex0.cbp, 1u, 0u, 0u, 15u, 15u);
+            else
+                addRectPages(load.pages, tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u), texclut.cou * 16u, texclut.cov,
+                             texclut.cou * 16u + 255u, texclut.cov);
+            load.pageList.clear();
+            for (uint32_t p = 0; p < kPages; ++p)
+                if (load.pages.test(p))
+                    load.pageList.push_back(p);
+        }
         for (auto &rt : rts)
-            if (rt->dirty && (rt->pages & src).any())
+            if (rt->dirty && (rt->pages & load.pages).any())
                 recordFlush(rt.get());
         uploadCpuDirty();
-        if (clutSlotsThisKick + 2u >= kClutSlots)
+
+        // What the slot will hold.
+        uint64_t written = 0;
+        for (const uint32_t p : load.pageList)
+            written = std::max(written, pageWritten[p]);
+        if (load.id == 0u || written > load.stamp)
+        {
+            load.id = ++clutIds;
+            load.stamp = pageWrites;
+        }
+        ClutContent content = clutContents[clutSlot];
+        const bool four = isFourBit(tex0.psm);
+        const uint32_t firstBlock = tex0.csa & (sixteen ? 31u : 15u);
+        const uint32_t blocks = four ? 1u : (tex0.csm == 0u && !sixteen ? 16u - firstBlock : 16u); // CSM1, 32 bits: from CSA to the end
+        for (uint32_t n = 0; n < blocks; ++n)
+        {
+            const uint32_t block = (firstBlock + n) & (sixteen ? 31u : 15u);
+            content[block] = load.id;
+            if (!sixteen)
+                content[block + 16u] = load.id;
+        }
+        uint64_t hash = 0x9E3779B97F4A7C15ull;
+        for (const uint64_t id : content)
+            hash = (hash ^ id) * 0xFF51AFD7ED558CCDull, hash ^= hash >> 32u;
+        uint64_t &known = clutByHash[hash & 4095u];
+        const bool reuse = clutReuse != 0 && clutNewest - known < kClutReuseAge && clutContents[known % kClutSlots] == content;
+        if (reuse)
+        {
+            statClutReused.fetch_add(1, std::memory_order_relaxed);
+            clutOldest = std::min(clutOldest, known);
+            if (clutReuse == 1)
+            {
+                clutCurrent = known;
+                clutSlot = static_cast<uint32_t>(known % kClutSlots);
+                return;
+            }
+        }
+        const uint64_t reused = known;
+        if (clutSlotsThisKick + 2u >= kClutSlots || clutNewest + 2u >= clutOldest + kClutSlots)
             kick();
+        if (reuse)
+        {
+            clutOldest = std::min(clutOldest, reused);
+            clutChecks.push_back({static_cast<uint32_t>(reused % kClutSlots), static_cast<uint32_t>((clutNewest + 1u) % kClutSlots)});
+        }
         const uint32_t prev = clutSlot;
-        clutSlot = (clutSlot + 1u) % kClutSlots;
+        clutCurrent = ++clutNewest;
+        clutSlot = static_cast<uint32_t>(clutNewest % kClutSlots);
+        clutContents[clutSlot] = content;
+        known = clutNewest;
         ++clutSlotsThisKick;
         if (!mergeDraws || clutOp == kNoClutOp)
         {
@@ -2707,6 +2805,23 @@ struct GSGpuBackend::Impl
         cluts.push_back({clutSlot, prev, tex0.cbp, tex0.cpsm, tex0.csm, tex0.csa, tex0.psm,
                          (texclut.cbw & 0xFFu) | ((texclut.cou & 0xFFu) << 8u) | (static_cast<uint32_t>(texclut.cov) << 16u)});
         statClut.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // PS2X_GS_GPU_CLUT_REUSE=2: whether the slots that would have been taken hold what the loads made.
+    void compareClutSlots()
+    {
+        static std::vector<uint32_t> all(kClutSlots * 512u);
+        p_glMemoryBarrier(kGL_ALL_BARRIER_BITS);
+        p_glGetNamedBufferSubData(bufClut, 0, static_cast<GLsizeiptr>(all.size() * 4u), all.data());
+        for (const auto &[taken, loaded] : clutChecks)
+        {
+            if (std::memcmp(&all[taken * 512u], &all[loaded * 512u], 2048u) != 0 && ++clutDiffer <= 10u)
+                std::fprintf(stderr, "[gs-gpu] palette slots %u and %u differ\n", taken, loaded);
+            if (++clutChecked % 500'000u == 0u)
+                std::fprintf(stderr, "[gs-gpu] %llu palettes compared, %llu differ\n", static_cast<unsigned long long>(clutChecked),
+                             static_cast<unsigned long long>(clutDiffer));
+        }
+        clutChecks.clear();
     }
 
     // ---------------------------------------------------------------- transfers
@@ -3069,6 +3184,7 @@ struct GSGpuBackend::Impl
             // whichever batch came next: GTA SA's grass with a lamp's glow or a bush on it, after a pause of 1.5 ms.
             params.clear();
             batchValid = false;
+            clutOldest = clutCurrent;
             freeGraveyard();
             return;
         }
@@ -3185,6 +3301,9 @@ struct GSGpuBackend::Impl
         cluts.clear();
         clutOp = kNoClutOp;
         clutSlotsThisKick = 0;
+        clutOldest = clutCurrent;
+        if (!clutChecks.empty())
+            compareClutSlots();
         batchValid = false;
         freeGraveyard();
         glFlush();
@@ -3319,7 +3438,7 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
     if (s_stats)
     {
         static Stats s_last{};
-        static uint64_t s_lastFbFlush = 0, s_lastFbSkip = 0;
+        static uint64_t s_lastFbFlush = 0, s_lastFbSkip = 0, s_lastReused = 0;
         static auto s_lastTime = std::chrono::steady_clock::now();
         const auto now = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(now - s_lastTime).count();
@@ -3329,12 +3448,14 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
             auto rate = [secs](uint64_t a, uint64_t b) { return static_cast<double>(a - b) / secs; };
             std::fprintf(stderr,
                          "[gs-gpu] per s: prims=%.0f draws=%.0f kicks=%.0f rt_flush=%.0f rt_load=%.0f clut=%.0f pages_up=%.0f "
-                         "pages_down=%.0f unsupported_blend=%.0f feedback_flush=%.0f feedback_skip=%.0f\n",
+                         "pages_down=%.0f unsupported_blend=%.0f feedback_flush=%.0f feedback_skip=%.0f clut_reused=%.0f\n",
                          rate(cur.primitives, s_last.primitives), rate(cur.drawCalls, s_last.drawCalls), rate(cur.kicks, s_last.kicks),
                          rate(cur.rtFlushes, s_last.rtFlushes), rate(cur.rtLoads, s_last.rtLoads), rate(cur.clutLoads, s_last.clutLoads),
                          rate(cur.pagesUploaded, s_last.pagesUploaded), rate(cur.pagesDownloaded, s_last.pagesDownloaded),
                          rate(cur.unsupportedBlends, s_last.unsupportedBlends),
-                         rate(m_impl->statFeedbackFlush.load(), s_lastFbFlush), rate(m_impl->statFeedbackSkip.load(), s_lastFbSkip));
+                         rate(m_impl->statFeedbackFlush.load(), s_lastFbFlush), rate(m_impl->statFeedbackSkip.load(), s_lastFbSkip),
+                         rate(m_impl->statClutReused.load(), s_lastReused));
+            s_lastReused = m_impl->statClutReused.load();
             if (g_ps2xGsScale.load(std::memory_order_relaxed) > 1)
             {
                 static uint64_t s_lastDirect = 0, s_lastCopy = 0, s_lastScaled = 0, s_lastNative = 0;

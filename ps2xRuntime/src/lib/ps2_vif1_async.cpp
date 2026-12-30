@@ -1,4 +1,5 @@
 #include "ps2_vif1_async.h"
+#include "ps2_cores.h"
 #include "gs/ps2_gif_path3.h"
 #include "ThreadNaming.h"
 #include "runtime/ps2_memory.h"
@@ -510,6 +511,7 @@ namespace ps2vif1async
             void run()
             {
                 ThreadNaming::SetCurrentThreadName(m_name);
+                ps2x_cores::claim(m_gsStage ? ps2x_cores::Role::Gs : ps2x_cores::Role::Vu1);
                 t_onWorker = true;
                 t_stage1 = m_next ? this : nullptr;
                 std::unique_lock<std::mutex> lock(m_mutex);

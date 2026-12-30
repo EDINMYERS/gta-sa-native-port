@@ -15,6 +15,7 @@ add_library(ps2_gs_cache_backend_under_test STATIC
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_cpu_backend.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_frontend.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/ps2_gs_memory.cpp"
+    "${PS2_GS_RUNTIME_DIR}/src/lib/ps2_cores.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_gpu_backend.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/gs_test_stubs.cpp"
 )

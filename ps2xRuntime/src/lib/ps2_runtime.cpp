@@ -1,4 +1,5 @@
 #include "ps2_runtime.h"
+#include "ps2_cores.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
@@ -422,6 +423,20 @@ namespace
             std::fprintf(stderr, " %c%x=%llu", static_cast<char>(top[i].first >> 32u), static_cast<uint32_t>(top[i].first),
                          static_cast<unsigned long long>(top[i].second));
         std::fputc('\n', stderr);
+    }
+
+    // The functions called last, eight to a cache line. The table has a slot for every instruction of the game, so there each function
+    // has a line of its own and most calls (four million a second) waited for it. Written on the EE thread only, like the table.
+    struct CallSlot
+    {
+        uint32_t pc = 0u;   // 0: empty, no function lies there
+        int32_t offset = 0; // from callAnchor
+    };
+    void callAnchor() {}
+    CallSlot &callSlot(uint32_t pc)
+    {
+        alignas(64) static CallSlot s_slots[4096];
+        return s_slots[((pc >> 2u) ^ (pc >> 14u)) & 4095u];
     }
 
     void pushDispatchPc(uint32_t pc)
@@ -1528,6 +1543,7 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
     }
 
     g_ps2RecompiledFunctionTable[slot] = func;
+    callSlot(address) = {};
     return true;
 }
 
@@ -1940,8 +1956,18 @@ bool PS2Runtime::dispatchGuestCall(uint8_t *rdram, R5900Context *ctx, uint64_t t
     const uint32_t targetPc = static_cast<uint32_t>(targetAndReturnPc);
     const uint32_t returnPc = static_cast<uint32_t>(targetAndReturnPc >> 32);
     // A target below the table or between two instructions gives a slot far beyond its end.
-    const uint32_t tableSlot = std::rotr(targetPc - g_ps2RecompiledFunctionTableBase, 2);
-    RecompiledFunction targetFn = tableSlot < g_ps2RecompiledFunctionTableSlotCount ? g_ps2RecompiledFunctionTable[tableSlot] : nullptr;
+    CallSlot &known = callSlot(targetPc);
+    RecompiledFunction targetFn = nullptr;
+    if (known.pc == targetPc) [[likely]]
+        targetFn = reinterpret_cast<RecompiledFunction>(reinterpret_cast<uintptr_t>(&callAnchor) + known.offset);
+    else
+    {
+        const uint32_t tableSlot = std::rotr(targetPc - g_ps2RecompiledFunctionTableBase, 2);
+        targetFn = tableSlot < g_ps2RecompiledFunctionTableSlotCount ? g_ps2RecompiledFunctionTable[tableSlot] : nullptr;
+        const intptr_t offset = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(targetFn) - reinterpret_cast<uintptr_t>(&callAnchor));
+        if (targetFn != nullptr && offset == static_cast<int32_t>(offset))
+            known = {targetPc, static_cast<int32_t>(offset)};
+    }
     if (targetFn == nullptr || g_countLookups || !m_eeScheduler) [[unlikely]]
     {
         uint32_t instruction = 0u; // JAL or JALR, for the report of a missing function
@@ -2112,17 +2138,34 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
 
     EeProfileScope eeProfile(ps2x_eeprof::kVu0);
     const uint32_t nativeMode = ps2vu::vu0NativeMode();
+    const bool captured = ps2vu::capture::enabled() && ps2vu::capture::ofVu0();
+    if (nativeMode == 1u && !captured && ps2vu::runVu0InPlace(*ctx, vu0Code, PS2_VU0_CODE_SIZE, startPC, m_memory.getVU0CodeGeneration()))
+    {
+        static const int s_ahead = []() { const char *e = std::getenv("PS2X_VU0_AHEAD"); return e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 1; }();
+        if (startPC == 0x3A0u && s_ahead == 1)
+            ps2vu::runVu0Ahead(*ctx, rdram, *this, true);
+        else if (startPC == 0x3A0u && s_ahead == 2)
+            ps2vu::compareVu0Ahead(*ctx, rdram, *this);
+        return;
+    }
     static VU1State s_native; // one guest thread runs at a time
     bool native = false;
-    if (nativeMode != 0u && !(ps2vu::capture::enabled() && ps2vu::capture::ofVu0()))
+    if (nativeMode != 0u && !captured)
     {
         copyVu0ContextToState(ctx, s_native);
-        native = ps2vu::runVu0Native(s_native, vu0Code, PS2_VU0_CODE_SIZE, startPC);
+        native = ps2vu::runVu0Native(s_native, vu0Code, PS2_VU0_CODE_SIZE, startPC, nullptr, m_memory.getVU0CodeGeneration());
         if (native && nativeMode == 1u)
         {
             copyVu0StateToContext(s_native, ctx);
             return;
         }
+    }
+    static R5900Context s_inPlace;
+    bool inPlace = false;
+    if (nativeMode == 2u)
+    {
+        s_inPlace = *ctx;
+        inPlace = ps2vu::runVu0InPlace(s_inPlace, vu0Code, PS2_VU0_CODE_SIZE, startPC, m_memory.getVU0CodeGeneration());
     }
     m_vu0.reset();
     copyVu0ContextToState(ctx, m_vu0.state());
@@ -2133,6 +2176,8 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     if (native)
         ps2vu::compareVu0Runs(m_vu0.state(), s_native, startPC);
     copyVu0StateToContext(m_vu0.state(), ctx);
+    if (nativeMode == 2u)
+        ps2vu::compareVu0InPlace(*ctx, s_inPlace, inPlace);
 }
 
 void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
@@ -3203,6 +3248,7 @@ void PS2Runtime::run()
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        ps2x_cores::claim(ps2x_cores::Role::Game);
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);

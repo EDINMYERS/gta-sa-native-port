@@ -245,6 +245,8 @@ namespace ps2dma
                 break;
             }
 
+            // The next tag lies anywhere in RAM: on its way while this one is copied. (RAM is a power of two; any address in it will do.)
+            _mm_prefetch(reinterpret_cast<const char *>(ram + (s.tagAddr & (ramSize - 1u))), _MM_HINT_T0);
             const size_t bytes = qwc * 16u + (sendTagHalf ? 8u : 0u);
             uint8_t *to = out.room(bytes);
             if (sendTagHalf)

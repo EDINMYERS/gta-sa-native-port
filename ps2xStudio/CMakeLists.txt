@@ -8,31 +8,33 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(FetchContent)
 
+# Fixed versions: with branches a change of somebody else broke this build overnight.
+
 FetchContent_Declare(
     imgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG        docking
+    GIT_TAG        v1.92.7-docking # like ps2xRuntime
     GIT_SHALLOW    TRUE
 )
 
 FetchContent_Declare(
     imgui_colortextedit
     GIT_REPOSITORY https://github.com/BalazsJako/ImGuiColorTextEdit.git
-    GIT_TAG        master
-    GIT_SHALLOW    TRUE
+    GIT_TAG        ca2f9f1462e3b60e56351bc466acda448c5ea50d
+    GIT_SHALLOW    FALSE
 )
 
 FetchContent_Declare(
     imgui_club
     GIT_REPOSITORY https://github.com/ocornut/imgui_club.git
-    GIT_TAG        main
-    GIT_SHALLOW    TRUE
+    GIT_TAG        b083116866e05e0d4bccb2c7f28d94a76ee4965e
+    GIT_SHALLOW    FALSE
 )
 
 FetchContent_Declare(
     imgui_file_dialog
     GIT_REPOSITORY https://github.com/aiekick/ImGuiFileDialog.git
-    GIT_TAG        master
+    GIT_TAG        v0.6.7 # its master has another interface since the end of 2026
     GIT_SHALLOW    TRUE
 )
 
