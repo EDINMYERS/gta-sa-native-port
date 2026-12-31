@@ -231,6 +231,9 @@ You want to play without them? In the window: **Settings**, take the tick at **E
 | The picture stands still at the first start | Wait up to two minutes |
 | No sound | Plug in the headset or speakers. The game finds them within five seconds |
 | The mouse does not leave the game | F2 |
+| The controller does nothing, or moves the mouse of Windows | 1. Close Steam completely: right click its icon beside the clock, **Exit**. Steam can turn a controller into a mouse and keyboard. 2. Pull the cable out and put it in again. 3. Press a button |
+| The controller stops for a second or two, again and again | The cable or the USB socket is loose. Take another cable or another socket. The game takes the controller back by itself |
+| "The game is already running" | Go to the open game (Alt + Tab), or close it and wait ten seconds |
 
 ### No window appears
 
@@ -258,7 +261,7 @@ It protects your PC from unknown programs, so decide for yourself whether the ga
 
 1. On the page with the message press **Copy the text**.
 2. Press **Ask for help**. A page on github.com opens. Press **New issue** there. For this you need a (free) account: **Sign up** on the same page.
-3. Paste the text with Ctrl + V. Write which Windows and which graphics card you have.
+3. Choose **Something does not work** and answer its questions; paste the text with Ctrl + V. One problem in each report, please.
 4. Press **Log files** in the window. Drag the newest file into the text on the web page. For the installation that is `builder\setup-output.txt`.
    Look into it first: the names of folders on your PC are in it, and with them often your user name.
 
