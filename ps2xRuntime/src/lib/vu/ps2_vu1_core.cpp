@@ -1295,12 +1295,14 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeUpperUsage(uint32_t upper
 
     if (op <= 0x2Fu)
     {
-        addVfRead(usage, fs, dest);
+        // OPMSUB / OPMULA read vfs.yzx and vft.zxy: the lanes read are not the lanes written.
+        const uint8_t operandLanes = op == 0x2Eu ? static_cast<uint8_t>(dest | 0xEu) : dest;
+        addVfRead(usage, fs, operandLanes);
         addVfWrite(usage, fd, dest);
         if (op <= 0x1Bu)
             addVfRead(usage, ft, laneForComponent(op & 3u));
         else if (op >= 0x28u)
-            addVfRead(usage, ft, op == 0x2Eu ? 0xEu : dest);
+            addVfRead(usage, ft, operandLanes);
         if (op == 0x08u || op == 0x09u || op == 0x0Au || op == 0x0Bu ||
             op == 0x0Cu || op == 0x0Du || op == 0x0Eu || op == 0x0Fu ||
             op == 0x21u || op == 0x23u || op == 0x25u || op == 0x27u ||
@@ -1322,11 +1324,12 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeUpperUsage(uint32_t upper
             (special >= 0x2Cu && special <= 0x2Eu);
         if (writesAcc)
         {
-            addVfRead(usage, fs, dest);
+            const uint8_t operandLanes = special == 0x2Eu ? static_cast<uint8_t>(dest | 0xEu) : dest;
+            addVfRead(usage, fs, operandLanes);
             if (special <= 0x1Bu)
                 addVfRead(usage, ft, laneForComponent(special & 3u));
             else if ((special >= 0x28u && special <= 0x2Eu))
-                addVfRead(usage, ft, special == 0x2Eu ? 0xEu : dest);
+                addVfRead(usage, ft, operandLanes);
             usage.accWrite = dest;
             if ((special >= 0x08u && special <= 0x0Fu) ||
                 special == 0x21u || special == 0x23u || special == 0x25u ||

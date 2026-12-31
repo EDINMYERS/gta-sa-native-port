@@ -100,23 +100,30 @@ namespace
         return {};
     }
 
+    // One random number per statement: C++ leaves the order inside an expression open, and each compiler would test other programs.
     float randomFloat(std::mt19937 &rng)
     {
         const uint32_t pick = rng() % 16u;
         uint32_t bits;
+        const auto withSign = [&rng](uint32_t exponent)
+        {
+            const uint32_t sign = rng() & 0x80000000u;
+            return sign | exponent | (rng() & 0x7FFFFFu);
+        };
         switch (pick)
         {
         case 0: bits = 0u; break;
         case 1: bits = 0x80000000u; break;
         case 2: bits = rng() & 0x807FFFFFu; break;              // denormal
-        case 3: bits = (rng() & 0x80000000u) | 0x7F800000u | (rng() & 0x7FFFFFu); break; // inf/nan
-        case 4: bits = (rng() & 0x80000000u) | (0xF0u << 23) | (rng() & 0x7FFFFFu); break; // huge
-        case 5: bits = (rng() & 0x80000000u) | (0x05u << 23) | (rng() & 0x7FFFFFu); break; // tiny normal
+        case 3: bits = withSign(0x7F800000u); break; // inf/nan
+        case 4: bits = withSign(0xF0u << 23); break; // huge
+        case 5: bits = withSign(0x05u << 23); break; // tiny normal
         case 6: bits = rng(); break;                             // anything
         case 7: bits = rng() & 0x3FF; break;                     // small integer bits (ITOF)
         default:
         {
-            const float f = static_cast<float>(static_cast<int32_t>(rng() % 2001u) - 1000) / static_cast<float>(1 + rng() % 64u);
+            const float numerator = static_cast<float>(static_cast<int32_t>(rng() % 2001u) - 1000);
+            const float f = numerator / static_cast<float>(1 + rng() % 64u);
             std::memcpy(&bits, &f, 4);
             break;
         }
@@ -134,11 +141,15 @@ namespace
         if (pick == 0)
             return kUpperNop;
         if (pick <= 6)
-            return upper(static_cast<uint8_t>(rng() % 0x30u), dest, reg(), reg(), reg());
+        {
+            const uint8_t op = static_cast<uint8_t>(rng() % 0x30u), r1 = reg(), r2 = reg(), r3 = reg();
+            return upper(op, dest, r1, r2, r3);
+        }
         static constexpr uint8_t specials[] = {0x00, 0x05, 0x0A, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
                                                0x18, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24,
                                                0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2C, 0x2D, 0x2E, 0x2F, 0x30};
-        return upperSpecial(specials[rng() % sizeof(specials)], dest, reg(), reg());
+        const uint8_t op = specials[rng() % sizeof(specials)], r1 = reg(), r2 = reg();
+        return upperSpecial(op, dest, r1, r2);
     }
 
     uint32_t randomLower(std::mt19937 &rng, uint32_t pairIndex, uint32_t pairCount)
@@ -158,12 +169,14 @@ namespace
             const uint8_t op = s[rng() % sizeof(s)];
             const bool viOperands = op == 0x34 || op == 0x36 || op == 0x3D || op == 0x3E || op == 0x3F || op == 0x6C;
             const bool viTarget = op == 0x35 || op == 0x37 || op == 0x3C || op == 0x3E || op == 0x3F || op == 0x68 || op == 0x69;
-            return lowerSpecial(op, viOperands ? vi() : vf(), viTarget ? vi() : vf(), 0, dest);
+            const uint8_t r1 = viOperands ? vi() : vf(), r2 = viTarget ? vi() : vf();
+            return lowerSpecial(op, r1, r2, 0, dest);
         }
         if (pick < 36)
         {
             static constexpr uint8_t d[] = {0x30, 0x31, 0x32, 0x34, 0x35};
-            return (0x40u << 25) | (uint32_t(vi()) << 16) | (uint32_t(vi()) << 11) | (uint32_t(rng() % 16u) << 6) | d[rng() % 5u];
+            const uint32_t t = vi(), s = vi(), to = rng() % 16u;
+            return (0x40u << 25) | (t << 16) | (s << 11) | (to << 6) | d[rng() % 5u];
         }
         if (pick < 44)
         {
@@ -188,7 +201,8 @@ namespace
             off = -static_cast<int32_t>(rng() % 4u) - 1;
         if (static_cast<int32_t>(pairIndex) + 1 + off >= static_cast<int32_t>(pairCount))
             off = 0;
-        return (uint32_t(op) << 25) | (uint32_t(vi()) << 16) | (uint32_t(vi()) << 11) | (static_cast<uint32_t>(off) & 0x7FFu);
+        const uint32_t t = vi(), s = vi();
+        return (uint32_t(op) << 25) | (t << 16) | (s << 11) | (static_cast<uint32_t>(off) & 0x7FFu);
     }
 
     void runBoth(Machine &ref, Machine &fast, bool resume, uint32_t startPC, uint32_t maxCycles, GS &gs,
@@ -260,17 +274,42 @@ namespace
         s.vi[4] = 0xFF;
     }
 
+    // One OPMSUB / OPMULA right behind the ADD that writes a lane it reads: (3 + 2) * 7 with the new value, -100 * 7 with the old one.
+    // The product lands in lane `lane`, so vfs is read in the next lane and vft in the one after it.
+    float crossProductBehindWrite(ps2vu::Engine engine, bool toAcc, bool writeFs, uint32_t lane, uint8_t dest, uint64_t &cycles)
+    {
+        static constexpr uint32_t left[3] = {1u, 2u, 0u}, right[3] = {2u, 0u, 1u};
+        GS gs;
+        Machine m;
+        VU1State &s = m.vu.state();
+        for (int c = 0; c < 4; ++c)
+        {
+            s.vf[1][c] = 3.0f, s.vf[2][c] = 2.0f, s.acc[c] = 1000.0f;
+            s.vf[8][c] = writeFs ? -100.0f : 7.0f;
+            s.vf[9][c] = writeFs ? 7.0f : -100.0f;
+        }
+        const uint32_t p[4] = {upper(0x28, static_cast<uint8_t>(8u >> (writeFs ? left : right)[lane]), 2, 1, writeFs ? 8 : 9),
+                               toAcc ? upperSpecial(0x2E, dest, 9, 8) : upper(0x2E, dest, 9, 8, 10), kUpperNop | 0x40000000u, kUpperNop};
+        for (uint32_t i = 0; i < 4u; ++i)
+            std::memcpy(m.code.data() + i * 8u + 4u, &p[i], 4);
+        ps2vu::setEngineOverride(engine);
+        m.vu.execute(m.code.data(), PS2_VU1_CODE_SIZE, m.data.data(), PS2_VU1_DATA_SIZE, gs, nullptr, 0u, 0u, 0u, 1000u);
+        ps2vu::setEngineOverride(ps2vu::Engine::Default);
+        cycles = s.cycles;
+        return toAcc ? s.acc[lane] : s.vf[10][lane];
+    }
+
     // Random microprograms run on the reference and on `engine`, compared after every call. With
     // `rerun`, each program is also run again from the start (and cut and resumed again), so the
     // trace engine replays the blocks and links it compiled on the first run.
-    size_t fuzzPrograms(ps2vu::Engine engine, uint32_t seed, uint32_t kPrograms, bool rerun, const char *label)
+    size_t fuzzPrograms(ps2vu::Engine engine, uint32_t seed, uint32_t kPrograms, bool rerun, const char *label, size_t stopAfter = 5u)
     {
         GS gs;
         std::mt19937 rng(seed);
         Machine ref, fast;
         size_t failures = 0;
         uint64_t pairsRun = 0;
-        for (uint32_t prog = 0; prog < kPrograms && failures < 5u; ++prog)
+        for (uint32_t prog = 0; prog < kPrograms && failures < stopAfter; ++prog)
         {
             const uint32_t pairs = 16u + rng() % 48u;
             std::fill(ref.code.begin(), ref.code.end(), uint8_t(0));
@@ -332,9 +371,38 @@ namespace
             const uint32_t budgets[5] = {static_cast<uint32_t>(1u + rng() % 40u), static_cast<uint32_t>(1u + rng() % 200u), 4000u,
                                          rerun ? static_cast<uint32_t>(1u + rng() % 300u) : 0u, 4000u};
             const int calls = rerun ? 5 : 3;
+            // PS2X_VU1_FUZZ_SHOW=<n>: program n of every list and its registers after each call, for a difference another compiler found.
+            static const char *const s_show = std::getenv("PS2X_VU1_FUZZ_SHOW");
+            const bool show = s_show != nullptr && std::strtoul(s_show, nullptr, 10) == prog;
+            const auto registers = [&](const VU1State &s)
+            {
+                for (int r = 0; r < 33; ++r)
+                {
+                    uint32_t b[4];
+                    std::memcpy(b, r < 32 ? s.vf[r] : s.acc, 16);
+                    std::printf("  %s%02d %08x %08x %08x %08x\n", r < 32 ? "vf" : "acc", r, b[0], b[1], b[2], b[3]);
+                }
+                uint32_t q[2];
+                std::memcpy(q, &s.q, 4), std::memcpy(q + 1, &s.i, 4);
+                std::printf("  q %08x i %08x pc %u\n", q[0], q[1], s.pc);
+            };
+            if (show)
+            {
+                std::printf("[%s] program %u, budgets %u %u %u\n", label, prog, budgets[0], budgets[1], budgets[2]);
+                for (uint32_t i = 0; i < pairs; ++i)
+                {
+                    uint32_t lo, up;
+                    std::memcpy(&lo, ref.code.data() + i * 8u, 4);
+                    std::memcpy(&up, ref.code.data() + i * 8u + 4u, 4);
+                    std::printf("  %02u: %08x %08x\n", i, up, lo);
+                }
+                registers(init);
+            }
             for (int call = 0; call < calls; ++call)
             {
                 runBoth(ref, fast, call != 0 && call != 3, 0u, budgets[call], gs, engine);
+                if (show)
+                    std::printf(" after call %d\n", call), registers(ref.vu.state());
                 std::string d = diffState(ref.vu.state(), fast.vu.state());
                 if (d.empty() && ref.data != fast.data)
                     d = "VU data memory";
@@ -392,6 +460,48 @@ void register_ps2_vu1_fast_tests()
             size_t failures = fuzzPrograms(ps2vu::Engine::Aot, 0xA07u, 800u, false, "vu1aot");
             failures += fuzzPrograms(ps2vu::Engine::Aot, 0xA07Eu, 400u, true, "vu1aot-rerun");
             t.Equals(failures, size_t(0), "aot and reference engines must agree");
+        });
+
+        tc.Run("OPMSUB and OPMULA wait for the lanes they read, not for the lanes they write", [](TestCase &t)
+        {
+            static const char *const names[] = {"reference", "fast", "trace", "aot"};
+            const ps2vu::Engine engines[] = {ps2vu::Engine::Reference, ps2vu::Engine::Fast, ps2vu::Engine::Trace, ps2vu::Engine::Aot};
+            for (int e = 0; e < 4; ++e)
+                for (int k = 0; k < 12; ++k)
+                {
+                    const bool toAcc = k >= 6, writeFs = (k / 3) % 2 == 0;
+                    const uint32_t lane = static_cast<uint32_t>(k % 3);
+                    uint64_t all = 0, one = 0;
+                    const float vAll = crossProductBehindWrite(engines[e], toAcc, writeFs, lane, 0xE, all);
+                    const float vOne = crossProductBehindWrite(engines[e], toAcc, writeFs, lane, static_cast<uint8_t>(8u >> lane), one);
+                    const float want = toAcc ? 35.0f : 965.0f;
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf), "%s %s.%c, %s written before: %g in %llu cycles, .xyz %g in %llu cycles, expected %g", names[e],
+                                  toAcc ? "OPMULA" : "OPMSUB", "xyz"[lane], writeFs ? "vfs" : "vft", vOne, static_cast<unsigned long long>(one), vAll,
+                                  static_cast<unsigned long long>(all), want);
+                    t.IsTrue(vAll == want && vOne == want && one == all, buf);
+                }
+        });
+
+        // PS2X_VU1_FUZZ_SEEDS=<n>: every engine on seed 0xA07 and on n other seeds, all programs counted.
+        tc.Run("every engine on more seeds (only with PS2X_VU1_FUZZ_SEEDS)", [](TestCase &t)
+        {
+            const char *const text = std::getenv("PS2X_VU1_FUZZ_SEEDS");
+            if (text == nullptr)
+                return;
+            static const char *const names[] = {"seeds-fast", "seeds-trace", "seeds-aot"};
+            const ps2vu::Engine engines[] = {ps2vu::Engine::Fast, ps2vu::Engine::Trace, ps2vu::Engine::Aot};
+            const uint32_t extra = static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+            size_t failures = 0;
+            for (int e = 0; e < 3; ++e)
+                for (uint32_t k = 0; k <= extra; ++k)
+                {
+                    const uint32_t seed = k == 0u ? 0xA07u : 0xB000u + k * 0x101u;
+                    const size_t n = fuzzPrograms(engines[e], seed, 800u, k != 0u, names[e], 800u);
+                    std::printf("[%s] seed 0x%X: %zu of 800 programs differ\n", names[e], seed, n);
+                    failures += n;
+                }
+            t.Equals(failures, size_t(0), "every engine must agree with the reference on every seed");
         });
 
         tc.Run("per-pair cost report", [](TestCase &t)

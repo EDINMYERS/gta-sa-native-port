@@ -457,12 +457,15 @@ namespace
     }
 
     // Guest code that is busy until 10 ms after the handler ran, 300 ms at most. It lets the VBlank interrupt through after 30 ms.
+    uint32_t g_frameAheadCycles = 0u; // the guest code begins with so many cycles at once: it is ahead of the host clock
     void frameTimerSpin(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         static int64_t s_start = 0;
         if (g_frameSpins++ == 0u)
         {
             s_start = ps2x_framepace::hostNowNs();
+            if (g_frameAheadCycles != 0u)
+                runtime->eeScheduler().accountCycles(g_frameAheadCycles);
             if (g_frameTimerMasked)
             {
                 runtime->eeScheduler().setIrqCauseEnabled(false, 2u, false);
@@ -993,6 +996,33 @@ void register_ps2_runtime_interrupt_tests()
                 late = std::min<int64_t>(late, g_frameTimerRan - due);
             }
             t.IsTrue(late < 8'000'000, "it should run at its time, the best try was late by " + std::to_string(late / 1000) + " us");
+        });
+
+        tc.Run("a frame timer is not late when guest code is ahead of the host clock", [](TestCase &t)
+        {
+            // The cycles of a whole VBlank are used up at once, so the scheduler sleeps until the host clock is there (16.7 ms).
+            int64_t late = INT64_MAX;
+            for (int attempt = 0; attempt < 12 && late >= 8'000'000; ++attempt)
+            {
+                TestEnv env;
+                t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+                env.runtime.registerFunction(kFrameTimerPc, frameTimerHandler);
+                env.runtime.registerFunction(kFrameSpinPc, frameTimerSpin);
+                EeScheduler &scheduler = env.runtime.eeScheduler();
+                R5900Context mainContext{};
+                mainContext.pc = kFrameSpinPc;
+                resetFrameTimer();
+                scheduler.reset(env.rdram.data(), mainContext);
+                g_frameAheadCycles = 5'000'000u;
+                const int64_t due = ps2x_framepace::hostNowNs() + 5'000'000;
+                ps2x_framepace::armTimer(kFrameTimerPc, 0x102u, 0x66B870u, due);
+                scheduler.run();
+                g_frameAheadCycles = 0u;
+                t.Equals(g_frameTimerRuns, 1u, "the function should run once");
+                t.IsTrue(g_frameTimerRan >= due, "it should not run before its time");
+                late = std::min<int64_t>(late, g_frameTimerRan - due);
+            }
+            t.IsTrue(late < 8'000'000, "it should not wait for the VBlank, the best try was late by " + std::to_string(late / 1000) + " us");
         });
 
         tc.Run("a frame timer waits while the guest holds back the VBlank interrupt", [](TestCase &t)

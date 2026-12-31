@@ -257,12 +257,14 @@ namespace fastimpl
 
         if (op <= 0x2Fu)
         {
-            u.read(fs, dest);
+            // OPMSUB / OPMULA read vfs.yzx and vft.zxy: the lanes read are not the lanes written.
+            const uint8_t operandLanes = op == 0x2Eu ? static_cast<uint8_t>(dest | 0xEu) : dest;
+            u.read(fs, operandLanes);
             u.write(fd, dest);
             if (op <= 0x1Bu)
                 u.read(ft, laneBit(op & 3u));
             else if (op >= 0x28u)
-                u.read(ft, op == 0x2Eu ? 0xEu : dest);
+                u.read(ft, operandLanes);
             if ((op >= 0x08u && op <= 0x0Fu) || op == 0x21u || op == 0x23u || op == 0x25u || op == 0x27u ||
                 op == 0x29u || op == 0x2Du || op == 0x2Eu)
                 u.accRead = dest;
@@ -316,11 +318,12 @@ namespace fastimpl
                                    (s >= 0x20u && s <= 0x2Au) || (s >= 0x2Cu && s <= 0x2Eu);
             if (writesAcc)
             {
-                u.read(fs, dest);
+                const uint8_t operandLanes = s == 0x2Eu ? static_cast<uint8_t>(dest | 0xEu) : dest;
+                u.read(fs, operandLanes);
                 if (s <= 0x1Bu)
                     u.read(ft, laneBit(s & 3u));
                 else if (s >= 0x28u && s <= 0x2Eu)
-                    u.read(ft, s == 0x2Eu ? 0xEu : dest);
+                    u.read(ft, operandLanes);
                 u.accWrite = dest;
                 if ((s >= 0x08u && s <= 0x0Fu) || s == 0x21u || s == 0x23u || s == 0x25u || s == 0x27u ||
                     s == 0x29u || s == 0x2Du)

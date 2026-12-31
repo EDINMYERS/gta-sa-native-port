@@ -467,12 +467,14 @@ namespace
     bool g_cycleRateChanged = false;
 
     constexpr uint32_t kVBlankMask = 1u << 2u;
+    constexpr uint64_t kFrameTimerTurnCycles = 4096u; // 14 us
     // ps2x_framepace::armTimer. EE thread only.
     struct
     {
         bool armed = false;
         uint32_t pc = 0u, a0 = 0u, gp = 0u;
         int64_t hostNs = 0;
+        bool queued = false; // its function waits to be run: no sleep before that
         bool due() const noexcept { return armed && static_cast<int64_t>(ps2x_eeprof::nowNs()) >= hostNs; }
     } g_frameTimer;
     std::atomic<int> g_windowRate{0};
@@ -573,6 +575,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_rdram = rdram;
     ps2x_catchup::setGate(nullptr); // it was set for guest code that no longer runs
     g_frameTimer.armed = false;
+    g_frameTimer.queued = false;
     ps2x_framepace::setCycleRate(0u);
     g_heldChecks = 0u;
     m_readyQueues = {};
@@ -2508,6 +2511,7 @@ void EeScheduler::processPendingEvents()
             SET_GPR_U32(&invocation.context, 29, 0u);
             SET_GPR_U32(&invocation.context, 31, 0u);
             queueInvocation(std::move(invocation));
+            g_frameTimer.queued = true;
         }
     }
     processDueDeadlines();
@@ -2625,12 +2629,28 @@ void EeScheduler::processDueDeadlines()
             if (now < pacingDeadline)
             {
                 ps2x_eeprof::Scope paceScope(ps2x_eeprof::kPace);
-                m_eventCv.wait_until(lock, pacingDeadline, [this]()
-                                     { return !m_events.empty() ||
-                                              m_stopRequested.load(std::memory_order_acquire); });
-                if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
+                // ps2x_framepace: guest code that is ahead of the host clock sleeps here, and a finished picture may have to be
+                // shown before that sleep ends (waitForEvent does the same for an idle guest).
+                auto wakeTime = pacingDeadline;
+                if (g_frameTimer.armed && (m_enabledIntcMask & kVBlankMask) != 0u)
+                    wakeTime = std::min(wakeTime, std::chrono::steady_clock::time_point{std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                      std::chrono::nanoseconds(g_frameTimer.hostNs))});
+                // Its function waits for its turn or is running: no sleep until it has returned. What is due in guest cycles only would
+                // stop it at every check, so the next look comes a little later.
+                const GuestThread *running = currentThread();
+                g_frameTimer.queued = g_frameTimer.queued && (!m_pendingInvocations.empty() || (running != nullptr && !running->invocations.empty()));
+                if (g_frameTimer.queued)
                 {
                     updateNextDeadline();
+                    m_nextDeadlineCycle.store(m_eeCycle + kFrameTimerTurnCycles, std::memory_order_release);
+                    return;
+                }
+                m_eventCv.wait_until(lock, wakeTime, [this]()
+                                     { return !m_events.empty() ||
+                                              m_stopRequested.load(std::memory_order_acquire); });
+                if (wakeTime < pacingDeadline || !m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
+                {
+                    updateNextDeadline(); // still due: the next check comes back here
                     return;
                 }
             }
