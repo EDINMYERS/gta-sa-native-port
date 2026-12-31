@@ -395,6 +395,7 @@ namespace detail
             if (!t.stopped)
                 note(byPad("Out of fuel. Fuel can: HOLD D-pad up, press L1 (LB)", "Out of fuel. Fuel can: F7 here, or get out and press F9"), 6.0);
             t.stopped = true;
+            s_noGas = isMotorcycle(model);
             m[(v + 0x435u) & 0x01FFFFFFu] |= 2u;
             m[(v + 0x430u) & 0x01FFFFFFu] &= static_cast<uint8_t>(~0x10u);
         }
@@ -1162,6 +1163,7 @@ inline void frame(uint8_t *m, gta_sa_mods::detail::State &s, bool run, double pa
         x.signal = 0, x.beams = false;
     watchDoor(m, s, x);
     watchExplosions(m, x, run, now);
+    s_noGas = false; // burn() says it anew in every frame
     if (!run)
         return;
     if (!switches().fuel)

@@ -421,6 +421,7 @@ namespace detail
         return 0;
     }
     inline std::atomic<uint32_t> s_testPad{0}, s_padTaken{0};
+    inline bool s_noGas = false; // CJ rides a motorcycle with an empty tank (burn() in gta_sa_mods2.inc); game thread
     // The same extras without the PS button (an Xbox controller, a Steam Deck and a Legion Go have none a game can use): D-pad up or down held, then
     // one more button. Never Cross, Square or Triangle in a vehicle: gas, brake, get out. A short tap on the D-pad stays the game's. The game's thread finds
     // them (afterPads), the window's thread takes them.
@@ -2158,6 +2159,8 @@ inline void afterPads(uint8_t *m)
     }
     s_hidden &= held;
     hide |= s_hidden;
+    if (s_noGas)
+        hide |= 1u << 16; // Cross, the gas: a car with its engine off does not drive, a motorcycle does
     static uint32_t s_logged = 0;
     if (padTest() && (held & ~0xFu) != s_logged) // tests only: what was pressed, and what of it the game gets
     {
