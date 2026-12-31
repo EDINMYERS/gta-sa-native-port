@@ -4,7 +4,7 @@ All of them are written for this port. They were inspired by PC mods shown in vi
 and cannot run in this version. Most mods have a key, and two buttons on the controller: **hold D-pad up or down, then press the second one**.
 This needs no special button, so it should work with every controller (Xbox: Cross is A, Circle is B, Square is X, Triangle is Y, L1 is LB, R1 is RB). A short tap on the D-pad does what it always did.
 Hold it a little longer on foot and a small list shows the combinations. On a PS4 controller you can also hold the **PS button**: D-pad up phone, right vehicles,
-down sleep, left first person, Cross mod menu, Triangle look, L1 and R1 turn signals, Square high beams. The combinations are tested with a simulated controller only, not with a real one yet.
+down sleep, left first person, Cross mod menu, Triangle look, L1 and R1 turn signals, Square high beams. The mod menu, the phone and first person were opened with a real PS4 controller on Windows; the other combinations are tested with a simulated controller only.
 
 State: 30 December 2026.
 

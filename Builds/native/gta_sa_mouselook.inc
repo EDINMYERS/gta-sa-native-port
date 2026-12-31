@@ -263,6 +263,24 @@ namespace detail
         }
         s_movedCam = 0u;
     }
+    // First person on foot: the right stick, up and down. To the side it turns the game's own camera, which the view follows; that camera's height is
+    // not taken over (s_eyePitch), so the stick has to move the view itself, like the mouse in look().
+    inline void stickPitch(const uint8_t *m)
+    {
+        static long long s_last = 0;
+        static float s_push = 0.0f;
+        const long long now = nowMs();
+        const float seconds = now - s_last < kGapMs ? static_cast<float>(now - s_last) / 1000.0f : 0.0f;
+        s_last = now;
+        int16_t y = 0;
+        std::memcpy(&y, m + kPad0 + 6u, sizeof(y));
+        const bool controls = m[kPad0 + kPadDisabled] == 0 && m[kPad0 + kPadDisabled + 1u] == 0;
+        constexpr float kDead = 24.0f, kFull = 120.0f, kSpeed = 1.9f; // radians a second with the stick all the way
+        const float size = std::fmin((std::abs(static_cast<float>(y)) - kDead) / (kFull - kDead), 1.0f);
+        const float push = controls && !s_wheelOpen && size > 0.0f ? (y > 0 ? size : -size) * (0.35f + 0.65f * size) : 0.0f; // finer near the middle
+        s_push += (push - s_push) * std::fmin(seconds * 14.0f, 1.0f);
+        s_eyePitch = std::fmin(std::fmax(s_eyePitch + (m[kInvertLookY] != 0 ? -s_push : s_push) * kSpeed * seconds, -1.35f), 1.35f);
+    }
     inline void toTheEyes(uint8_t *m, uint32_t cam)
     {
         const uint32_t ped = rd32(m, kPlayerPed), matrix = validPtr(ped) ? rd32(m, ped + kMatrix) : 0u;
@@ -278,6 +296,7 @@ namespace detail
         const float eyes[3] = {x / length * ahead, y / length * ahead, kEyesUp - s_duck - 0.42f * s_swim - 0.55f * s_flat};
         // Shots go where the game's own camera looks, so while he aims the view keeps its direction.
         const float ownPitch = std::asin(std::fmin(std::fmax(rdf(m, cam + kFront + 8u), -1.0f), 1.0f));
+        stickPitch(m);
         if (s_aiming)
             s_eyePitch = ownPitch;
         s_fall = std::fmin(std::fmax(s_fall + (falls(m, ped) && !s_aiming ? 0.025f : -0.05f), 0.0f), 1.0f);

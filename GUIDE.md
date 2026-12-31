@@ -268,7 +268,7 @@ You did nothing wrong when you see one of these:
 
 - In a save made before 27 December a copy of CJ's weapons can hang in the air where you saved, and a mark of the mods can stay on the map. Load the save: both are gone, and your next save is without them.
 - We have started all missions, but not played most of them to their end. If one cannot be finished, please tell us which.
-- We have played with a PS4 controller, but not for hours yet. For the extras hold D-pad up or down, then press a second button ([the list](Documentation/controls-legend.md)). These combinations are tested with a simulated controller only.
+- We have played with a PS4 controller, but not for hours yet. For the extras hold D-pad up or down, then press a second button ([the list](Documentation/controls-legend.md)). The mod menu, the phone and first person were opened with a real PS4 controller on Windows; the other combinations are tested with a simulated controller only.
 - A house that you brought down with a rocket is gone without a ruin. Go about 500 m away and come back, and it stands again.
 
 **What nobody has tried yet.** We have one PC (Ryzen 7 3700X, 16 GB, Radeon RX 6900 XT, Windows 11). These should work, but we do not know it:

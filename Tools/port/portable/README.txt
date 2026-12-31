@@ -94,7 +94,7 @@ A PlayStation 4 controller works, also together with the keyboard. An Xbox contr
 tried one. The buttons are the ones of the PS2 version. PS4: Share is Select, Options is Start. There is no vibration on a
 PS4 controller.
 
-Mods with any controller (tested with a simulated controller only): hold D-pad up or down, then press a second button.
+Mods with any controller (mod menu, phone and first person tried with a real PS4 controller, the rest with a simulated one): hold D-pad up or down, then press a second button.
 A short tap on the D-pad stays the game's.
   D-pad up   + Cross (A)      mod menu, on foot
   D-pad up   + Triangle (Y)   phone, on foot

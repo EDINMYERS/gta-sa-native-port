@@ -85,7 +85,7 @@ Keyboard, mouse and controller work at the same time; you can switch at any mome
 | Look and snow (off at the start) | F8 | D-pad down + Triangle, on foot |
 | **Mod menu: every mod on or off**, on foot | Insert | D-pad up + Cross |
 
-The keys are tested. A short tap on the D-pad still does what the game made it for. Hold it a little longer on foot and the game lists the combinations. They need no special button, so an Xbox controller should do them, too. On a PS4 controller you can hold the PS button as well ([list](MODS.md)). The combinations are tested with a simulated controller only, not with a real one yet.
+The keys are tested. A short tap on the D-pad still does what the game made it for. Hold it a little longer on foot and the game lists the combinations. They need no special button, so an Xbox controller should do them, too. On a PS4 controller you can hold the PS button as well ([list](MODS.md)). The mod menu, the phone and first person were opened with a real PS4 controller on Windows; the other combinations are tested with a simulated controller only.
 The mod menu opens on foot, not during a mission.
 
 ## 5. Mods
