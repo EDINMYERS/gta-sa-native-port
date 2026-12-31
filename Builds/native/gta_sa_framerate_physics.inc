@@ -75,7 +75,7 @@ namespace detail
         kWalk = 1u << 0, kSwim = 1u << 1, kEngine = 1u << 2, kJump = 1u << 3, kBoat = 1u << 4, kSpin = 1u << 5, kDamper = 1u << 6,
         kStill = 1u << 7, kRoll = 1u << 8, kBurnout = 1u << 9, kReverse = 1u << 10, kAimWalk = 1u << 11, kSky = 1u << 12, kIdleCam = 1u << 13,
         kFly = 1u << 14, kLanding = 1u << 15, kHud = 1u << 16, kEngineSound = 1u << 17, kDoors = 1u << 18, kScripts = 1u << 19, kRotor = 1u << 20,
-        kStillOld = 1u << 21,
+        kStillOld = 1u << 21, kHorn = 1u << 22,
     };
     constexpr struct
     {
@@ -84,6 +84,7 @@ namespace detail
     } kFixes[] = {{"walk", kWalk}, {"swim", kSwim}, {"engine", kEngine}, {"jump", kJump}, {"boat", kBoat}, {"spin", kSpin}, {"damper", kDamper},
                   {"still", kStill}, {"roll", kRoll}, {"burnout", kBurnout}, {"reverse", kReverse}, {"aimwalk", kAimWalk}, {"sky", kSky}, {"idlecam", kIdleCam},
                   {"fly", kFly}, {"landing", kLanding}, {"hud", kHud}, {"enginesound", kEngineSound}, {"doors", kDoors}, {"scripts", kScripts}, {"rotor", kRotor},
+                  {"horn", kHorn},
                   {"stillold", kStill | kStillOld}};
     uint32_t s_fixes = ~static_cast<uint32_t>(kStillOld);
     bool fixOn(Fix fix) { return s_short && (s_fixes & fix) != 0u; }
@@ -187,6 +188,24 @@ namespace detail
                      moves ? "" : " at rest");
     }
 
+    // The horn of a driver who has to wait sounds for 45 frames (+0x51C; the control of a vehicle takes one off, or two), then pauses for 150 to 277
+    // calls of 0x157050 (+0x521), which is called each frame while he waits. All of it once per PS2 frame. The player's own horn is written anew
+    // each frame as 1 or 0: not touched.
+    void keepHorn(uint8_t *rdram, uint32_t vehicle, int32_t before)
+    {
+        const int32_t after = rd<int32_t>(rdram, vehicle + 0x51Cu);
+        if (fixOn(kHorn) && !s_ps2Frame && before > 2 && after < before && before - after <= 2)
+            wr<int32_t>(rdram, vehicle + 0x51Cu, before);
+    }
+    GuestFn s_waitingHorn = nullptr;
+    void waitingHornWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        if (fixOn(kHorn) && !s_ps2Frame)
+            finishCall(ctx, getRegU32(ctx, 31), 0u); // no caller uses a result
+        else
+            s_waitingHorn(rdram, ctx, rt);
+    }
+
     void vehicleControl(GuestFn original, bool bike, uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
     {
         const uint32_t vehicle = getRegU32(ctx, 4);
@@ -196,9 +215,11 @@ namespace detail
             return;
         }
         liftLeft(rdram, vehicle);
+        const int32_t horn = rd<int32_t>(rdram, vehicle + 0x51Cu);
         if (!fixOn(kStill))
         {
             original(rdram, ctx, rt);
+            keepHorn(rdram, vehicle, horn);
             traceLeft(rdram, vehicle, false);
             return;
         }
@@ -211,6 +232,7 @@ namespace detail
         if (runWhole(original, rdram, ctx, rt))
         {
             giveBack(rdram, vehicle);
+            keepHorn(rdram, vehicle, horn);
             // After 11 quiet frames in a row an empty car is held as it is: 11 PS2 frames.
             uint8_t &quiet = rdram[vehicle + kQuietFrames];
             if (!s_ps2Frame && quiet == quietBefore + 1u)
@@ -524,6 +546,14 @@ namespace detail
     {
         const uint32_t ra = getRegU32(ctx, 31);
         s_rand(rdram, ctx, rt);
+        // A driver with bit 7 of +0x435 sounds his horn when a random number and his seed (+0x20) differ by 173: one chance in 256 per PS2 frame.
+        if (ra == 0x1BC194u && ctx->pc == ra && fixOn(kHorn) && !s_ps2Frame)
+        {
+            const uint32_t vehicle = getRegU32(ctx, 16);
+            if (inRam(vehicle))
+                gta_sa_frontend::setReg32(ctx, 2, rd<uint16_t>(rdram, vehicle + 0x20u));
+            return;
+        }
         if ((ra != 0x2ECE24u && ra != 0x2ECF68u) || ctx->pc != ra)
             return;
         static std::array<uint32_t, 16> s_stars{};
@@ -870,7 +900,8 @@ namespace detail
             {0x002544B0u, &s_softContact, &softContactWrap}, {kFlashing[0], &s_flashing[0], &flashingWrap<0>}, {kFlashing[1], &s_flashing[1], &flashingWrap<1>},
             {kFlashing[2], &s_flashing[2], &flashingWrap<2>}, {kFlashing[3], &s_flashing[3], &flashingWrap<3>}, {kFlashing[4], &s_flashing[4], &flashingWrap<4>},
             {kFlashing[5], &s_flashing[5], &flashingWrap<5>}, {0x00570B20u, &s_engineSound[0], &engineSoundWrap<0>},
-            {0x00570E80u, &s_engineSound[1], &engineSoundWrap<1>}, {0x001F7830u, &s_collect, &collectWrap}, {0x001F8360u, &s_variable, &variableWrap}};
+            {0x00570E80u, &s_engineSound[1], &engineSoundWrap<1>}, {0x001F7830u, &s_collect, &collectWrap}, {0x001F8360u, &s_variable, &variableWrap},
+            {0x00157050u, &s_waitingHorn, &waitingHornWrap}};
         bool ok = true;
         for (const auto &h : hooks)
         {
