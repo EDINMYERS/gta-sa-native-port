@@ -1,5 +1,6 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_gpu_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <typeinfo>
 #include <vector>
 
 // The first-packets debug log costs an atomic increment per vertex, twice, and per register write, for the whole
@@ -112,6 +114,47 @@ namespace
     std::atomic<uint32_t> s_debugTexaWriteCount{0};
     std::atomic<uint32_t> s_debugCvFontUploadCount{0};
     std::atomic<uint32_t> s_debugLocalCopyCount{0};
+
+    // PS2X_GS_RUNS: 1 (default) primitives drawn with the same registers go to the GPU back end in one piece; 0 one by one,
+    // each with its own copy of the registers, as before; 2 as 1, and the back end compares what it gets with what the old
+    // way would have sent, in the same order ("[gs:runs]").
+    const int s_runMode = []() { const char *e = std::getenv("PS2X_GS_RUNS"); return e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 1; }();
+
+    // The primitives of the current call that the back end does not have yet. It is empty whenever GS::m_stateMutex is free
+    // (RunScope), so it belongs to the thread of the call.
+    struct PrimitiveRun
+    {
+        static constexpr uint32_t kMaxPrimitives = 128u;
+        GSPrimitiveBatch first;  // the registers all of them are drawn with
+        bool registersKnown = false; // none of them was written since
+        bool useful = false;
+        uint32_t primitives = 0u;
+        GSVertex vertices[kMaxPrimitives * 3u];
+    };
+    constinit thread_local PrimitiveRun t_run{};
+
+    void sendRun(GSRasterBackend *backend)
+    {
+        PrimitiveRun &run = t_run;
+        if (run.primitives == 0u)
+            return;
+        static_cast<GSGpuBackend *>(backend)->SubmitRun(run.first.state, run.vertices, run.first.vertexCount, run.primitives);
+        run.primitives = 0u;
+    }
+
+    // One call that processes GS data, with GS::m_stateMutex held.
+    struct RunScope
+    {
+        explicit RunScope(GSRasterBackend *target)
+            : backend(target)
+        {
+            t_run.registersKnown = false; // another thread may have had the last call
+        }
+        ~RunScope() { sendRun(backend); }
+        RunScope(const RunScope &) = delete;
+        RunScope &operator=(const RunScope &) = delete;
+        GSRasterBackend *backend;
+    };
 }
 
 // GS dump recorder in the PCSX2 (2.x) GS dump format, so a frame of the port can be replayed with
@@ -964,6 +1007,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         return;
 
     PS2_GS_DUMP_POLL();
+    const RunScope runScope(m_backend.get());
     s_gsDump.gifBuffer(data, sizeBytes);
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
@@ -1069,6 +1113,7 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         return false;
 
     PS2_GS_DUMP_POLL();
+    const RunScope runScope(m_backend.get());
     s_gsDump.gifBuffer(data, sizeBytes);
 
     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
@@ -1402,6 +1447,7 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     PS2_GS_DUMP_POLL();
+    const RunScope runScope(m_backend.get());
     s_gsDump.registerWrite(regAddr, value);
     writeRegisterUnlocked(regAddr, value);
 }
@@ -1409,6 +1455,23 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
     s_regShadow[regAddr] = value;
+    switch (regAddr)
+    {
+    case GS_REG_PRIM: // below
+    case GS_REG_RGBAQ:
+    case GS_REG_ST:
+    case GS_REG_UV:
+    case GS_REG_XYZF2:
+    case GS_REG_XYZ2:
+    case GS_REG_XYZF3:
+    case GS_REG_XYZ3:
+    case GS_REG_FOG:
+        break; // part of the vertices
+    default: // any other may be part of how they are drawn, or a command to the back end
+        sendRun(m_backend.get());
+        t_run.registersKnown = false;
+        break;
+    }
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||
@@ -1483,6 +1546,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     {
     case GS_REG_PRIM:
     {
+        const GSPrimReg before = m_prim;
         m_primRegister = decodePrimRegister(value);
         if (m_prmodecont)
         {
@@ -1494,6 +1558,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             // rendering attributes remain sourced from PRMODE.
             m_prim.type = m_primRegister.type;
         }
+        if (std::memcmp(&before, &m_prim, sizeof(before)) != 0)
+            t_run.registersKnown = false;
         m_vtxCount = 0;
         m_vtxIndex = 0;
         break;
@@ -1924,9 +1990,40 @@ void GS::vertexKick(bool drawing)
 
     if (drawing && m_backend)
     {
-        GSPrimitiveBatch batch = buildDrawBatch(needed);
-        updatePreferredDisplaySourceForDraw(batch);
-        m_backend->Submit(batch);
+        PrimitiveRun &run = t_run;
+        if (!run.registersKnown)
+        {
+            // Another kind of back end gets them one by one.
+            run.useful = s_runMode != 0 && typeid(*m_backend) == typeid(GSGpuBackend);
+            const GSPrimitiveBatch batch = buildDrawBatch(needed);
+            if (run.primitives != 0u && std::memcmp(&run.first.state, &batch.state, sizeof(GSDrawState)) != 0)
+                sendRun(m_backend.get());
+            if (run.primitives == 0u)
+                run.first = batch;
+            run.registersKnown = true;
+        }
+        if (run.useful)
+        {
+            if (s_runMode == 2)
+                static_cast<GSGpuBackend &>(*m_backend).ExpectPrimitive(buildDrawBatch(needed));
+            GSVertex *const to = run.vertices + size_t(run.primitives) * needed;
+            for (int i = 0; i < needed; ++i)
+                to[i] = m_vtxQueue[i];
+            if (m_prim.type == GS_PRIM_SPRITE || m_hasPreferredDisplaySource)
+            {
+                for (int i = 0; i < needed; ++i)
+                    run.first.vertices[static_cast<size_t>(i)] = m_vtxQueue[i];
+                updatePreferredDisplaySourceForDraw(run.first);
+            }
+            if (++run.primitives == PrimitiveRun::kMaxPrimitives)
+                sendRun(m_backend.get());
+        }
+        else
+        {
+            GSPrimitiveBatch batch = buildDrawBatch(needed);
+            updatePreferredDisplaySourceForDraw(batch);
+            m_backend->Submit(batch);
+        }
         recordDrawDebugEventUnlocked(needed);
     }
 
@@ -1959,6 +2056,7 @@ void GS::vertexKick(bool drawing)
 
 void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 {
+    sendRun(m_backend.get());
     if (m_backend)
         m_backend->UploadImage(data, sizeBytes);
 }

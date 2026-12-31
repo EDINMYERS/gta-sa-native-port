@@ -306,7 +306,9 @@ static void breakEeBatch(const PS2Memory *memory, bool ipu)
 }
 // Finished DMA channels waiting in any m_completedDmacCauses. Every hardware register write asks for them, nearly always in
 // vain: with 0 here that needs no lock and no new vector.
-static std::atomic<uint64_t> s_completedDmacWaiting{0u};
+namespace ps2dma { std::atomic<uint64_t> g_completedWaiting{0u}; } // read by scratchpad_direct.h of the game as well
+namespace { thread_local std::vector<uint32_t> t_spareCauses; } // its memory goes round: one channel after another finishes
+void ps2dma::giveBackCauses(std::vector<uint32_t> &&causes) { t_spareCauses = std::move(causes); }
 
 // PS2X_VU1_ASYNC_POLL_DEPTH > 0: the PATH3 mask as the last VIF1 FIFO write leaves it, for the GIF_STAT.M3P loop that
 // follows it (EE thread only). After a VIF1 DMA kick it is unknown again and M3P shows how far the worker has got, as
@@ -543,7 +545,7 @@ bool PS2Memory::initialize(size_t ramSize)
     m_vifWriteCount.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(m_completedDmacMutex);
-        s_completedDmacWaiting.fetch_sub(m_completedDmacCauses.size(), std::memory_order_relaxed);
+        ps2dma::g_completedWaiting.fetch_sub(m_completedDmacCauses.size(), std::memory_order_relaxed);
         m_completedDmacCauses.clear();
     }
     m_codeRegions.clear();
@@ -1852,7 +1854,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         {
                             // Nearly every chain is done in one go here; the rest of the loop takes the tags it leaves.
                             ps2dma::ChainState state{tagAddr, asr0, asr1, asp, lastTagUpper, madrAfter, tagsProcessed, false};
-                            ps2dma::walkPlain(m_rdram, PS2_RAM_SIZE, transferTagData, tieEnabled, kMaxChainTags, kMaxChainBytes, state, *feed);
+                            ps2dma::walkAhead(m_rdram, PS2_RAM_SIZE, transferTagData, tieEnabled, kMaxChainTags, kMaxChainBytes, state, *feed);
                             tagAddr = state.tagAddr;
                             asr0 = state.asr0;
                             asr1 = state.asr1;
@@ -2296,6 +2298,23 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
 {
     // libmpeg gathers motion-compensation reference blocks with a toSPR source chain, one ref tag per row.
     static constexpr uint32_t kSprToChannel = 0x1000D400u;
+    // Where DMA data lies, as in appendDmaSource; nullptr for an address it does not take.
+    const auto dmaSource = [this](uint32_t address, uint32_t bytes) -> const uint8_t *
+    {
+        const uint32_t eeAddress = ps2DmacAddressToEe(address);
+        const bool scratch = isScratchpad(eeAddress);
+        uint32_t offset = 0u;
+        try
+        {
+            offset = translateAddress(eeAddress);
+        }
+        catch (const std::exception &)
+        {
+            return nullptr;
+        }
+        const uint32_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+        return offset > limit || bytes > limit - offset ? nullptr : (scratch ? m_scratchpad : m_rdram) + offset;
+    };
     uint32_t tadr = m_ioRegisters[kSprToChannel + 0x30u];
     uint32_t madr = m_ioRegisters[kSprToChannel + 0x10u];
     uint32_t sadr = m_ioRegisters[kSprToChannel + 0x80u] & 0x3FF0u;
@@ -2305,11 +2324,13 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
 
     for (int tags = 0; tags < 65536; ++tags)
     {
-        std::vector<uint8_t> tagBytes;
-        if (!appendDmaSource(tadr, 16u, tagBytes))
+        alignas(16) uint8_t tagBytes[16];
+        const uint8_t *const tagAt = dmaSource(tadr, 16u);
+        if (tagAt == nullptr)
             break;
+        std::memcpy(tagBytes, tagAt, sizeof(tagBytes));
         uint64_t tag = 0;
-        std::memcpy(&tag, tagBytes.data(), sizeof(tag));
+        std::memcpy(&tag, tagBytes, sizeof(tag));
         const uint32_t tagQwc = static_cast<uint32_t>(tag & 0xFFFFu);
         const uint32_t id = static_cast<uint32_t>((tag >> 28u) & 0x7u);
         const uint32_t addr = static_cast<uint32_t>(tag >> 32u);
@@ -2358,16 +2379,23 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
         // with fromSPR destination chain, reusing those tags (with patched ids) as destination tags.
         if ((chcr & (1u << 6)) != 0u)
         {
-            std::memcpy(m_scratchpad + sadr, tagBytes.data(), 16u);
+            std::memcpy(m_scratchpad + sadr, tagBytes, 16u);
             sadr = (sadr + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
         }
 
-        std::vector<uint8_t> data;
-        if (tagQwc != 0u && !appendDmaSource(madr, tagQwc * 16u, data))
+        const uint32_t dataBytes = tagQwc * 16u;
+        const uint8_t *data = dataBytes != 0u ? dmaSource(madr, dataBytes) : m_rdram;
+        if (data == nullptr)
             break;
-        for (size_t offset = 0; offset < data.size(); offset += 16u)
+        std::vector<uint8_t> aside; // out of the scratchpad into the scratchpad: read completely before the first write
+        if (data >= m_scratchpad && data < m_scratchpad + PS2_SCRATCHPAD_SIZE)
         {
-            std::memcpy(m_scratchpad + sadr, data.data() + offset, 16u);
+            aside.assign(data, data + dataBytes);
+            data = aside.data();
+        }
+        for (uint32_t offset = 0; offset < dataBytes; offset += 16u)
+        {
+            std::memcpy(m_scratchpad + sadr, data + offset, 16u);
             sadr = (sadr + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
         }
         madr += tagQwc * 16u;
@@ -3009,18 +3037,23 @@ void PS2Memory::processPendingTransfers()
 void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
+    if (m_completedDmacCauses.capacity() == 0u)
+    {
+        m_completedDmacCauses.swap(t_spareCauses);
+        m_completedDmacCauses.clear();
+    }
     m_completedDmacCauses.push_back(cause);
-    s_completedDmacWaiting.fetch_add(1u, std::memory_order_release);
+    ps2dma::g_completedWaiting.fetch_add(1u, std::memory_order_release);
 }
 
 std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
 {
-    if (s_completedDmacWaiting.load(std::memory_order_acquire) == 0u)
+    if (ps2dma::g_completedWaiting.load(std::memory_order_acquire) == 0u)
         return {};
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     std::vector<uint32_t> causes;
     causes.swap(m_completedDmacCauses);
-    s_completedDmacWaiting.fetch_sub(causes.size(), std::memory_order_relaxed);
+    ps2dma::g_completedWaiting.fetch_sub(causes.size(), std::memory_order_relaxed);
     return causes;
 }
 

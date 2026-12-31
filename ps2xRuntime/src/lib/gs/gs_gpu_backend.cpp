@@ -837,6 +837,15 @@ struct GSGpuBackend::Impl
     Rect batchFrameTexRows, batchDepthTexRows; // rows of each target whose pages the texture shares (y only)
     uint32_t batchFrameBits = 0, batchDepthBits = 0; // the bits of a memory word this batch can change
     std::atomic<uint64_t> statFeedbackFlush{0}, statFeedbackSkip{0};
+    // Nanoseconds: the threads that draw wait for room in the queue or until all of it is done; the render thread has nothing to do,
+    // hands over what is recorded, waits for the card.
+    mutable std::atomic<uint64_t> waitRoomNs{0}, waitDoneNs{0}, idleNs{0}, kickNs{0}, fenceNs{0};
+    struct WaitTime
+    {
+        std::atomic<uint64_t> &sum;
+        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~WaitTime() { sum.fetch_add(static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed); }
+    };
     RenderTarget *batchDirect = nullptr; // scale > 1: the target the texture is sampled from directly
     bool batchAllowsDirect = true;       // see spriteKeepsSize
     Rect batchCopied, batchDrawn;        // batchDirect == batchFrame: what copyTex holds, what was drawn since
@@ -1159,7 +1168,10 @@ struct GSGpuBackend::Impl
                 std::unique_lock<std::mutex> lock(queueMutex);
                 // Briefly wait for more work before submitting what is recorded, so draws keep batching.
                 if (queue.empty() && !stop)
+                {
+                    const WaitTime timed{idleNs};
                     queueReady.wait_for(lock, std::chrono::microseconds(1500), [this]() { return stop || !queue.empty(); });
+                }
                 if (queue.empty())
                 {
                     lock.unlock();
@@ -1172,7 +1184,11 @@ struct GSGpuBackend::Impl
                     lock.lock();
                 }
                 // While a frame is being read back: look for its fence soon.
-                queueReady.wait_for(lock, std::chrono::milliseconds(shownPending != 0u ? 1 : 50), [this]() { return stop || !queue.empty(); });
+                if (queue.empty())
+                {
+                    const WaitTime timed{idleNs};
+                    queueReady.wait_for(lock, std::chrono::milliseconds(shownPending != 0u ? 1 : 50), [this]() { return stop || !queue.empty(); });
+                }
                 if (queue.empty())
                 {
                     if (stop)
@@ -1292,7 +1308,10 @@ struct GSGpuBackend::Impl
     void beforeQueueing(std::unique_lock<std::mutex> &lock)
     {
         if (queueFull())
+        {
+            const WaitTime timed{waitRoomNs};
             queueProgress.wait(lock, [this]() { return !queueFull(); });
+        }
         if (!displayRegs)
             return;
         const uint64_t tick = displayRegs->vsyncTick.load(std::memory_order_acquire);
@@ -1317,6 +1336,8 @@ struct GSGpuBackend::Impl
     {
         {
             std::unique_lock<std::mutex> lock(queueMutex);
+            if (runCheck.on)
+                runCheck.command(static_cast<uint32_t>(command.kind));
             beforeQueueing(lock);
             queue.commands.push_back(std::move(command));
             ++submitted;
@@ -1358,10 +1379,154 @@ struct GSGpuBackend::Impl
             queueReady.notify_one();
     }
 
+    void enqueueRun(const GSDrawState &state, const GSVertex *vertices, uint32_t count, uint32_t primitives)
+    {
+        if (count == 0u || count > 3u || primitives == 0u)
+            return;
+        bool wake = false;
+        {
+            std::unique_lock<std::mutex> lock(queueMutex);
+            beforeQueueing(lock);
+            if (runCheck.on)
+                runCheck.run(state, vertices, count, primitives);
+            if (!queue.empty() && queue.commands.back().kind == Command::Kind::Submit && queue.commands.back().vertexCount == count &&
+                std::memcmp(&queue.states.back(), &state, sizeof(GSDrawState)) == 0)
+            {
+                queue.commands.back().primCount += primitives;
+            }
+            else
+            {
+                wake = queue.empty();
+                Command command;
+                command.kind = Command::Kind::Submit;
+                command.vertexCount = static_cast<uint8_t>(count);
+                command.state = static_cast<uint32_t>(queue.states.size());
+                command.firstVertex = static_cast<uint32_t>(queue.vertices.size());
+                command.primCount = primitives;
+                queue.states.push_back(state);
+                queue.commands.push_back(std::move(command));
+                ++submitted;
+            }
+            queue.vertices.insert(queue.vertices.end(), vertices, vertices + size_t(primitives) * count);
+        }
+        if (wake)
+            queueReady.notify_one();
+    }
+
+    // PS2X_GS_RUNS=2 (see gs_frontend.cpp): every primitive of a run against the one the old way would have sent at that point: each
+    // field of the registers and of the vertices, by name. At every other command of the drawing thread none may be missing. With queueMutex held.
+    struct RunCheck
+    {
+        static constexpr size_t kFields = 58u;
+        static constexpr const char *kNames[kFields] = {
+            "frame.fbp", "frame.fbw", "frame.psm", "frame.fbmsk", "scissor.x0", "scissor.x1", "scissor.y0", "scissor.y1", "tex0.tbp0", "tex0.tbw", "tex0.psm", "tex0.tw",
+            "tex0.th", "tex0.tcc", "tex0.tfx", "tex0.cbp", "tex0.cpsm", "tex0.csm", "tex0.csa", "tex0.cld", "xyoffset.ofx", "xyoffset.ofy", "zbuf.zbp", "zbuf.psm",
+            "zbuf.zmask", "tex1", "miptbp1", "miptbp2", "clamp", "alpha", "test", "fba", "prim.type", "prim.iip", "prim.tme", "prim.fge", "prim.abe", "prim.aa1", "prim.fst",
+            "prim.ctxt", "prim.fix", "texa.ta0", "texa.aem", "texa.ta1", "texclut.cbw", "texclut.cou", "texclut.cov", "pabe", "scanmsk", "dimx", "dthe", "colclamp", "fogR", "fogG",
+            "fogB", "textureWidth", "textureHeight", "linearFilter"};
+        const bool on = []() { const char *e = std::getenv("PS2X_GS_RUNS"); return e && e[0] == '2'; }();
+        std::vector<GSPrimitiveBatch> waiting; // of the old way, not sent by the new one yet
+        std::thread::id owner;                 // the thread that draws; what others queue may fall between two pieces, as it fell between two primitives before
+        uint64_t primitives = 0u, runs = 0u, commands = 0u, differ = 0u, padding = 0u, reported = 0u;
+        std::bitset<sizeof(GSDrawState)> paddingBytes; // that differed while every field was equal
+
+        static std::array<uint64_t, kFields> fields(const GSDrawState &s)
+        {
+            static_assert(sizeof(GSContext) == 112u && sizeof(GSDrawState) == 184u, "a new field has to be compared here too");
+            const GSContext &c = s.context;
+            return {c.frame.fbp, c.frame.fbw, c.frame.psm, c.frame.fbmsk, c.scissor.x0, c.scissor.x1, c.scissor.y0, c.scissor.y1, c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, c.tex0.tw,
+                    c.tex0.th, c.tex0.tcc, c.tex0.tfx, c.tex0.cbp, c.tex0.cpsm, c.tex0.csm, c.tex0.csa, c.tex0.cld, c.xyoffset.ofx, c.xyoffset.ofy, c.zbuf.zbp, c.zbuf.psm,
+                    c.zbuf.zmask, c.tex1, c.miptbp1, c.miptbp2, c.clamp, c.alpha, c.test, c.fba, s.prim.type, s.prim.iip, s.prim.tme, s.prim.fge, s.prim.abe, s.prim.aa1, s.prim.fst,
+                    s.prim.ctxt, s.prim.fix, s.texa.ta0, s.texa.aem, s.texa.ta1, s.texclut.cbw, s.texclut.cou, s.texclut.cov, s.pabe, s.scanmsk, s.dimx, s.dthe, s.colclamp, s.fogR, s.fogG,
+                    s.fogB, s.textureWidth, s.textureHeight, s.linearFilter};
+        }
+        void different(const char *what, uint32_t vertex, uint64_t before, uint64_t now)
+        {
+            if (++differ <= 20u)
+                std::fprintf(stderr, "[gs:runs] differs: primitive %llu of run %llu after command %llu, %s (vertex %u): old way 0x%llx, new way 0x%llx\n", static_cast<unsigned long long>(primitives),
+                             static_cast<unsigned long long>(runs), static_cast<unsigned long long>(commands), what, vertex, static_cast<unsigned long long>(before), static_cast<unsigned long long>(now));
+        }
+        // The first field that differs, if one does.
+        void compare(const GSPrimitiveBatch &old, const GSDrawState &state, const GSVertex *vertices, uint32_t count)
+        {
+            ++primitives;
+            if (old.vertexCount != count)
+                return different("vertex count", 0u, old.vertexCount, count);
+            for (uint32_t v = 0; v < count; ++v)
+            {
+                static_assert(offsetof(GSVertex, fog) == 36u, "no padding before the last field");
+                const GSVertex &a = old.vertices[v], &b = vertices[v];
+                if (std::memcmp(&a, &b, offsetof(GSVertex, fog) + 1u) == 0)
+                    continue;
+                static constexpr struct { const char *name; uint8_t at, bytes; } kParts[] = {{"x", 0u, 4u}, {"y", 4u, 4u}, {"z", 8u, 8u}, {"rgba", 16u, 4u}, {"q", 20u, 4u}, {"s", 24u, 4u}, {"t", 28u, 4u}, {"uv", 32u, 4u}, {"fog", 36u, 1u}};
+                for (const auto &part : kParts)
+                {
+                    uint64_t before = 0u, now = 0u;
+                    std::memcpy(&before, reinterpret_cast<const uint8_t *>(&a) + part.at, part.bytes);
+                    std::memcpy(&now, reinterpret_cast<const uint8_t *>(&b) + part.at, part.bytes);
+                    if (before != now)
+                        return different(part.name, v, before, now);
+                }
+            }
+            if (std::memcmp(&old.state, &state, sizeof(state)) == 0)
+                return;
+            const auto before = fields(old.state), now = fields(state);
+            for (size_t i = 0; i < kFields; ++i)
+                if (before[i] != now[i])
+                    return different(kNames[i], 0u, before[i], now[i]);
+            ++padding;
+            const uint8_t *a = reinterpret_cast<const uint8_t *>(&old.state), *b = reinterpret_cast<const uint8_t *>(&state);
+            for (size_t i = 0; i < sizeof(state); ++i)
+                if (a[i] != b[i])
+                    paddingBytes.set(i);
+        }
+        void run(const GSDrawState &state, const GSVertex *vertices, uint32_t count, uint32_t sent)
+        {
+            ++runs;
+            for (uint32_t i = 0; i < sent; ++i)
+                if (i < waiting.size())
+                    compare(waiting[i], state, vertices + size_t(i) * count, count);
+                else
+                    different("a primitive the old way does not have", 0u, 0u, 1u);
+            waiting.erase(waiting.begin(), waiting.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(sent, waiting.size())));
+        }
+        void command(uint32_t kind)
+        {
+            if (std::this_thread::get_id() != owner)
+                return;
+            ++commands;
+            if (!waiting.empty())
+                different("primitives not sent before a command of kind", kind, waiting.size(), 0u);
+            waiting.clear();
+            if (primitives >= reported + 5'000'000u)
+            {
+                reported = primitives;
+                report();
+            }
+        }
+        void report() const
+        {
+            std::string bytes;
+            for (size_t i = 0; i < sizeof(GSDrawState); ++i)
+                if (paddingBytes[i])
+                    bytes += " " + std::to_string(i);
+            std::fprintf(stderr, "[gs:runs] %llu primitives in %llu runs, compared at %llu commands, %llu differ, %zu left; every field equal but not the bytes between them: %llu (bytes%s)\n",
+                         static_cast<unsigned long long>(primitives), static_cast<unsigned long long>(runs), static_cast<unsigned long long>(commands), static_cast<unsigned long long>(differ), waiting.size(),
+                         static_cast<unsigned long long>(padding), bytes.c_str());
+        }
+        ~RunCheck()
+        {
+            if (on)
+                report();
+        }
+    };
+    RunCheck runCheck;
+
     void waitQueue() const
     {
         std::unique_lock<std::mutex> lock(queueMutex);
         const uint64_t target = submitted;
+        const WaitTime timed{waitDoneNs};
         queueProgress.wait(lock, [this, target]() { return completed >= target; });
     }
 
@@ -2970,7 +3135,10 @@ struct GSGpuBackend::Impl
                     if (f.fence && (!oldest || f.seq < oldest->seq))
                         oldest = &f;
                 if (oldest)
-                    p_glClientWaitSync(oldest->fence, kGL_SYNC_FLUSH_COMMANDS_BIT, 200000000ull);
+                    {
+                        const WaitTime timed{fenceNs};
+                        p_glClientWaitSync(oldest->fence, kGL_SYNC_FLUSH_COMMANDS_BIT, 200000000ull);
+                    }
                 pollShown();
             }
         }
@@ -3189,6 +3357,7 @@ struct GSGpuBackend::Impl
             return;
         }
         statKicks.fetch_add(1, std::memory_order_relaxed);
+        const WaitTime timed{kickNs};
         if (!verts.empty())
         {
             const size_t bytes = verts.size() * sizeof(GpuVertex);
@@ -3377,6 +3546,18 @@ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
     m_impl->enqueuePrimitive(batch);
 }
 
+void GSGpuBackend::SubmitRun(const GSDrawState &state, const GSVertex *vertices, uint32_t vertexCount, uint32_t primitives)
+{
+    m_impl->enqueueRun(state, vertices, vertexCount, primitives);
+}
+
+void GSGpuBackend::ExpectPrimitive(const GSPrimitiveBatch &batch)
+{
+    std::lock_guard<std::mutex> lock(m_impl->queueMutex);
+    m_impl->runCheck.owner = std::this_thread::get_id();
+    m_impl->runCheck.waiting.push_back(batch);
+}
+
 void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
     Impl::Command command;
@@ -3456,6 +3637,11 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
                          rate(m_impl->statFeedbackFlush.load(), s_lastFbFlush), rate(m_impl->statFeedbackSkip.load(), s_lastFbSkip),
                          rate(m_impl->statClutReused.load(), s_lastReused));
             s_lastReused = m_impl->statClutReused.load();
+            static uint64_t s_waits[5] = {};
+            const uint64_t waits[5] = {m_impl->waitRoomNs.load(), m_impl->waitDoneNs.load(), m_impl->idleNs.load(), m_impl->kickNs.load(), m_impl->fenceNs.load()};
+            std::fprintf(stderr, "[gs-gpu waits] ms per s: drawing side for room %.0f, for the end %.0f; render thread idle %.0f, handing over %.0f, for the card %.0f\n", rate(waits[0], s_waits[0]) / 1e6,
+                         rate(waits[1], s_waits[1]) / 1e6, rate(waits[2], s_waits[2]) / 1e6, rate(waits[3], s_waits[3]) / 1e6, rate(waits[4], s_waits[4]) / 1e6);
+            std::copy(waits, waits + 5, s_waits);
             if (g_ps2xGsScale.load(std::memory_order_relaxed) > 1)
             {
                 static uint64_t s_lastDirect = 0, s_lastCopy = 0, s_lastScaled = 0, s_lastNative = 0;
@@ -3641,6 +3827,8 @@ void GSGpuBackend::WaitIdle() {}
 void GSGpuBackend::Initialize(uint8_t *, uint32_t) {}
 void GSGpuBackend::Reset() {}
 void GSGpuBackend::Submit(const GSPrimitiveBatch &) {}
+void GSGpuBackend::SubmitRun(const GSDrawState &, const GSVertex *, uint32_t, uint32_t) {}
+void GSGpuBackend::ExpectPrimitive(const GSPrimitiveBatch &) {}
 void GSGpuBackend::LoadClut(const GSTex0Reg &, const GSTexClutReg &) {}
 void GSGpuBackend::BeginTransfer(const GSTransferCommand &) {}
 void GSGpuBackend::UploadImage(const uint8_t *, uint32_t) {}

@@ -5,11 +5,15 @@
 // ChainFeed it reads the buffer while the EE thread still fills it. The bytes are the same and in the same order, and the walk
 // is complete before the game goes on, so nothing the game does next can change them.
 // PS2X_DMA_FEED=0: the chain is gathered completely first, as before.
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <emmintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -17,6 +21,21 @@
 
 namespace ps2dma
 {
+    // Fetches the cache line for writing: takes it from the core that has it, before the copy gets there.
+    inline void prefetchForWrite(const uint8_t *at)
+    {
+#if defined(_MSC_VER)
+        _m_prefetchw(at);
+#else
+        __builtin_prefetch(at, 1);
+#endif
+    }
+
+    // Finished DMA channels the game has not been told of yet; 0 nearly always. (ps2_memory.cpp)
+    extern std::atomic<uint64_t> g_completedWaiting;
+    // The list PS2Memory::consumeCompletedDmacCauses gave, when it is done with: the next one uses its memory again. (EE thread)
+    void giveBackCauses(std::vector<uint32_t> &&causes);
+
     // One chain on its way from the EE thread (append, finish) to the worker (waitFor).
     class ChainFeed
     {
@@ -265,6 +284,126 @@ namespace ps2dma
                 s.ended = true;
                 return;
             }
+        }
+    }
+
+    // The same walk with the copies some tags behind the reading: the data of a tag is asked for as soon as the tag is read and has
+    // come from memory by the time it is copied. (A frame of 14 MB lies all over the 32 MB; waiting for each piece in turn took
+    // half of the time of the walk.) Tags are only read, so reading them early changes nothing.
+    template <bool kTarget = true>
+    inline void walkAhead(const uint8_t *ram, uint32_t ramSize, bool sendTagHalf, bool tieEnabled, int maxTags, size_t maxBytes,
+                          ChainState &s, ChainFeed &out)
+    {
+        struct Piece
+        {
+            uint32_t tag, data, qwc;
+        };
+        constexpr uint32_t kPieces = 32u, kAheadBytes = 6144u; // together well inside the 32 KB of the first cache
+        Piece pieces[kPieces];
+        uint32_t read = 0u, copied = 0u; // pieces
+        size_t ahead = 0u;               // bytes read and not copied
+        const uint32_t tagHalf = sendTagHalf ? 8u : 0u;
+        for (bool more = true;;)
+        {
+            const uint8_t *const target = kTarget ? out.room(0u) : nullptr;
+            while (more && read - copied < kPieces && ahead < kAheadBytes)
+            {
+                more = false; // unless this tag is a plain one with others behind it
+                uint32_t tagOffset;
+                if (s.tags >= maxTags || out.size() + ahead >= maxBytes || !plainOffset(s.tagAddr, ramSize, tagOffset) ||
+                    tagOffset > ramSize - 16u)
+                    break;
+                uint64_t tag;
+                std::memcpy(&tag, ram + tagOffset, sizeof(tag));
+                const uint32_t qwc = static_cast<uint32_t>(tag & 0xFFFFu), id = static_cast<uint32_t>(tag >> 28u) & 7u;
+                const uint32_t raw = static_cast<uint32_t>(tag >> 32u);
+                if ((raw >> 31u) != 0u || id == 4u) // an address with the SPR bit, or REFS
+                    break;
+                const uint32_t behind = s.tagAddr + 16u;
+                const uint32_t data = id == 0u || id == 3u ? raw : behind;
+                uint32_t dataOffset = 0u;
+                if (qwc != 0u && (!plainOffset(data, ramSize, dataOffset) || ramSize - dataOffset < qwc * 16u))
+                    break;
+
+                bool end = false;
+                if (id == 3u) // REF, most of them
+                    s.tagAddr = behind;
+                else if (id == 1u) // CNT
+                    s.tagAddr = behind + qwc * 16u;
+                else if (id == 2u) // NEXT
+                    s.tagAddr = raw;
+                else if (id == 5u) // CALL
+                {
+                    if (s.asp == 0u)
+                    {
+                        s.asr0 = behind + qwc * 16u;
+                        s.asp = 1u;
+                    }
+                    else if (s.asp == 1u)
+                    {
+                        s.asr1 = behind + qwc * 16u;
+                        s.asp = 2u;
+                    }
+                    s.tagAddr = raw;
+                }
+                else if (id == 6u && s.asp == 2u) // RET
+                {
+                    s.tagAddr = s.asr1;
+                    s.asp = 1u;
+                }
+                else if (id == 6u && s.asp == 1u)
+                {
+                    s.tagAddr = s.asr0;
+                    s.asp = 0u;
+                }
+                else // REFE, END, RET without a CALL
+                {
+                    if (id == 0u)
+                        s.tagAddr = behind;
+                    end = true;
+                }
+
+                // The next tag, and the first lines of the data; the processor fetches the rest of a long piece by itself.
+                // (RAM is a power of two; any address in it will do.)
+                _mm_prefetch(reinterpret_cast<const char *>(ram + (s.tagAddr & (ramSize - 1u))), _MM_HINT_T0);
+                const uint8_t *const from = ram + dataOffset;
+                const uint32_t lines = std::min((qwc * 16u + (dataOffset & 63u) + 63u) / 64u, 16u);
+                for (uint32_t line = 0u; line < lines; ++line)
+                    _mm_prefetch(reinterpret_cast<const char *>(from + line * 64u), _MM_HINT_T0);
+
+                if constexpr (kTarget)
+                {
+                    // The lines it will be written to: the worker read them last time and has them.
+                    const uint8_t *const to = target + ahead;
+                    for (uint32_t at = 0u; at < qwc * 16u + tagHalf; at += 64u)
+                        prefetchForWrite(to + at);
+                }
+                pieces[read % kPieces] = {tagOffset, dataOffset, qwc};
+                ++read;
+                ahead += qwc * 16u + tagHalf;
+                ++s.tags;
+                s.lastTagUpper = static_cast<uint32_t>(tag >> 16u) & 0xFFFFu;
+                s.madrAfter = data + qwc * 16u;
+                if (end || (tieEnabled && ((tag >> 31u) & 1u) != 0u))
+                    s.ended = true;
+                else
+                    more = true;
+            }
+            if (copied == read)
+                return;
+
+            const Piece &piece = pieces[copied % kPieces];
+            const size_t bytes = piece.qwc * 16u + tagHalf;
+            uint8_t *to = out.room(bytes);
+            if (sendTagHalf)
+            {
+                std::memcpy(to, ram + piece.tag + 8u, 8u);
+                to += 8;
+            }
+            copyQuadwords(to, ram + piece.data, piece.qwc);
+            out.advance(bytes);
+            ahead -= bytes;
+            ++copied;
         }
     }
 }

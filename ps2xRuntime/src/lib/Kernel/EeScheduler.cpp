@@ -1038,9 +1038,15 @@ uint32_t EeScheduler::cyclesUntilNextWork() const noexcept
     uint64_t left = std::min({kIopBatchEeCycles - m_iopPendingEeCycles, m_sliceEndCycle - m_eeCycle, ps2x_eetime::quietCycles()});
     if (const uint64_t deadline = m_nextDeadlineCycle.load(std::memory_order_acquire); deadline != 0u)
         left = std::min(left, deadline > m_eeCycle ? deadline - m_eeCycle : 0u);
-    // ps2x_framepace: look at the host clock at least as often as every 32nd check.
+    // ps2x_framepace: a finished picture waits for its time. The host clock is looked at again before that time can have come: a
+    // cycle takes some 4 ns at 400 %, 1 ns at 100 %, and this allows for 100 times as much. In the end it is at least every 32nd check.
     if (g_frameTimer.armed)
-        left = std::min<uint64_t>(left, (32u * kGuestDispatchCycles) >> g_rateShift);
+    {
+        constexpr int64_t kWorstNsPerCycle = 100;
+        const int64_t wait = g_frameTimer.hostNs - static_cast<int64_t>(ps2x_eeprof::nowNs());
+        const uint64_t safe = wait > 0 ? static_cast<uint64_t>(wait / (kWorstNsPerCycle << m_rateShift)) : 0u;
+        left = std::min(left, std::max<uint64_t>(safe, (32u * kGuestDispatchCycles) >> g_rateShift));
+    }
     return static_cast<uint32_t>(left);
 }
 

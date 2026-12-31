@@ -33,6 +33,10 @@ public:
     void Reset() override;
 
     void Submit(const GSPrimitiveBatch &batch) override;
+    // The same as Submit for `primitives` primitives in a row, all drawn with `state`; `vertices` holds vertexCount for each.
+    void SubmitRun(const GSDrawState &state, const GSVertex *vertices, uint32_t vertexCount, uint32_t primitives);
+    // PS2X_GS_RUNS=2: a primitive the old way would have sent now. Compared with those of SubmitRun, not drawn.
+    void ExpectPrimitive(const GSPrimitiveBatch &batch);
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
 
     void BeginTransfer(const GSTransferCommand &command) override;
