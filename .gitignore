@@ -20,6 +20,7 @@
 !/Builds/native/*.cpp
 !/Builds/native/*.manifest
 !/Builds/native/CMakeLists.txt
+!/Builds/native/scratchpad_direct.h
 !/Builds/native/compile_costs.txt
 !/Builds/native/version.txt
 !/Builds/native/hot_functions.txt
