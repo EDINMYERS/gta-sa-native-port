@@ -49,7 +49,7 @@ jobs:
           code=0; ./build/ps2xTest/ps2x_tests > tests.log 2>&1 || code=$?
           tail -n 40 tests.log
           if [ $code != 0 ]; then
-            { echo "exit code $code, $(grep -aE '^(Passed|Failed):' tests.log | tr -d '\r' | paste -sd' ' -)"; grep -aA4 '\[Failed\]' tests.log | grep -aE '^ +- '; tail -n 1 tests.log; } |
+            { echo "exit code $code, $(grep -aE '^(Passed|Failed):' tests.log | tr -d '\r' | paste -sd' ' -)"; grep -aA4 '\[Failed\]' tests.log | grep -aE '^ +- '; grep -aE ' differs: ' tests.log | head -n 2; tail -n 1 tests.log; } |
               tr -d '\r' | head -9 | while IFS= read -r line; do echo "::error::${line:0:400}"; done
             exit 1
           fi
@@ -88,7 +88,7 @@ jobs:
           code=0; ./build/ps2xTest/Release/ps2x_tests.exe > tests.log 2>&1 || code=$?
           tail -n 40 tests.log
           if [ $code != 0 ]; then
-            { echo "exit code $code, $(grep -aE '^(Passed|Failed):' tests.log | tr -d '\r' | paste -sd' ' -)"; grep -aA4 '\[Failed\]' tests.log | grep -aE '^ +- '; tail -n 1 tests.log; } |
+            { echo "exit code $code, $(grep -aE '^(Passed|Failed):' tests.log | tr -d '\r' | paste -sd' ' -)"; grep -aA4 '\[Failed\]' tests.log | grep -aE '^ +- '; grep -aE ' differs: ' tests.log | head -n 2; tail -n 1 tests.log; } |
               tr -d '\r' | head -9 | while IFS= read -r line; do echo "::error::${line:0:400}"; done
             exit 1
           fi
