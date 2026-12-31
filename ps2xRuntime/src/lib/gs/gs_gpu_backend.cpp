@@ -1913,12 +1913,14 @@ struct GSGpuBackend::Impl
                     break; // no room in its texture (scale > 1): written back and made anew below
                 if (rt->rows < rowsNeeded)
                 {
+                    RenderTarget *const grown = rt.get(); // `rt` is a place in the list, which moves when another target leaves it
                     const PageSet newPages = rtPages(fbp, fbw, cls, rowsNeeded);
-                    evictOverlapping(newPages, rt.get(), keep);
+                    evictOverlapping(newPages, grown, keep);
                     uploadCpuDirty();
-                    recordLoad(rt.get(), rt->rows, rowsNeeded);
-                    rt->rows = rowsNeeded;
-                    rt->pages = newPages;
+                    recordLoad(grown, grown->rows, rowsNeeded);
+                    grown->rows = rowsNeeded;
+                    grown->pages = newPages;
+                    return grown;
                 }
                 return rt.get();
             }

@@ -87,9 +87,48 @@ namespace
         expectEqual(pixel(*gpu, 4u), kRed, "after the pause");
         expectEqual(pixel(*gpu, 8u), kGreen, "the next batch");
     }
+
+    // A render target that needs more rows takes the pages of the one behind it, which goes back to memory first and leaves the
+    // list of targets. `another`: a third one stands behind it in that list.
+    void growOverNeighbour(bool another)
+    {
+        constexpr uint32_t kPage = 200u, kNextPage = 201u, kFarPage = 300u; // 64 x 32 pixels each
+        std::vector<uint8_t> vram(kVramSize);
+        auto gpu = GSGpuBackend::Create();
+        if (!gpu)
+        {
+            std::cout << "SKIP no OpenGL 4.5\n";
+            return;
+        }
+        gpu->Initialize(vram.data(), kVramSize);
+        const GSTex0Reg red = solidTexture(*gpu, kGrassBase, kRed), green = solidTexture(*gpu, kGlowBase, kGreen), blue = solidTexture(*gpu, 2048u, kBlue);
+        const auto draw = [&gpu](const GSTex0Reg &tex, uint32_t page, uint32_t y, uint32_t rows)
+        {
+            GSPrimitiveBatch batch = pixelAt(tex, 0u);
+            batch.state.context.frame.fbp = page;
+            batch.state.context.scissor.y1 = static_cast<decltype(batch.state.context.scissor.y1)>(rows - 1u);
+            batch.vertices[0].y = static_cast<float>(y);
+            batch.vertices[1].y = static_cast<float>(y + 1u);
+            gpu->Submit(batch);
+        };
+        const auto read = [&gpu](uint32_t page, uint32_t y) { return gpu->ReadVram(GS_PSM_CT32, page * 32u, 1u, 0u, y); };
+        draw(red, kNextPage, 0u, 32u);
+        draw(green, kPage, 0u, 32u);
+        if (another)
+            draw(blue, kFarPage, 0u, 32u);
+        draw(green, kPage, 40u, 64u);
+        expectEqual(read(kPage, 40u), kGreen, "drawn after it has grown");
+        expectEqual(read(kPage, 0u), kGreen, "drawn before");
+        expectEqual(read(kPage, 32u), kRed, "taken over from the neighbour");
+        if (another)
+            expectEqual(read(kFarPage, 0u), kBlue, "the third target");
+    }
+    void grownTarget() { growOverNeighbour(false); }
+    void grownTargetAndAnother() { growOverNeighbour(true); }
 }
 
 int main(int argc, char **argv)
 {
-    return run(argc, argv, {{"pause_after_culled", pauseAfterCulled}, {"pause_after_visible", pauseAfterVisible}});
+    return run(argc, argv, {{"pause_after_culled", pauseAfterCulled}, {"pause_after_visible", pauseAfterVisible},
+                            {"grown_target", grownTarget}, {"grown_target_and_another", grownTargetAndAnother}});
 }

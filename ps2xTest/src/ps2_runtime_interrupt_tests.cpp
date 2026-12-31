@@ -82,6 +82,10 @@ namespace
     constexpr uint32_t kHostCallPc = 0x00160570u;
     constexpr uint32_t kHostCallReturnPc = 0x00160580u;
     constexpr uint32_t kHostFunctionPc = 0x00160590u;
+    constexpr uint32_t kHeldTimerPc = 0x001605A0u;
+    constexpr uint32_t kHeldTimerNextPc = 0x001605B0u;
+    constexpr uint32_t kHeldTimerEndPc = 0x001605C0u;
+    constexpr uint32_t kHeldTimerHandlerPc = 0x001605D0u;
 
     constexpr uint32_t kTimer2Count = 0x10001000u;
     constexpr uint32_t kTimer2Mode = 0x10001010u;
@@ -123,6 +127,11 @@ namespace
     bool g_hostCallPaused = false;
     bool g_hostCallReturned = false;
     bool g_dueAfterHold = false;
+    uint32_t g_heldTimerIrqs = 0u;       // how often the handler ran
+    uint32_t g_heldTimerDueInside = 0u;  // checks in the short hold that answered "due"
+    uint32_t g_heldTimerIrqsNext = 0u;   // when the thread went on after the short hold
+    uint32_t g_heldTimerChecks = 0u;     // of the hold without end until one answered "due"
+    uint32_t g_heldTimerIrqsEnd = 0u;
 
     void setRegU32(R5900Context &ctx, int reg, uint32_t value)
     {
@@ -431,6 +440,56 @@ namespace
         {
             runtime->requestStop(); // called over and over: give up
         }
+    }
+
+    void startHeldTimer(PS2Runtime *runtime)
+    {
+        PS2Memory &memory = runtime->memory();
+        memory.writeIORegister(kTimer2Count, 0u);
+        memory.writeIORegister(kTimer2Compare, 1u); // 512 cycles of the EE
+        memory.writeIORegister(kTimer2Mode, kTimerModeBusClockDiv256 | kTimerModeCue | kTimerModeCmpe | kTimerModeEquf);
+    }
+
+    void heldTimerHandler(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ++g_heldTimerIrqs;
+        PS2Memory &memory = runtime->memory();
+        memory.writeIORegister(kTimer2Mode, memory.readIORegister(kTimer2Mode) | kTimerModeEquf);
+        ctx->pc = 0u;
+    }
+
+    // The timer comes in the middle of a hold of 400 checks (one hold lasts 512).
+    void heldTimer(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        runtime->eeScheduler().addIrqHandler(false, 11u, kHeldTimerHandlerPc, true, 0u, 0u, 0u);
+        startHeldTimer(runtime);
+        {
+            const ps2x_checkpoint::Hold hold;
+            for (int i = 0; i < 400; ++i)
+                g_heldTimerDueInside += runtime->eeCheckpointDue() ? 1u : 0u;
+        }
+        g_dueAfterHold = runtime->eeCheckpointDue();
+        ctx->pc = kHeldTimerNextPc;
+    }
+
+    // A hold around code that does not end: it runs out.
+    void heldTimerNext(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_heldTimerIrqsNext = g_heldTimerIrqs;
+        startHeldTimer(runtime);
+        {
+            const ps2x_checkpoint::Hold hold;
+            while (g_heldTimerChecks < 10000u && !runtime->eeCheckpointDue())
+                ++g_heldTimerChecks;
+        }
+        ctx->pc = kHeldTimerEndPc;
+    }
+
+    void heldTimerEnd(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_heldTimerIrqsEnd = g_heldTimerIrqs;
+        ctx->pc = 0u;
+        runtime->requestStop();
     }
 
     void hostCallReturned(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
@@ -946,6 +1005,31 @@ void register_ps2_runtime_interrupt_tests()
             t.IsTrue(g_dueAfterHold, "the checkpoint should still be due after the hold");
             t.Equals(g_hostFunctionCalls, 1u, "the function should run once");
             t.IsTrue(g_hostCallReturned, "the caller should go on");
+        });
+
+        // Whatever way the scheduler counts its checks.
+        tc.Run("a timer interrupt due inside a hold comes once, right after it", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kHeldTimerPc, heldTimer);
+            env.runtime.registerFunction(kHeldTimerNextPc, heldTimerNext);
+            env.runtime.registerFunction(kHeldTimerEndPc, heldTimerEnd);
+            env.runtime.registerFunction(kHeldTimerHandlerPc, heldTimerHandler);
+            g_heldTimerIrqs = g_heldTimerDueInside = g_heldTimerIrqsNext = g_heldTimerChecks = g_heldTimerIrqsEnd = 0u;
+            g_dueAfterHold = false;
+
+            EeScheduler &scheduler = env.runtime.eeScheduler();
+            R5900Context mainContext{};
+            mainContext.pc = kHeldTimerPc;
+            scheduler.reset(env.rdram.data(), mainContext);
+            scheduler.run();
+
+            t.Equals(g_heldTimerDueInside, 0u, "no check inside the hold should answer that something is due");
+            t.IsTrue(g_dueAfterHold, "the first check after the hold should");
+            t.Equals(g_heldTimerIrqsNext, 1u, "the handler should have run once before the thread goes on");
+            t.IsTrue(g_heldTimerChecks <= 1024u, "a hold should run out");
+            t.Equals(g_heldTimerIrqsEnd, 2u, "the second interrupt should come once as well, at the end of the hold");
         });
 
         tc.Run("VSync catch-up waits for its gate and follows it when it opens", [](TestCase &t)
