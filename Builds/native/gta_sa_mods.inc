@@ -405,6 +405,16 @@ namespace detail
         return 0;
     }
     inline std::atomic<uint32_t> s_testPad{0}, s_padTaken{0};
+    // The same extras without the PS button (an Xbox controller, a Steam Deck and a Legion Go have none a game can use): D-pad up or down held, then
+    // one more button. Never Cross, Square or Triangle in a vehicle: gas, brake, get out. A short tap on the D-pad stays the game's. The game's thread finds
+    // them (afterPads), the window's thread takes them.
+    enum Combo : int { kComboPhone = 1, kComboShop = 2, kComboView = 4, kComboMods = 8, kComboSleep = 16, kComboLook = 32, kComboBeams = 64, kComboLeft = 128, kComboRight = 256 };
+    inline constexpr int kComboLights = kComboBeams | kComboLeft | kComboRight;
+    inline std::atomic<int> s_combo{0}, s_comboList{0}; // list: 1 D-pad up is held, 2 down, long enough to show what it does
+    struct ComboButton { int direction; uint32_t field; int does; bool onFootOnly; }; // field: its place in the game's CControllerState
+    inline constexpr ComboButton kCombos[] = {
+        {1, 0x20u, kComboMods, true},   {1, 0x1Eu, kComboPhone, true}, {1, 0x08u, kComboShop, false}, {1, 0x22u, kComboView, false},
+        {2, 0x1Cu, kComboSleep, true},  {2, 0x1Eu, kComboLook, true},  {2, 0x22u, kComboBeams, false}, {2, 0x08u, kComboLeft, false}, {2, 0x0Cu, kComboRight, false}};
     inline bool padTest() // tests only: controller 0 is what the pad script presses (PS2X_PAD_LIVE), its PS button the Pause key
     {
         static const bool on = setting("PS2X_GTA_MODS_PADTEST", 0) != 0;
@@ -434,8 +444,8 @@ namespace detail
     inline std::atomic<bool> s_byPad{false};
     inline const char *byPad(const char *controller, const char *keyboard) { return s_byPad.load(std::memory_order_relaxed) ? controller : keyboard; }
     // The PS button alone does nothing, and the D-pad alone is the game's. While the PS button is held and nothing else has been pressed yet, a list shows what
-    // it does; whoever presses only the D-pad is told to hold the PS button as well, three times at most.
-    inline bool padHelp()
+    // it does; whoever taps the D-pad is told once in a while what holding it does, three times at most.
+    inline int padHelp() // 0 nothing, 1 the list of the PS button, 2 and 3 those of D-pad up and down
     {
         static double s_since = -1.0, s_nextHint = 0.0;
         static int s_hints = 3;
@@ -455,17 +465,17 @@ namespace detail
             else if ((fresh & kDirections) != 0 && s_hints > 0 && now >= s_nextHint && s_playing.load(std::memory_order_relaxed) && s_walking.load(std::memory_order_relaxed) &&
                      !s_menuOpen.load(std::memory_order_relaxed))
             {
-                const char *name = padTest() ? nullptr : GetGamepadName(pad); // Windows keeps the button of an Xbox controller to itself
-                const bool xbox = name != nullptr && (std::strstr(name, "Xbox") != nullptr || std::strstr(name, "XInput") != nullptr || std::strstr(name, "X-Box") != nullptr);
                 --s_hints, s_nextHint = now + 15.0;
-                note(xbox ? "Phone: F9, vehicles: F7, sleep: F6, mods: Insert (keyboard)" : "Phone and lists: HOLD the PS button, then press the D-pad", 5.0);
+                note("Phone: HOLD D-pad up, then press Triangle (Y)", 5.0);
             }
         }
         if (!held)
             s_since = -1.0, s_used = false;
         else if (s_since < 0.0)
             s_since = now;
-        return held && !s_used && now - s_since > 0.15 && s_playing.load(std::memory_order_relaxed) && !s_menuOpen.load(std::memory_order_relaxed);
+        if (!s_playing.load(std::memory_order_relaxed) && !s_menuOpen.load(std::memory_order_relaxed))
+            return 0;
+        return held ? (!s_used && now - s_since > 0.15 ? 1 : 0) : s_comboList.load(std::memory_order_relaxed) != 0 ? 1 + s_comboList.load(std::memory_order_relaxed) : 0;
     }
     inline void lookAtPads()
     {
@@ -518,7 +528,7 @@ namespace detail
     // The number plate of the vehicles CJ buys: typed in the list of vehicles, kept beside the settings. The window thread writes it while
     // s_typing is set, the game thread reads it only when it is not.
     inline std::atomic<bool> s_typing{false};
-    inline const char *switchedOff() { return byPad("Switched off in the mod menu (HOLD the PS button + Cross)", "Switched off in the mod menu (Insert)"); }
+    inline const char *switchedOff() { return byPad("Switched off in the mod menu (HOLD D-pad up + Cross)", "Switched off in the mod menu (Insert)"); }
     inline char s_plate[9] = "GROVE 4L";
     inline std::string plateFile()
     {
@@ -681,7 +691,7 @@ namespace detail
     inline void overlay(PS2Runtime &rt, float x, float y, float w, float h)
     {
         lookAtPads();
-        const bool help = padHelp();
+        const int help = padHelp();
         const bool typing = s_typing.load(std::memory_order_acquire);
         if (typing)
             typePlate();
@@ -692,7 +702,7 @@ namespace detail
         keys |= IsKeyPressed(KEY_F7) ? kShop : 0;
         keys |= IsKeyPressed(KEY_F9) ? kPhone : 0;
         keys |= IsKeyPressed(KEY_F10) ? kView : 0;
-        keys |= IsKeyPressed(KEY_INSERT) ? kMods : 0;
+        keys |= IsKeyPressed(KEY_INSERT) && (s_walking.load(std::memory_order_relaxed) || s_menuOpen.load(std::memory_order_relaxed)) ? kMods : 0; // in a vehicle: the radio, as on the PC
         if (s_menuOpen.load(std::memory_order_relaxed))
         {
             keys |= IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W) ? kUp : 0;
@@ -722,6 +732,17 @@ namespace detail
                 keys |= pressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN) ? kMods : 0;
                 lookKey = lookKey || pressed(GAMEPAD_BUTTON_RIGHT_FACE_UP);
             }
+        }
+        const int combo = s_combo.fetch_and(kComboLights, std::memory_order_acquire); // D-pad up or down + a button; the lights: gta_sa_mods2::keys
+        if (combo != 0)
+        {
+            s_byPad.store(true, std::memory_order_relaxed);
+            keys |= (combo & kComboPhone) != 0 ? kPhone : 0;
+            keys |= (combo & kComboShop) != 0 ? kShop : 0;
+            keys |= (combo & kComboSleep) != 0 ? kSleep : 0;
+            keys |= (combo & kComboView) != 0 ? kView : 0;
+            keys |= (combo & kComboMods) != 0 ? kMods : 0;
+            lookKey = lookKey || (combo & kComboLook) != 0;
         }
         if (typing)
             keys = 0;
@@ -795,7 +816,20 @@ namespace detail
                 std::snprintf(t, sizeof(t), "You have $%d   %s = OK", s_money.load(std::memory_order_relaxed), byPad("Cross", "Enter"));
             text(t, left + 8 * unit, top + (count + (kind == 0 ? 3 : 2)) * line + 8 * unit, Color{200, 200, 200, 255});
         }
-        else if (help)
+        else if (help > 1)
+        {
+            static constexpr const char *kLists[2][4][2] = {{{"Cross (A)", "Mods on / off"}, {"Triangle (Y)", "Phone"}, {"L1 (LB)", "Vehicles"}, {"Circle (B)", "First person"}},
+                                                            {{"Square (X)", "Sleep and save"}, {"Triangle (Y)", "Fresh look, snow"}, {"Circle (B)", "High beams"}, {"L1, R1", "Turn signals"}}};
+            const int width = 210 * unit, left = static_cast<int>(x) + 14 * unit, top = static_cast<int>(y) + 40 * unit;
+            DrawRectangle(left, top, width, 7 * line, Color{0, 0, 0, 175});
+            text(help == 2 ? "D-PAD UP HELD, NOW PRESS" : "D-PAD DOWN HELD, NOW PRESS", left + 8 * unit, top + 6 * unit, Color{250, 215, 90, 255});
+            for (int i = 0; i < 4; ++i)
+            {
+                text(kLists[help - 2][i][0], left + 8 * unit, top + (i + 2) * line, WHITE);
+                text(kLists[help - 2][i][1], left + width - 8 * unit - MeasureText(kLists[help - 2][i][1], size), top + (i + 2) * line, Color{140, 220, 140, 255});
+            }
+        }
+        else if (help == 1)
         {
             static constexpr const char *kHelp[][2] = {{"D-pad up", "Phone"}, {"D-pad right", "Vehicles"}, {"D-pad down", "Sleep and save"}, {"D-pad left", "First person"}, {"Cross", "Mods on / off"},
                                                        {"Triangle", "Fresh look, snow"}, {"L1, R1, Square", "Signals, beams"}};
@@ -822,7 +856,7 @@ namespace detail
             std::snprintf(jail, sizeof(jail), "In jail: %d s left", left);
             say = jail;
         }
-        else if (seconds() < s_noteUntil.load(std::memory_order_relaxed))
+        else if (seconds() < s_noteUntil.load(std::memory_order_relaxed) && s_playing.load(std::memory_order_relaxed)) // not over the pause menu
             say = s_note.load(std::memory_order_acquire);
         if (say != nullptr)
             text(say, static_cast<int>(x + w * 0.5f) - MeasureText(say, size) / 2, static_cast<int>(y + h * 0.86f), WHITE);
@@ -2033,6 +2067,77 @@ inline void afterPads(uint8_t *m)
         hide = 0xFu, s_hidden |= held & ~0xFu & ~(1u << 12); // the sticks only as long as the list is open
     if (atTheDoor() > now)
         rawTriangle() = rd<int16_t>(m, kPad + 0x1Eu) != 0, s_hidden |= held & 1u << 15;
+    // D-pad up or down held, then one more button (kCombos). The game gets the D-pad a little later: a short tap when it is let go, a long one
+    // after `wait` (on foot the list of the buttons is on the screen before that). With a combination it gets neither the D-pad nor the button.
+    {
+        static uint32_t s_before = 0;
+        static int s_direction = 0, s_tapLooks = 0, s_tapDirection = 0; // looks: how often the game still has to see a short tap
+        static double s_since = 0.0;
+        static bool s_used = false, s_given = false, s_triangleTaken = false, s_onPad = false; // onPad: a controller holds the D-pad, not the keyboard
+        static int s_looks = 0;
+        uint32_t first = 0; // controller 1
+        for (uint32_t i = 4; i < 20u; ++i)
+            first |= rd<int16_t>(m, kPad + 2u * i) != 0 ? 1u << i : 0u;
+        const uint32_t fresh = first & ~s_before;
+        s_before = first;
+        const bool walking = s_walking.load(std::memory_order_relaxed);
+        const double wait = walking ? 1.0 : 0.5;
+        const bool ps = ((padNow(0) | padNow(1) | padNow(2) | padNow(3)) & kPs) != 0;
+        if (!s_playing.load(std::memory_order_relaxed) || s_menuOpen.load(std::memory_order_relaxed) || ps || rd<uint16_t>(m, kControlsOff) != 0) // also shops and lists of the game
+        {
+            if (s_direction != 0 && (s_used || !s_given))
+                s_hidden |= first & 1u << (7 + s_direction); // a menu or list has just opened: it must not take the held D-pad for a new press
+            s_direction = s_tapLooks = 0;
+        }
+        else if (s_direction == 0 && (fresh & 3u << 8) != 0 && (first & 3u << 8) != 3u << 8)
+        {
+            s_direction = (fresh & 1u << 8) != 0 ? 1 : 2;
+            s_since = now;
+            s_used = s_given = s_onPad = false;
+            s_tapLooks = s_looks = 0;
+        }
+        if (s_direction != 0)
+        {
+            const uint32_t bit = 1u << (7 + s_direction);
+            if ((first & bit) == 0)
+            {
+                if (!s_used && !s_given)
+                    s_tapLooks = 2, s_tapDirection = s_direction;
+                s_direction = 0;
+            }
+            else
+            {
+                // The keyboard has keys for the D-pad, too (radio, orders to the gang): those go to the game as they are. A controller may be seen here
+                // a picture later than in the game's own pad.
+                for (int pad = 0; pad < 4; ++pad)
+                    s_onPad = s_onPad || (padNow(pad) & 1u << (s_direction - 1)) != 0;
+                ++s_looks;
+                for (const ComboButton &c : kCombos)
+                    if (s_onPad && c.direction == s_direction && (fresh & 1u << (c.field / 2u)) != 0 && (walking || !c.onFootOnly))
+                    {
+                        s_combo.fetch_or(c.does, std::memory_order_release);
+                        s_hidden |= 1u << (c.field / 2u);
+                        s_used = true;
+                        s_triangleTaken = s_triangleTaken || c.field == 0x1Eu;
+                    }
+                if (s_used)
+                    s_hidden |= bit;
+                else if (now - s_since >= wait || (!s_onPad && s_looks > 2))
+                    s_given = true;
+                else
+                    hide |= bit;
+            }
+        }
+        if (s_tapLooks > 0)
+        {
+            --s_tapLooks;
+            wr<int16_t>(m, kPad + 14u + 2u * static_cast<uint32_t>(s_tapDirection), 255);
+        }
+        s_triangleTaken = s_triangleTaken && (first & 1u << 15) != 0;
+        if (s_triangleTaken) // it opened the phone: not the door as well
+            rawTriangle() = false;
+        s_comboList.store(s_direction != 0 && s_onPad && !s_used && walking && now - s_since > 0.4 ? s_direction : 0, std::memory_order_relaxed);
+    }
     s_hidden &= held;
     hide |= s_hidden;
     static uint32_t s_logged = 0;

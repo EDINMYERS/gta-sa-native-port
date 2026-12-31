@@ -1,10 +1,12 @@
 # Mods and extras in this port
 
 All of them are written for this port. They were inspired by PC mods shown in videos, but no file and no code of any PC mod is in here: those change the PC program
-and cannot run in this version. Every mod has a key and a button on a PS4 controller (hold the **PS button** and press the button in the table).
-Both are tested, the controller with simulated presses. While you hold the PS button, a small list shows them.
+and cannot run in this version. Most mods have a key, and two buttons on the controller: **hold D-pad up or down, then press the second one**.
+This needs no special button, so it should work with every controller (Xbox: Cross is A, Circle is B, Square is X, Triangle is Y, L1 is LB, R1 is RB). A short tap on the D-pad does what it always did.
+Hold it a little longer on foot and a small list shows the combinations. On a PS4 controller you can also hold the **PS button**: D-pad up phone, right vehicles,
+down sleep, left first person, Cross mod menu, Triangle look, L1 and R1 turn signals, Square high beams. The combinations are tested with a simulated controller only, not with a real one yet.
 
-State: 29 December 2026.
+State: 30 December 2026.
 
 ## In this version
 
@@ -13,7 +15,7 @@ State: 29 December 2026.
 | Mod | What it does | Keyboard | Controller |
 |---|---|---|---|
 | **Rockets bring down houses** | A rocket or a tank shell makes the house it hits disappear, in fire and with a strong shake when "Stronger explosions" is on. [How it works](#rockets-and-houses) | by itself | by itself |
-| **First person in more places** | New: while swimming and diving, in free fall, under the parachute and in planes; also in helicopters and boats | F10 | PS + D-pad left |
+| **First person in more places** | New: while swimming and diving, in free fall, under the parachute and in planes; also in helicopters and boats | F10 | D-pad up + Circle |
 | Weapons on the body | They are hidden in cutscenes now | by itself | by itself |
 | Gas stations | The places are taken from the map of the game now: you fill up beside the pumps. 17 stations; we have filled up at 7 of them | by itself | by itself |
 
@@ -21,34 +23,32 @@ State: 29 December 2026.
 
 | Mod | What it does | Keyboard | Controller |
 |---|---|---|---|
-| **Mod menu** | Switches every mod on or off while you play, or all of them at once for the game as it was | Insert, on foot | PS + Cross |
-| Sleep and save | Eight hours pass, CJ is healthy again, then the save page opens | F6 | PS + D-pad down |
-| Buy vehicles | 14 vehicles, with top speed, acceleration and seats in the list; they appear at a free place near CJ | F7 on foot | PS + D-pad right |
-| Your own number plate | Type up to 8 letters, last row of that list. The vehicles you buy carry it | F7 on foot | type on the keyboard |
-| Work on vehicles | Colour, wheels, nitro, hydraulics, repair | F7 in a vehicle | PS + D-pad right |
-| Park for good | A vehicle stays where you leave it, also after loading. If it burns out, a new one stands there again later | F7 in a vehicle | PS + D-pad right |
-| GTA 4 style handling | Softer springs, more roll, longer braking; off at the start | F7 in the vehicle | PS + D-pad right |
+| **Mod menu** | Switches every mod on or off while you play, or all of them at once for the game as it was | Insert, on foot | D-pad up + Cross |
+| Sleep and save | Eight hours pass, CJ is healthy again, then the save page opens | F6 on foot | D-pad down + Square |
+| Buy vehicles | 14 vehicles, with top speed, engine and seats in the list; they appear at a free place near CJ | F7 on foot | D-pad up + L1 |
+| Your own number plate | Type up to 8 letters, last row of that list. The vehicles you buy carry it | F7 on foot | D-pad up + L1; then D-pad up and down change the letter, right is the next one, Cross is done |
+| Work on vehicles | Colour, wheels, nitro, hydraulics, repair | F7 in a vehicle | D-pad up + L1 |
+| Park for good | A vehicle stays where you leave it, also after loading. If it burns out, a new one stands there again later | F7 in a vehicle | D-pad up + L1 |
+| GTA 4 style handling | Softer springs, more roll, longer braking; off at the start | F7 in the vehicle | D-pad up + L1 |
 | Fuel | Every car and motorcycle has a tank and a gauge beside the radar. Empty means the engine stops. Stand still at a gas station to fill up | by itself | by itself |
-| Fuel can | Fills a third of the tank, $60 | F7 in the vehicle, or F9 | PS + D-pad right / up |
-| Turn signals | Left, right, both together are the hazard lights | `,` and `.` | PS + L1 / R1 |
-| High beams | Stronger headlights | B | PS + Square |
+| Fuel can | Fills a third of the tank, $60 | F7 in the vehicle, or F9 on foot | D-pad up + L1, or up + Triangle |
+| Turn signals | Left, right, both together are the hazard lights | `,` and `.` | D-pad down + L1 / R1 |
+| High beams | Stronger headlights | B | D-pad down + Circle |
 | Helmet | CJ puts on a helmet on a motorcycle and has his own hat back afterwards | by itself | by itself |
-| First person | On foot, at the wheel and on a motorcycle; new places above | F10 | PS + D-pad left |
-| Phone | Meals, body armour, mechanic, taxi home | F9 | PS + D-pad up |
-| Drinks | Next to the meals in your pockets. What you carry of meals and drinks is not saved. | F9 | PS + D-pad up |
-| Pizza job | Five deliveries against the clock | F9 | PS + D-pad up |
-| Bets on street fights | Two people nearby fight; the right bet pays double | F9 | PS + D-pad up |
-| Houses in Grove Street | Go into four houses and out again | Enter at the door | Triangle at the door |
+| First person | On foot, at the wheel and on a motorcycle; new places above | F10 | D-pad up + Circle |
+| Phone | Meals, body armour, mechanic, taxi home | F9 on foot | D-pad up + Triangle |
+| Drinks | Next to the meals in your pockets. What you carry of meals and drinks is not saved. | F9 on foot | D-pad up + Triangle |
+| Pizza job | Five deliveries against the clock | F9 on foot | D-pad up + Triangle |
+| Bets on street fights | Two people nearby fight; the right bet pays double | F9 on foot | D-pad up + Triangle |
+| Houses in Grove Street | Go into four houses and out again | Enter or F at the door | Triangle at the door |
 | Stronger explosions | The camera shakes, the fire burns higher | by itself | by itself |
 | Arrest and jail | A cell with a countdown after an arrest; at the end an officer opens it | by itself | by itself |
 | Livelier streets | People talk, call and fight; stop a robbery for a reward | by itself | by itself |
 | Low health | CJ rests his hands on his hips when he is badly hurt | by itself | by itself |
 | Clouds | In the sky and low over the horizon in every sunny weather, by day and at dusk, in the cities too; the PS2 game shows them in open country only | by itself | by itself |
-| Fresher look and snow | **Off at the start: the game keeps its original colours.** One press: look, second: with snow, third: off | F8 | PS + Triangle |
-| Two players | A second player on a controller | F4 | - |
+| Fresher look and snow | **Off at the start: the game keeps its original colours.** One press: look, second: with snow, third: off | F8 | D-pad down + Triangle, on foot |
+| Two players | A second player on a controller. The D-pad combinations count for player 1 only | F4 | - |
 | FPS counter | The frame rate in the top left corner | F5, or the mod menu | the mod menu |
-
-An Xbox controller has no button for the mods, because Windows keeps its guide button for itself. Use the keys.
 
 ### Rockets and houses
 
@@ -97,7 +97,7 @@ Built, but not confirmed in play yet:
 
 ## Switch mods off
 
-**In the game:** press **Insert** (controller: PS + Cross) while CJ stands on foot. Up and down choose a row, Enter (Cross) switches it, Insert closes the list.
+**In the game:** press **Insert** (controller: D-pad up + Cross) while CJ stands on foot. Up and down choose a row, Enter (Cross) switches it, Insert (Circle) closes the list.
 The first row, **ALL MODS**, switches everything off at once: then the game plays like the PS2 original. The menu itself stays, so you can switch them on again.
 The choice is kept for the next start, in `gta_sa_mods.txt` beside your saves. The menu does not open in a vehicle, during a mission, in a house of somebody else, during a robbery or during the pizza job.
 

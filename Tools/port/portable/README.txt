@@ -94,10 +94,18 @@ A PlayStation 4 controller works, also together with the keyboard. An Xbox contr
 tried one. The buttons are the ones of the PS2 version. PS4: Share is Select, Options is Start. There is no vibration on a
 PS4 controller.
 
-Mods with a PS4 controller (built, but nobody has tried it yet): hold the PS button and press D-pad up for the phone, right
-for vehicles, down for sleeping, left for first person, Triangle for the look, Cross for the mod menu, L1 / R1 for the turn
-signals, Square for the high beams.
-An Xbox controller has no button for the mods, because Windows keeps its guide button for itself. Use the keys above.
+Mods with any controller (tested with a simulated controller only): hold D-pad up or down, then press a second button.
+A short tap on the D-pad stays the game's.
+  D-pad up   + Cross (A)      mod menu, on foot
+  D-pad up   + Triangle (Y)   phone, on foot
+  D-pad up   + L1 (LB)        buy a vehicle, or work on the one you sit in
+  D-pad up   + Circle (B)     first person
+  D-pad down + Square (X)     sleep and save, on foot
+  D-pad down + Triangle (Y)   fresher look, snow, off, on foot
+  D-pad down + Circle (B)     high beams
+  D-pad down + L1, R1         turn signals
+PS4 controller, another way: hold the PS button and press D-pad up for the phone, right for vehicles, down for sleeping,
+left for first person, Triangle for the look, Cross for the mod menu, L1 / R1 for the turn signals, Square for the high beams.
 
 Two players (new, not played yet): F4 switches it on and off. With one controller, that is player 2, and keyboard and mouse
 stay player 1. With two controllers, each player has one.

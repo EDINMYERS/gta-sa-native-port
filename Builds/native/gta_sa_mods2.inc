@@ -4,7 +4,7 @@
 //
 //   FUEL      a tank for every car and motorcycle, a gauge beside the radar. Empty = the engine stops. Stand still at a gas station to
 //             fill up; the nearest two are on the radar below 20 %. A fuel can: phone (F9), or the F7 list in the vehicle.
-//   SIGNALS   , and . = turn signals left and right, both = hazard lights, B = high beams. Controller: hold the PS button, L1 / R1 / Square.
+//   SIGNALS   , and . = turn signals left and right, both = hazard lights, B = high beams. Controller: hold the PS button, L1 / R1 / Square, or hold D-pad down, L1 / R1 / Circle.
 //   HELMET    CJ puts a helmet on when he rides a motorcycle and has his own hat back afterwards.
 //   BOOM      explosions near CJ shake the camera and burn higher.
 //   BETS      phone: two people nearby fight, a bet on one of them pays double.
@@ -393,7 +393,7 @@ namespace detail
         if (t.fuel <= 0.0f && !onMission(m))
         {
             if (!t.stopped)
-                note(byPad("Out of fuel. Fuel can: HOLD the PS button and press D-pad right", "Out of fuel. Fuel can: F7 here, or get out and press F9"), 6.0);
+                note(byPad("Out of fuel. Fuel can: HOLD D-pad up, press L1 (LB)", "Out of fuel. Fuel can: F7 here, or get out and press F9"), 6.0);
             t.stopped = true;
             m[(v + 0x435u) & 0x01FFFFFFu] |= 2u;
             m[(v + 0x430u) & 0x01FFFFFFu] &= static_cast<uint8_t>(~0x10u);
@@ -1244,6 +1244,10 @@ inline void keys()
             k |= padPressed(pad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1) ? kRight : 0;
             k |= padPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT) ? kBeams : 0;
         }
+    const int combo = s_combo.fetch_and(~kComboLights, std::memory_order_acquire); // D-pad down + L1, R1, Circle
+    k |= (combo & kComboLeft) != 0 ? kLeft : 0;
+    k |= (combo & kComboRight) != 0 ? kRight : 0;
+    k |= (combo & kComboBeams) != 0 ? kBeams : 0;
     if (k != 0)
         s_keys2.fetch_or(k, std::memory_order_release);
 }

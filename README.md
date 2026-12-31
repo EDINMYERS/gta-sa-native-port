@@ -18,7 +18,7 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 
 Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** The yellow bars are work that is not in this version yet.
 Not in the picture: controllers. We have played with a PS4 controller, but not for hours yet.
-Known faults and what changed last: [notes of 29 December](Documentation/changes_2026-12-29.md) and [of 28 December](Documentation/changes_2026-12-28.md).
+Known faults and what changed last: [notes of 30 December](Documentation/changes_2026-12-30.md), [of 29 December](Documentation/changes_2026-12-29.md) and [of 28 December](Documentation/changes_2026-12-28.md).
 
 **Did we get something wrong, or does it run differently for you?** [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues): what you did, what you saw, your processor and graphics card. Corrections are welcome; here is [how you can help](#how-you-can-help). Please attach no game files.
 
@@ -75,17 +75,17 @@ Keyboard, mouse and controller work at the same time; you can switch at any mome
 
 **[Open the controls legend](Documentation/controls-legend.md)**, also as a [picture](Documentation/controls-poster.png) and as a [PDF to print](Documentation/controls-poster.pdf).
 
-| Mods | Keyboard | PS4 controller (hold PS) |
+| Mods | Keyboard | Controller: hold the first, press the second |
 |---|---|---|
-| Phone | F9 | D-pad up |
-| Buy a vehicle, or work on the one you sit in | F7 | D-pad right |
-| Sleep and save | F6 | D-pad down |
-| First person | F10 | D-pad left |
-| Turn signals, high beams | `,` `.` and B | L1, R1 and Square |
-| Look and snow (off at the start) | F8 | Triangle |
-| **Mod menu: every mod on or off** | Insert | Cross |
+| Phone, on foot | F9 | D-pad up + Triangle |
+| Buy a vehicle, or work on the one you sit in | F7 | D-pad up + L1 |
+| Sleep and save, on foot | F6 | D-pad down + Square |
+| First person | F10 | D-pad up + Circle |
+| Turn signals, high beams | `,` `.` and B | D-pad down + L1, R1 and Circle |
+| Look and snow (off at the start) | F8 | D-pad down + Triangle, on foot |
+| **Mod menu: every mod on or off**, on foot | Insert | D-pad up + Cross |
 
-The keys are tested. While you hold the PS button, the game lists them. We have tested them with simulated presses, not for long by hand. An Xbox controller has no button for them: Windows keeps its guide button for itself.
+The keys are tested. A short tap on the D-pad still does what the game made it for. Hold it a little longer on foot and the game lists the combinations. They need no special button, so an Xbox controller should do them, too. On a PS4 controller you can hold the PS button as well ([list](MODS.md)). The combinations are tested with a simulated controller only, not with a real one yet.
 The mod menu opens on foot, not during a mission.
 
 ## 5. Mods
@@ -201,7 +201,7 @@ We test on one PC. You do not have to be a programmer; every item here helps.
 
 Work in progress. You can play in the whole map: the game boots, plays the intro, cutscenes and missions, saves and loads. 310 places have been visited in test tours; every
 mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in nearly all places we measured,
-also in the centre of Los Santos in the rain, on the Las Venturas Strip at night and inside CJ's house. The hardest place we know, a pile-up with burning cars on the Strip at night, still falls to about 46 for some seconds. What changed last: [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
+also in the centre of Los Santos in the rain, on the Las Venturas Strip at night and inside CJ's house. The hardest place we know, a pile-up with burning cars on the Strip at night, still falls to about 46 for some seconds. What changed last: [30 December](Documentation/changes_2026-12-30.md), [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
 
 **Known faults in this version**
 

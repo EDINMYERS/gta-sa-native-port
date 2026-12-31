@@ -55,7 +55,22 @@ The game begins with a start screen in the look of San Andreas: **Play, Settings
 
 SteamOS shows its buttons to the game as an Xbox controller, so the game itself needs no setup: A is cross, B is circle, X is square, Y is triangle.
 
-The mods need keys, because an Xbox controller has no button for them. Steam can put keys on the buttons at the back (on the Legion Go S: Y1 and Y2). Start the game, then: Steam button, **Controller settings**, **Edit layout**.
+**Mods: hold the D-pad up or down, then press a button.**
+
+| Hold | Press | What it does |
+|---|---|---|
+| D-pad up | A | Mod menu (on foot) |
+| D-pad up | Y | Phone (on foot) |
+| D-pad up | LB | Buy a vehicle, or work on the one you sit in |
+| D-pad up | B | First person |
+| D-pad down | X | Sleep and save (on foot) |
+| D-pad down | Y | Fresher look, snow, off (on foot) |
+| D-pad down | B | High beams |
+| D-pad down | LB, RB | Turn signals |
+
+Tested on a PC with a simulated controller only, not on a handheld yet.
+
+If you like single buttons better: Steam can put keys on the buttons at the back (on the Legion Go S: Y1 and Y2). Start the game, then: Steam button, **Controller settings**, **Edit layout**.
 Choose a back button in the list, then the key from the picture of a keyboard (these two may be called differently). At the end save the layout with the cog.
 
 | Key | What it does |
@@ -64,13 +79,16 @@ Choose a back button in the list, then the key from the picture of a keyboard (t
 | F7 | Buy a vehicle, or work on the one you sit in |
 | F9 | Phone |
 | F10 | First person |
+| F8 | Fresher look, snow, off |
+| B | High beams |
+| Comma, period | Turn signals left, right |
 | Insert | Mod menu |
 
 In the lists of the mods: D-pad up and down, A chooses, B closes.
 
 ## 5. Too slow, or too small?
 
-In the game: Esc or Start, **Display**, **Advanced**. Begin with 1280 x 720 and Anti Aliasing off. Then try more. Frame Limiter on = 30 fps, off = 60 fps.
+In the game: the Menu button (three lines) or Esc, **Display**, **Advanced**. Begin with 1280 x 720 and Anti Aliasing off. Then try more. Frame Limiter on = 30 fps, off = 60 fps.
 
 ## 6. Tidy up on the PC
 

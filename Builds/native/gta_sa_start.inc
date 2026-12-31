@@ -539,6 +539,9 @@ namespace gta_sa_start
                     };
                     table("on foot", kFoot, std::size(kFoot), 42.0f);
                     table("in a car", kCar, std::size(kCar), std::min(width * 0.5f + 10.0f, 600.0f));
+                    // The mods beside "back": D-pad up or down held, then one more button (kCombos in gta_sa_mods.inc).
+                    say(kPlain, keys ? "Mods: Insert menu (on foot), F9 phone, F7 vehicles, F10 first person" : letters ? "Mods, D-pad up held: A menu, Y phone, LB vehicles, B first person" : "Mods, D-pad up held: Cross menu, Triangle phone, L1 vehicles, Circle first person", 190.0f, 634.0f, 22.0f, grey);
+                    say(kPlain, keys ? "F6 sleep and save, F8 look and snow, B high beams, comma and period turn signals" : letters ? "D-pad down held: X sleep and save, Y look, B high beams, LB, RB turn signals" : "D-pad down held: Square sleep and save, Triangle look, Circle beams, L1, R1 signals", 190.0f, 660.0f, 22.0f, grey);
                 }
                 if (page == kHome)
                     say(kPlain, note, 42.0f, 652.0f, 22.0f, grey);
