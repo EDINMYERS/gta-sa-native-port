@@ -137,7 +137,7 @@ From now on: open `Play GTA San Andreas.cmd`, press **Play**. For an icon on the
 
 **It is too slow, or too small?** In the window before the game: **Settings**. Resolution makes the picture sharper; "Smooth edges" off and "Draw smaller and enlarge" on make it faster.
 
-**The extras.** This version can do a few things the PS2 game could not: **F6** sleep and save, **F7** buy or change a vehicle, **F9** phone, **F10** first person. A rocket or a tank shell brings down a house, but never during a mission.
+**The extras.** This version can do a few things the PS2 game could not: **F6** sleep and save, **F7** buy or change a vehicle, **F9** phone (arrow keys choose, Enter calls, F9 hangs up), **F10** first person. A rocket or a tank shell brings down a house, but never during a mission.
 **Insert** opens the **mod menu** (on foot, not during a mission): every extra on or off, or all of them off for the original game. [The complete list](MODS.md).
 You want to play without them? In the window: **Settings**, take the tick at **Extras on** away. It counts from the next start. (The same as the line `Mods = 0` in the file `Runtime\run_2026-11-28\settings.ini`.) The [list](MODS.md#switch-mods-off) says how to switch off a single one.
 

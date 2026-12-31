@@ -28,6 +28,7 @@
 
 #if defined(GTA_TOUR_SHOTS)
 #include "gta_sa_look.inc"
+#include "runtime/input_manager.h"
 #endif
 
 // The second file of extras, gta_sa_mods2.inc: it uses the helpers below and is called at five places.
@@ -50,6 +51,13 @@ inline bool missionOn(const uint8_t *m);
 inline bool mission(uint8_t *m, gta_sa_mods::detail::State &s, bool onFoot, double now);
 inline void rebuildAll(uint8_t *m);
 inline void tidy(gta_sa_mods::detail::State &s);
+}
+// The third one, gta_sa_phone.inc: the phone on the screen and in CJ's hand, and the call before an order.
+namespace gta_sa_phone
+{
+inline void draw(float x, float y, float w, float h, int keys);
+inline void frame(const uint8_t *m, gta_sa_mods::detail::State &s, int32_t handle, bool ready, bool moving, double now);
+inline void list(const uint8_t *m, gta_sa_mods::detail::State &s, int32_t handle, int keys, double now);
 }
 
 namespace gta_sa_mods
@@ -157,6 +165,14 @@ namespace detail
         float listAt[3] = {}; // where CJ was when a list opened
         bool closing = false; // a list was closed by a scene or the pause menu
         bool mission = false; // one runs: nothing of ours but what cannot be in its way
+        // the phone, gta_sa_phone.inc
+        bool listMission = false, fighters = false; // a mission ran when the list opened; two for a bet are being looked for
+        int callRow = -1; // what is being ordered, -1 = nothing
+        double callUntil = 0;
+        size_t quick = 0; // pieces no order has to wait for
+        int hand = 0; // his own phone: 1 he holds it, 2 he puts it away
+        uint32_t handTask = 0;
+        double handSince = 0, handSeen = 0, handNext = 0;
     };
     // Vehicles left at a place for good. They outlive a loaded game, so they are not part of State.
     struct Parked { int model = 0, first = 0, second = 0; float x = 0, y = 0, z = 0, heading = 0; int32_t handle = 0; };
@@ -415,6 +431,7 @@ namespace detail
     inline constexpr ComboButton kCombos[] = {
         {1, 0x20u, kComboMods, true},   {1, 0x1Eu, kComboPhone, true}, {1, 0x08u, kComboShop, false}, {1, 0x22u, kComboView, false},
         {2, 0x1Cu, kComboSleep, true},  {2, 0x1Eu, kComboLook, true},  {2, 0x22u, kComboBeams, false}, {2, 0x08u, kComboLeft, false}, {2, 0x0Cu, kComboRight, false}};
+    inline bool struck(int key) { return IsKeyPressed(key) || ps2x::input::keyWentDown(key); } // window thread; quick taps in a long picture, too
     inline bool padTest() // tests only: controller 0 is what the pad script presses (PS2X_PAD_LIVE), its PS button the Pause key
     {
         static const bool on = setting("PS2X_GTA_MODS_PADTEST", 0) != 0;
@@ -481,7 +498,7 @@ namespace detail
     {
         PadView &v = pads();
         for (const int key : {KEY_W, KEY_A, KEY_S, KEY_D, KEY_UP, KEY_DOWN, KEY_ENTER, KEY_SPACE, KEY_F6, KEY_F7, KEY_F9, KEY_F10, KEY_INSERT})
-            if (IsKeyPressed(key))
+            if (struck(key))
                 s_byPad.store(false, std::memory_order_relaxed);
         for (int pad = 0; pad < 4; ++pad)
         {
@@ -510,9 +527,9 @@ namespace detail
                                       {"$250 on the green one", 23, 250}, {"$1000 on the red one", 24, 1000}, {"$1000 on the green one", 25, 1000}};
     inline constexpr Offer kWork[] = {{"New colour", 0, 150}, {"New wheels", 1, 820}, {"Nitro", 2, 1000}, {"Hydraulics", 3, 1500}, {"Repair", 4, 500}, {"Park here (it stays)", 5, 0},
                                       {"Fuel can (a third of a tank)", 10, 60}, {"Heavy handling: on / off", 14, 0}};
-    inline constexpr Offer kPhoneList[] = {{"Eat a meal", 0, 0}, {"Order three meals", 1, 30}, {"Order body armour", 2, 200}, {"Mechanic: my last vehicle, here", 3, 250},
-                                           {"Taxi home to Grove Street", 4, 50}, {"Pizza deliveries: start / stop", 5, 0},
-                                           {"Fuel can for my vehicle", 10, 60}, {"Order three drinks", 11, 12}, {"Have a drink", 12, 0}, {"Bet on a street fight", 13, 0}};
+    inline constexpr Offer kPhoneList[] = {{"Eat a meal", 0, 0}, {"3 meals", 1, 30}, {"Body armour", 2, 200}, {"Mechanic", 3, 250}, // brings the last vehicle he bought
+                                           {"Taxi home", 4, 50}, {"Pizza job", 5, 0},
+                                           {"Fuel can", 10, 60}, {"3 drinks", 11, 12}, {"Have a drink", 12, 0}, {"Street bet", 13, 0}};
     inline constexpr Offer kModList[kModCount] = {{"ALL MODS", kModAll, 0}, {"Weapons on the body", kModWeapons, 0}, {"Buy and work on vehicles (F7)", kModShop, 0}, {"Sleep and save (F6)", kModSleep, 0},
                                                   {"Phone, pizza job (F9)", kModPhone, 0}, {"Fuel", kModFuel, 0}, {"Turn signals, high beams", kModSignals, 0}, {"Helmet", kModHelmet, 0},
                                                   {"First person (F10)", kModView, 0}, {"Houses in Grove Street", kModHouses, 0}, {"Bets on street fights", kModBets, 0}, {"Livelier streets", kModPeople, 0},
@@ -649,14 +666,14 @@ namespace detail
         }
         const auto put = [](char c) { if (s_at < 8) s_plate[s_at++] = c; };
         for (int k = KEY_A; k <= KEY_Z; ++k)
-            if (IsKeyPressed(k))
+            if (struck(k))
                 put(static_cast<char>('A' + k - KEY_A));
         for (int k = KEY_ZERO; k <= KEY_NINE; ++k)
-            if (IsKeyPressed(k))
+            if (struck(k))
                 put(static_cast<char>('0' + k - KEY_ZERO));
-        if (IsKeyPressed(KEY_SPACE))
+        if (struck(KEY_SPACE))
             put(' ');
-        bool back = IsKeyPressed(KEY_BACKSPACE), done = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
+        bool back = struck(KEY_BACKSPACE), done = struck(KEY_ENTER) || struck(KEY_KP_ENTER);
         for (int pad = 0; pad < 4; ++pad) // D-pad: up and down change the letter, right = the next one, left = back; X = done
         {
             const auto pressed = [pad](int button) { return padPressed(pad, button); };
@@ -698,21 +715,21 @@ namespace detail
         else
             typingEnded();
         int keys = 0;
-        keys |= IsKeyPressed(KEY_F6) ? kSleep : 0;
-        keys |= IsKeyPressed(KEY_F7) ? kShop : 0;
-        keys |= IsKeyPressed(KEY_F9) ? kPhone : 0;
-        keys |= IsKeyPressed(KEY_F10) ? kView : 0;
-        keys |= IsKeyPressed(KEY_INSERT) && (s_walking.load(std::memory_order_relaxed) || s_menuOpen.load(std::memory_order_relaxed)) ? kMods : 0; // in a vehicle: the radio, as on the PC
+        keys |= struck(KEY_F6) ? kSleep : 0;
+        keys |= struck(KEY_F7) ? kShop : 0;
+        keys |= struck(KEY_F9) ? kPhone : 0;
+        keys |= struck(KEY_F10) ? kView : 0;
+        keys |= struck(KEY_INSERT) && (s_walking.load(std::memory_order_relaxed) || s_menuOpen.load(std::memory_order_relaxed)) ? kMods : 0; // in a vehicle: the radio, as on the PC
         if (s_menuOpen.load(std::memory_order_relaxed))
         {
-            keys |= IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W) ? kUp : 0;
-            keys |= IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S) ? kDown : 0;
-            keys |= IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) ? kEnter : 0;
-            keys |= IsKeyPressed(KEY_BACKSPACE) ? kShop : 0;
+            keys |= struck(KEY_UP) || struck(KEY_W) ? kUp : 0;
+            keys |= struck(KEY_DOWN) || struck(KEY_S) ? kDown : 0;
+            keys |= struck(KEY_ENTER) || struck(KEY_KP_ENTER) ? kEnter : 0;
+            keys |= struck(KEY_BACKSPACE) ? kShop : 0;
         }
         // Controller: hold the PS button (the game has no use for it) and press the D-pad or Triangle. Windows keeps the Guide button of an Xbox one to itself.
         gta_sa_mods2::keys();
-        bool lookKey = IsKeyPressed(KEY_F8);
+        bool lookKey = struck(KEY_F8);
         for (int pad = 0; pad < 4; ++pad)
         {
             const auto pressed = [pad](int button) { return padPressed(pad, button); };
@@ -747,7 +764,7 @@ namespace detail
         if (typing)
             keys = 0;
         static const bool test = setting("PS2X_GTA_MODS_TEST", 0) != 0;
-        keys |= test && IsKeyPressed(KEY_END) ? kTestJail : 0;
+        keys |= test && struck(KEY_END) ? kTestJail : 0;
         if (keys != 0)
         {
             s_keys.fetch_or(keys, std::memory_order_release);
@@ -767,19 +784,21 @@ namespace detail
             s_next(rt, x, y, w, h);
 
         gta_sa_mods2::draw(x, y, w, h);
+        gta_sa_phone::draw(x, y, w, h, keys);
         const int unit = std::max(1, static_cast<int>(h / 450.0f + 0.5f)), line = 13 * unit, size = 10 * unit;
         const auto text = [&](const char *t, int tx, int ty, Color c) {
             DrawText(t, tx + unit, ty + unit, size, Color{0, 0, 0, 210});
             DrawText(t, tx, ty, size, c);
         };
-        if (s_menuOpen.load(std::memory_order_acquire))
+        const bool list = s_menuOpen.load(std::memory_order_acquire), phoneOpen = list && s_menuKind.load(std::memory_order_relaxed) == 2;
+        if (list && !phoneOpen)
         {
             const int kind = s_menuKind.load(std::memory_order_relaxed), row = s_menuRow.load(std::memory_order_relaxed);
             const Offer *offers = offersOf(kind);
             const int count = countOf(kind);
             const int width = 210 * unit, height = (count + (kind == 0 ? 5 : 4)) * line, left = static_cast<int>(x) + 14 * unit, top = static_cast<int>(y) + 40 * unit;
             DrawRectangle(left, top, width, height, Color{0, 0, 0, 175});
-            text(kind == 4 ? "MODS" : kind == 3 ? "WHO WINS?" : kind == 2 ? "PHONE" : kind == 1 ? "WORK ON THIS VEHICLE" : "BUY A VEHICLE", left + 8 * unit, top + 6 * unit, Color{250, 215, 90, 255});
+            text(kind == 4 ? "MODS" : kind == 3 ? "WHO WINS?" : kind == 1 ? "WORK ON THIS VEHICLE" : "BUY A VEHICLE", left + 8 * unit, top + 6 * unit, Color{250, 215, 90, 255});
             char t[64];
             for (int i = 0; i < count; ++i)
             {
@@ -790,10 +809,6 @@ namespace detail
                 text(offers[i].name, left + 8 * unit, ty, dark ? Color{140, 140, 140, 255} : WHITE);
                 if (kind == 4)
                     std::snprintf(t, sizeof(t), "%s", modState(i));
-                else if (kind == 2 && i == 0)
-                    std::snprintf(t, sizeof(t), "you have %d", s_meals.load(std::memory_order_relaxed));
-                else if (kind == 2 && offers[i].model == 12)
-                    std::snprintf(t, sizeof(t), "you have %d", s_drinks.load(std::memory_order_relaxed));
                 else if (kind == 0 && offers[i].model == 1)
                     std::snprintf(t, sizeof(t), "%s%s", s_plate, typing && std::fmod(GetTime(), 0.8) < 0.4 ? "_" : "");
                 else if (offers[i].price == 0)
@@ -816,7 +831,7 @@ namespace detail
                 std::snprintf(t, sizeof(t), "You have $%d   %s = OK", s_money.load(std::memory_order_relaxed), byPad("Cross", "Enter"));
             text(t, left + 8 * unit, top + (count + (kind == 0 ? 3 : 2)) * line + 8 * unit, Color{200, 200, 200, 255});
         }
-        else if (help > 1)
+        else if (help > 1 && !phoneOpen)
         {
             static constexpr const char *kLists[2][4][2] = {{{"Cross (A)", "Mods on / off"}, {"Triangle (Y)", "Phone"}, {"L1 (LB)", "Vehicles"}, {"Circle (B)", "First person"}},
                                                             {{"Square (X)", "Sleep and save"}, {"Triangle (Y)", "Fresh look, snow"}, {"Circle (B)", "High beams"}, {"L1, R1", "Turn signals"}}};
@@ -829,7 +844,7 @@ namespace detail
                 text(kLists[help - 2][i][1], left + width - 8 * unit - MeasureText(kLists[help - 2][i][1], size), top + (i + 2) * line, Color{140, 220, 140, 255});
             }
         }
-        else if (help == 1)
+        else if (help == 1 && !phoneOpen)
         {
             static constexpr const char *kHelp[][2] = {{"D-pad up", "Phone"}, {"D-pad right", "Vehicles"}, {"D-pad down", "Sleep and save"}, {"D-pad left", "First person"}, {"Cross", "Mods on / off"},
                                                        {"Triangle", "Fresh look, snow"}, {"L1, R1, Square", "Signals, beams"}};
@@ -921,6 +936,7 @@ namespace detail
     inline void openShop(const uint8_t *m, State &s, int kind)
     {
         s.busy = true;
+        s.listMission = s.mission;
         position(m, s.listAt);
         s_menuKind.store(kind, std::memory_order_relaxed);
         s_menuRow.store(0, std::memory_order_relaxed);
@@ -1591,13 +1607,14 @@ namespace detail
                 add(s, [ped, more, now = r.i[0]](Code &c) { c.op(0x0223).i32(static_cast<uint32_t>(ped)).shortest(std::min(100, now + more)); });
         });
     }
+    inline bool inMissionToo(int model) { return model == 0 || model == 1 || model == 2 || model == 11 || model == 12; } // food, drinks and armour change nothing in it
     inline void phone(const uint8_t *m, State &s, int32_t ped, const Offer &o)
     {
         float at[3];
         if (!position(m, at))
             return;
         const auto close = [&s] { closeShop(s); };
-        if (s.mission && o.model != 0 && o.model != 1 && o.model != 2 && o.model != 11 && o.model != 12) // food, drinks and armour change nothing in it
+        if (s.mission && !inMissionToo(o.model))
         {
             note("Not during a mission");
             return;
@@ -1815,6 +1832,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     if (moving)
         gta_sa_mouselook::s_firstPerson = s.firstPerson && playing; // off in a scene
     gta_sa_mods2::frame(m, s, playing || still, passed, now);
+    gta_sa_phone::frame(m, s, handle, (playing || still) && onFoot, moving, now);
     if (!playing)
     {
         if (keys != 0 && now >= s.keysUntil)
@@ -1856,6 +1874,8 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
             closeShop(s);
             return;
         }
+        if (kind == 2)
+            return gta_sa_phone::list(m, s, handle, keys, now);
         const int count = countOf(kind);
         if (s_typing.load(std::memory_order_acquire))
             return;
@@ -1875,8 +1895,6 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
                 s_typing.store(true, std::memory_order_release);
             else if (kind == 3)
                 gta_sa_mods2::choose(m, s, o.model, o.price);
-            else if (kind == 2)
-                phone(m, s, handle, o);
             else if (kind == 1)
                 work(m, s, handle, o);
             else
@@ -2162,3 +2180,4 @@ inline void afterPads(uint8_t *m)
 } // namespace gta_sa_mods
 
 #include "gta_sa_mods2.inc"
+#include "gta_sa_phone.inc"

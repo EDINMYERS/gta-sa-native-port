@@ -36,7 +36,7 @@ State: 30 December 2026.
 | High beams | Stronger headlights | B | D-pad down + Circle |
 | Helmet | CJ puts on a helmet on a motorcycle and has his own hat back afterwards | by itself | by itself |
 | First person | On foot, at the wheel and on a motorcycle; new places above | F10 | D-pad up + Circle |
-| Phone | Meals, body armour, mechanic, taxi home | F9 on foot | D-pad up + Triangle |
+| Phone | A mobile phone of 1992 on the screen, CJ holds his own: meals, drinks, body armour, mechanic, taxi home, pizza job, fuel can, street bets ([how](#the-phone)) | F9 on foot | D-pad up + Triangle |
 | Drinks | Next to the meals in your pockets. What you carry of meals and drinks is not saved. | F9 on foot | D-pad up + Triangle |
 | Pizza job | Five deliveries against the clock | F9 on foot | D-pad up + Triangle |
 | Bets on street fights | Two people nearby fight; the right bet pays double | F9 on foot | D-pad up + Triangle |
@@ -116,3 +116,13 @@ $env:PS2X_GTA_MODS_FUEL = '0'
 | `PS2X_GTA_MODS_DESTROY`, `_FUEL`, `_SIGNALS`, `_HELMET`, `_BOOM`, `_BETS`, `_HOUSES`, `_HANDLING` `=0` | the mod of that name (`_DESTROY`: rockets and houses, `_BOOM`: stronger explosions) |
 | `PS2X_GTA_CLOUDS=0` | only the clouds in the cities |
 | `PS2X_GTA_MODS_WEAPONS`, `_PEOPLE`, `_EVENTS`, `_JAIL`, `_SAVE` `=0` | weapons on the body, talks and fights, robberies, the cell, the save page after sleeping |
+
+## The phone
+
+1. Stand on foot and press **F9** (controller: hold D-pad up, then press Triangle). The phone comes up at the bottom right, and CJ takes his own out.
+2. Choose with **Up** and **Down**. Your money is at the bottom of the display.
+3. **Enter** (Cross) calls. The call takes a moment; the order comes and the money goes when it is through.
+4. **F9** (Circle) hangs up. A call that is broken off costs nothing, also when a mission or the pause menu breaks it off.
+
+During a mission only food, drinks and body armour can be ordered. In a mission and in first person CJ keeps his hands down. While somebody speaks the phone moves up, so that the subtitles can be read.
+Not wanted in his hand? Set `PS2X_GTA_PHONE_HAND=0`. No key sound: `PS2X_GTA_PHONE_BEEP=0`.

@@ -64,6 +64,7 @@ On the controller: hold the D-pad up or down, then press the second button. The 
 | Action | PS4 controller | Keyboard |
 |---|---|---|
 | Phone (on foot): food, drinks, armour, mechanic, taxi, pizza job, bets, fuel can | D-pad up + Triangle | F9 |
+| In the phone: choose / call / hang up | D-pad up, down / Cross / Circle | Up, Down / Enter / F9 |
 | Buy a vehicle; in a vehicle: work on it, park it | D-pad up + L1 | F7 |
 | Sleep and save (on foot) | D-pad down + Square | F6 |
 | First-person view, on foot and in vehicles | D-pad up + Circle | F10 |

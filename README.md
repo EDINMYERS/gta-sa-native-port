@@ -18,7 +18,7 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 
 Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** The yellow bars are work that is not in this version yet.
 Not in the picture: controllers. We have played with a PS4 controller, but not for hours yet.
-Known faults and what changed last: [notes of 30 December](Documentation/changes_2026-12-30.md), [of 29 December](Documentation/changes_2026-12-29.md) and [of 28 December](Documentation/changes_2026-12-28.md).
+Known faults and what changed last: [notes of 31 December](Documentation/changes_2026-12-31.md), [of 30 December](Documentation/changes_2026-12-30.md), [of 29 December](Documentation/changes_2026-12-29.md) and [of 28 December](Documentation/changes_2026-12-28.md).
 
 **Did we get something wrong, or does it run differently for you?** [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues): what you did, what you saw, your processor and graphics card. Corrections are welcome; here is [how you can help](#how-you-can-help). Please attach no game files.
 

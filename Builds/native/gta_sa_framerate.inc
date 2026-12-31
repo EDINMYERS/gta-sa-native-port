@@ -256,6 +256,7 @@ namespace detail
 } // namespace gta_sa_framerate
 
 #include "gta_sa_framerate_physics.inc"
+#include "gta_sa_diag_traffic.inc" // PS2X_GTA_DIAG_TRAFFIC=1: what the cars of others do near CJ (only reads)
 
 namespace gta_sa_framerate
 {
@@ -292,6 +293,7 @@ inline void tick(uint8_t *rdram)
 {
     using namespace detail;
     trace(rdram);
+    gta_sa_diag_traffic::tick(rdram);
     if (!s_installed)
         return;
     const bool on = gta_sa_pcmenu::g_frameLimiter.load(std::memory_order_relaxed) == 0 && rdram[kCutscene] == 0u && rdram[kUserPause] == 0u && rdram[kCodePause] == 0u && rd<uint32_t>(rdram, kFrames) > 30u;
@@ -354,6 +356,7 @@ inline void apply(PS2Runtime &runtime)
         ok = runtime.replaceFunction(h.pc, h.wrap) && ok;
     }
     ok = runtime.replaceFunction(kSinceFrame, &sinceFrameWrap) && ok;
+    gta_sa_diag_traffic::apply(runtime);
     ok = installPhysics(runtime) && ok;
     s_installed = ok;
     std::fprintf(stderr, "[gta_sa:framerate] %s, cap %d fps (0 = none)\n", ok ? "on" : "FAILED to hook", s_cap);

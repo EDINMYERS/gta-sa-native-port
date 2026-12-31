@@ -1234,9 +1234,9 @@ inline void keys()
 {
     using namespace detail;
     int k = 0;
-    k |= IsKeyPressed(KEY_COMMA) ? kLeft : 0;
-    k |= IsKeyPressed(KEY_PERIOD) ? kRight : 0;
-    k |= IsKeyPressed(KEY_B) ? kBeams : 0;
+    k |= struck(KEY_COMMA) ? kLeft : 0;
+    k |= struck(KEY_PERIOD) ? kRight : 0;
+    k |= struck(KEY_B) ? kBeams : 0;
     for (int pad = 0; pad < 4 && !s_menuOpen.load(std::memory_order_relaxed); ++pad)
         if (padDown(pad, GAMEPAD_BUTTON_MIDDLE))
         {
