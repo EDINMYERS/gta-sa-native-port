@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -654,8 +655,16 @@ namespace ps2x::input
         return g_mouseLocked.load(std::memory_order_relaxed);
     }
 
+    static std::bitset<512> s_wentDown; // window thread
+
+    bool keyWentDown(int key)
+    {
+        return key > 0 && key < 512 && s_wentDown[static_cast<size_t>(key)];
+    }
+
     void onHostFrame()
     {
+        s_wentDown.reset();
         if (scriptOnly())
             return;
         // Main thread only: GLFW cursor calls are not thread-safe. Input state was just refreshed by EndDrawing().
@@ -789,6 +798,8 @@ namespace ps2x::input
             std::lock_guard<std::mutex> lock(g_typedMutex);
             for (int key = GetKeyPressed(); key != 0; key = GetKeyPressed())
             {
+                if (key > 0 && key < 512)
+                    s_wentDown.set(static_cast<size_t>(key));
                 if (g_pcKeys.load(std::memory_order_relaxed))
                     latchKeyPress(key);
                 char c = 0;

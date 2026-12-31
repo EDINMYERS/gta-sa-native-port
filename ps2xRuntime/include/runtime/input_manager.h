@@ -249,6 +249,10 @@ namespace ps2x::input
     // Thread-safe.
     char popTypedLetter();
 
+    // The key went down since the last host picture, also when it is up again already: a picture that takes long swallows both, and raylib's
+    // IsKeyPressed() then says no. The same picture as IsKeyPressed(). Main (window) thread only.
+    bool keyWentDown(int key);
+
     // Vibration. DualShock 2: small motor on/off, large motor 0..255. Thread-safe; sends only on change.
     // Windows: XInput (left = large/low-frequency motor, right = small/high-frequency). Elsewhere: no-op.
     void setVibration(int port, uint8_t smallMotor, uint8_t largeMotor);
