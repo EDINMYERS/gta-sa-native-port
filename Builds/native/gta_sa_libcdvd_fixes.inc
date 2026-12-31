@@ -475,7 +475,7 @@ namespace gta_sa_movies
     constexpr uint32_t kNewStart = 0x18u, kNewCross = 0x20u, kOldStart = 0x40u, kOldCross = 0x48u;
 
     PS2Runtime::RecompiledFunction s_play = nullptr, s_after = nullptr, s_updatePads = nullptr;
-    bool s_playing = false;
+    bool s_playing = false, s_early = false; // s_early: skip pressed before the clip's first picture
 
     // Runtime branch gta-sa-movies (cheap yields + EeScheduler::setVsyncCatchup) present?
     template <typename S>
@@ -962,6 +962,7 @@ namespace gta_sa_movies
         if (!s_playing)
         {
             s_playing = true;
+            s_early = false;
             const char *catchup = std::getenv("PS2X_GTA_MOVIE_CATCHUP"); // 0: a PC that is too slow plays the movie slower instead
             setCatchup(rt->eeScheduler(), !(catchup != nullptr && catchup[0] == '0'));
 #ifdef GTA_SA_CATCHUP_GATE
@@ -1015,6 +1016,25 @@ namespace gta_sa_movies
         // Start just pressed -> Cross just pressed, which is what the player's skip test reads.
         if (rd16(rdram, kPad0 + kNewStart) != 0 && rd16(rdram, kPad0 + kOldStart) == 0)
         {
+            wr16(rdram, kPad0 + kNewCross, 0xFF);
+            wr16(rdram, kPad0 + kOldCross, 0);
+        }
+        // Skipped before its first picture is on show, a clip never ends: the decoder waits (0x89CF38) until the picture queue is
+        // empty, nothing shows the picture as the main loop was left before it switched the display on (0x89A970), and the main
+        // loop waits for the decoder. A press at the very end of the first clip did that: the second one saw it at once.
+        // Such a press waits for the first picture.
+        const uint32_t p = rd32(rdram, 0x0066D2D4u); // gp + 0x1A64, the player's state
+        if (p == 0u || rd32(rdram, p + 0x800u) == 0u)
+        {
+            if (rd16(rdram, kPad0 + kNewCross) != 0 && rd16(rdram, kPad0 + kOldCross) == 0)
+            {
+                s_early = true;
+                wr16(rdram, kPad0 + kOldCross, 0xFF);
+            }
+        }
+        else if (s_early)
+        {
+            s_early = false;
             wr16(rdram, kPad0 + kNewCross, 0xFF);
             wr16(rdram, kPad0 + kOldCross, 0);
         }

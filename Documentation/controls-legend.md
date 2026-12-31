@@ -59,7 +59,7 @@ On an Xbox controller Cross is A, Circle is B, Square is X, Triangle is Y, L1 / 
 
 ## Extras of this port
 
-On the controller: hold the D-pad up or down, then press the second button. The mod menu, the phone and first person were opened with a real PS4 controller on Windows; the other combinations are tested with a simulated controller only.
+On the controller: hold the D-pad up or down, then press the second button. The mod menu, the phone and first person were opened with a real PS4 controller on Windows; the other combinations, and looking up and down in first person with the right stick, are tested with a simulated controller only.
 
 | Action | PS4 controller | Keyboard |
 |---|---|---|
