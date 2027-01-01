@@ -201,7 +201,7 @@ We test on one PC. You do not have to be a programmer; every item here helps.
 
 Work in progress. You can play in the whole map: the game boots, plays the intro, cutscenes and missions, saves and loads. 310 places have been visited in test tours; every
 mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in nearly all places we measured,
-also in the centre of Los Santos in the rain, on the Las Venturas Strip at night and inside CJ's house. The hardest place we know, a pile-up with burning cars on the Strip at night, runs at 57 to 58 fps on average and falls to about 50 for some seconds. What changed last: [31 December](Documentation/changes_2026-12-31.md), [30 December](Documentation/changes_2026-12-30.md), [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
+also in the centre of Los Santos in the rain, on the Las Venturas Strip at night and inside CJ's house. The hardest place we know, a pile-up with burning cars on the Strip at night, runs at 57 to 58 fps on average and falls to 45 to 53 for some seconds. A trained build on our own PC reaches 58.9 to 59.7 fps on average there ([what that is](Documentation/changes_2026-12-31.md#tried-on-our-own-pc-a-trained-build)). What changed last: [31 December](Documentation/changes_2026-12-31.md), [30 December](Documentation/changes_2026-12-30.md), [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
 
 **Known faults in this version**
 
