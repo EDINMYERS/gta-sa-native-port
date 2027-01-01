@@ -14,9 +14,9 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 
 ## Progress
 
-![Progress: the game 99 %, work list 21 of 23 steps](Documentation/progress.png)
+![Progress: the game 99 %, work list 23 of 23 steps](Documentation/progress.png)
 
-Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** The yellow bars are work that is not in this version yet.
+Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** Green is done; yellow would be work that is not finished yet.
 Not in the picture: controllers. We have played with a PS4 controller, but not for hours yet.
 Known faults and what changed last: [notes of 31 December](Documentation/changes_2026-12-31.md), [of 30 December](Documentation/changes_2026-12-30.md), [of 29 December](Documentation/changes_2026-12-29.md) and [of 28 December](Documentation/changes_2026-12-28.md).
 
@@ -90,9 +90,9 @@ The mod menu opens on foot, not during a mission.
 
 ## 5. Mods
 
-**[The complete list](MODS.md)**: every mod in this version, its key and how to switch it off, the ones that are still coming, and the ones that are not possible.
+**[The complete list](MODS.md)**: every mod in this version, its key and how to switch it off, the ones that are still coming, the ones that are not possible, and [whose work is in here](MODS.md#our-own-work-and-credits).
 
-New: rockets and tank shells bring down houses (never during a mission), and first person also works while swimming, in free fall, under the parachute and in planes, helicopters and boats. The colours are those of the original game;
+New: the phone is a mobile phone of 1992 with its own display and keys, rockets and tank shells bring down houses (never during a mission), and first person also works while swimming, in free fall, under the parachute and in planes, helicopters and boats. The colours are those of the original game;
 the fresher look is off until you press F8.
 
 ## 6. Settings
@@ -201,7 +201,7 @@ We test on one PC. You do not have to be a programmer; every item here helps.
 
 Work in progress. You can play in the whole map: the game boots, plays the intro, cutscenes and missions, saves and loads. 310 places have been visited in test tours; every
 mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in nearly all places we measured,
-also in the centre of Los Santos in the rain, on the Las Venturas Strip at night and inside CJ's house. The hardest place we know, a pile-up with burning cars on the Strip at night, still falls to about 46 for some seconds. What changed last: [30 December](Documentation/changes_2026-12-30.md), [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
+also in the centre of Los Santos in the rain, on the Las Venturas Strip at night and inside CJ's house. The hardest place we know, a pile-up with burning cars on the Strip at night, runs at 57 to 58 fps on average and falls to about 50 for some seconds. What changed last: [31 December](Documentation/changes_2026-12-31.md), [30 December](Documentation/changes_2026-12-30.md), [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
 
 **Known faults in this version**
 

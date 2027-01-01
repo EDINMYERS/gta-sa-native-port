@@ -6,7 +6,7 @@ This needs no special button, so it should work with every controller (Xbox: Cro
 Hold it a little longer on foot and a small list shows the combinations. On a PS4 controller you can also hold the **PS button**: D-pad up phone, right vehicles,
 down sleep, left first person, Cross mod menu, Triangle look, L1 and R1 turn signals, Square high beams. The mod menu, the phone and first person were opened with a real PS4 controller on Windows; the other combinations are tested with a simulated controller only.
 
-State: 30 December 2026.
+State: 31 December 2026.
 
 ## In this version
 
@@ -14,10 +14,11 @@ State: 30 December 2026.
 
 | Mod | What it does | Keyboard | Controller |
 |---|---|---|---|
+| **A phone of 1992** | It was a list before. Now a mobile phone slides up at the bottom right, with a green display, the clock of the game and keys that light up; CJ takes his own phone out. [How to use it](#the-phone) | F9 on foot | D-pad up + Triangle |
 | **Rockets bring down houses** | A rocket or a tank shell makes the house it hits disappear, in fire and with a strong shake when "Stronger explosions" is on. [How it works](#rockets-and-houses) | by itself | by itself |
 | **First person in more places** | New: while swimming and diving, in free fall, under the parachute and in planes; also in helicopters and boats | F10 | D-pad up + Circle |
 | Weapons on the body | They are hidden in cutscenes now | by itself | by itself |
-| Gas stations | The places are taken from the map of the game now: you fill up beside the pumps. 17 stations; we have filled up at 7 of them | by itself | by itself |
+| Gas stations | The places are taken from the map of the game now: you fill up beside the pumps. 17 stations; we have seen the tank fill up at every one of them | by itself | by itself |
 
 ### Everything else
 
@@ -72,6 +73,7 @@ The mods keep out of its way:
 
 ### Repaired
 
+- **31 December:** the start no longer gets stuck when a logo is skipped just as the first one ends. A motorcycle with an empty tank stops, as cars do. Short taps on the keyboard count in the lists of the mods. All of it: [notes of 31 December](Documentation/changes_2026-12-31.md).
 - **27 December:** the weapons on CJ's body and the marks of the mods on the map were written into the saves. Now they stay out. Copies and marks in an older save go away when you load it, and the next save is without them.
 
 ## Waiting
@@ -85,8 +87,9 @@ The mods keep out of its way:
 Built, but not confirmed in play yet:
 
 - houses standing again after an arrest
-- every rule for missions in the list above
-- 10 of the 17 gas stations
+- most of the rules for missions in the list above (confirmed: an open bet is paid back)
+- the key sound of the phone, the phone moving up for subtitles, and an arrest with the phone in CJ's hand
+- looking up and down in first person with a real controller: tested with a simulated one only
 
 ## Not possible
 
@@ -94,6 +97,21 @@ Built, but not confirmed in play yet:
 |---|---|
 | Real car models, GTA V textures and trees, new car sounds | Files of other people in the PC's formats; they may not be passed on |
 | Falls and deforming cars of GTA 4 | They need another physics engine |
+
+## Our own work, and credits
+
+**Our own:** the code of every mod in the tables above, and the design of the phone: its case, display, keys and letters are drawn by the program. No picture or sound files were added.
+The vehicles, the people and the phone in CJ's hand are the game's own; they come from your disc.
+
+**Work of others in this port:**
+
+| What | From | What it does here |
+|---|---|---|
+| SilentPatch Lite, for the PS2 disc 3.00 | DanielSantos, kesterstudios | 15 small changes that repair faults of the original game: sharper number plates, Pay 'n' Spray cleans the car only behind closed doors, muzzle flash also with the last bullet, help texts beside big messages, the weapon icon, ammunition of melee weapons from cheats, the counter of parked vehicles ([list](Documentation/silentpatch_lite_patches.md)) |
+| Widescreen 16:9, for PCSX2 | PeterDelta, DanielSantos, ThirteenAG, kesterstudios | The wide picture. We made it possible to switch it on and off in the game ([how](Documentation/widescreen-hud_2026-12-15.md)) |
+| batinium/gta-sa-ps2-recompiled, issue 36 | batinium | The idea for the guard against a freeze after the mission "Big Smoke"; the code is ours |
+
+Is your work in here and not named? [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues), and we put it right.
 
 ## Switch mods off
 
