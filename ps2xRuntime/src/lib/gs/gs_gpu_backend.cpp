@@ -60,6 +60,7 @@ std::atomic<int> g_ps2xGsScale{[]() {
 }()};
 // The largest drawing resolution this graphics card can take (its texture size and memory); 12 until the renderer has started.
 std::atomic<int> g_ps2xGsMaxScale{12};
+std::atomic<uint32_t> g_ps2xShownPictures{0u}; // pictures handed to Present so far: the window takes each one, also between two VBlanks
 // A picture drawn wider or higher than this size (width << 16 | height) is shrunk to it on the graphics card, every drawn
 // pixel counted: anti-aliasing, and an even picture where the size drawn is no multiple of the size shown. 0 (default) =
 // frames keep the drawn size. PS2X_GS_OUTPUT=<width>x<height> sets the start value.
@@ -3225,6 +3226,7 @@ struct GSGpuBackend::Impl
                 shownIndex = static_cast<int>(i);
                 shownSeq = f.seq;
                 hasCapture = true;
+                g_ps2xShownPictures.fetch_add(1u, std::memory_order_release);
             }
         }
     }

@@ -661,6 +661,8 @@ namespace
     }
 }
 
+extern std::atomic<uint32_t> g_ps2xShownPictures; // gs_gpu_backend.cpp
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
@@ -675,6 +677,10 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
 
     const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
+    // A game that makes more than 60 pictures a second finishes some between two VBlanks: the tick alone showed 60 of them at most.
+    static uint32_t s_lastPicture = 0u, s_newPictures = 0u;
+    const uint32_t picture = g_ps2xShownPictures.load(std::memory_order_acquire);
+    s_newPictures += picture != s_lastPicture ? 1u : 0u;
     // PS2X_PERF_LOG=1 prints guest vblanks/s against host frames/s every 5 s, so a
     // scripted run's log shows where the game drops below full speed. The same line counts
     // all-black frames latched for display (a black flash a player reports is one of these)
@@ -704,10 +710,11 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                 double trailMs = 0.0, trailMaxMs = 0.0;
                 ps2vif1async::takePictureTrail(trailMs, trailMaxMs);
                 std::fprintf(stderr,
-                             "[perf] vsync=%llu guest_vps=%.1f host_fps=%.1f black_frames=%u last_black(tick=%llu dispfbp=0x%x srcfbp=0x%x) audio_rate=%.0f audio_underruns=+%llu audio_dropped_frames=+%llu picture_behind_ms=%.0f max=%.0f\n",
+                             "[perf] vsync=%llu guest_vps=%.1f host_fps=%.1f new_pictures=%.1f black_frames=%u last_black(tick=%llu dispfbp=0x%x srcfbp=0x%x) audio_rate=%.0f audio_underruns=+%llu audio_dropped_frames=+%llu picture_behind_ms=%.0f max=%.0f\n",
                              static_cast<unsigned long long>(currentTick),
                              static_cast<double>(currentTick - s_lastTick) / elapsed,
                              static_cast<double>(s_hostFrames) / elapsed,
+                             static_cast<double>(s_newPictures) / elapsed,
                              s_blackFrames,
                              static_cast<unsigned long long>(s_lastBlackTick),
                              s_lastBlackDisplayFbp,
@@ -719,6 +726,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                 s_lastReport = now;
                 s_lastTick = currentTick;
                 s_hostFrames = 0u;
+                s_newPictures = 0u;
                 s_blackFrames = 0u;
                 s_lastUnderruns = underruns;
                 s_lastAudioDrops = audioDrops;
@@ -726,7 +734,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             }
         }
     }
-    const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+    const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick || picture != s_lastPicture;
+    s_lastPicture = picture;
     if (needsLatch)
     {
         rt->gs().latchHostPresentationFrame();
