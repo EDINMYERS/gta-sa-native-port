@@ -88,7 +88,7 @@ In the lists of the mods: D-pad up and down, A chooses, B closes.
 
 ## 5. Too slow, or too small?
 
-In the game: the Menu button (three lines) or Esc, **Display**, **Advanced**. Begin with 1280 x 720 and Anti Aliasing off. Then try more. Frame Limiter on = 30 fps, off = 60 fps.
+In the game: the Menu button (three lines) or Esc, **Display**, **Advanced**. Begin with 1280 x 720 and Anti Aliasing off. Then try more. Frame Rate: 30, 60, or more (up to 144; the busy streets of the game need a fast PC for that).
 
 ## 6. Tidy up on the PC
 

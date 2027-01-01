@@ -7,7 +7,8 @@
 // unformatted, and no game code moves on from that page by itself. Widescreen moves there, as on PC. Not there: Draw
 // Distance and Visual FX Quality, which the PS2 game has no settings for.
 //   Legend          the game's own map-legend toggle: action 0x1C, FEM+0x4E, GXT MAP_LEG. No host code.
-//   Frame Limiter   ON = the game's 30 fps; OFF = the 60 FPS mode (byte 0x66804C, gta_sa_pcinput.inc).
+//   Frame Rate      30 = the PS2 game's own limit; 60 = the 60 FPS mode (byte 0x66804C, gta_sa_pcinput.inc); above it up to that many,
+//                   on foot and in vehicles (gta_sa_framerate.inc). The window shows at most what the screen can.
 //   Mip Mapping     GPU renderer mipmaps (runtime g_ps2xGpuMipmap, gs_gpu_backend.cpp).
 //   Fullscreen      borderless fullscreen, same as F11 (runtime g_ps2xFullscreen, ps2_runtime.cpp).
 //   FPS Counter     the frame rate as a small number in the top left corner, same as F5 (gta_sa_fps.inc).
@@ -87,8 +88,15 @@ namespace gta_sa_pcmenu
     using gta_sa_frontend::setKey;
     using gta_sa_frontend::wr32;
 
-    // Read by gta_sa_pcinput.inc every frame: 1 = 30 fps (the game's own limit), 0 = the 60 FPS mode.
+    // Read by gta_sa_pcinput.inc every frame: 1 = 30 fps (the game's own limit), 0 = 60 or more.
     std::atomic<int> g_frameLimiter{[]() { const char *e = std::getenv("PS2X_GTA_60FPS"); return e && e[0] == '1' ? 0 : 1; }()};
+    // The rates to choose from, and the one that gta_sa_framerate.inc takes: 0 = as many as the PC can, -1 = not chosen yet.
+    struct FrameRate { const char *text; int fps; };
+    constexpr FrameRate kFrameRates[] = {{"30", 30}, {"60", 60}, {"120", 120}, {"144", 144}, {"No limit", 0}};
+    constexpr int kFrameRateCount = static_cast<int>(sizeof(kFrameRates) / sizeof(kFrameRates[0]));
+    int s_frameRate = 1 - g_frameLimiter.load(std::memory_order_relaxed); // index in kFrameRates
+    bool s_capGiven = std::getenv("PS2X_GTA_FPS_CAP") != nullptr;          // by a test: kept until the player changes something
+    std::atomic<int> g_fpsCap{-1};
     // 1 = the frame rate in the corner of the picture (gta_sa_fps.inc; F5).
     std::atomic<int> g_showFps{[]() { const char *e = std::getenv("PS2X_GTA_SHOW_FPS"); return e && e[0] == '0' ? 0 : 1; }()};
 
@@ -105,7 +113,7 @@ namespace gta_sa_pcmenu
     // The first kRowCount have a row on the advanced page; the others are only kept in the settings file.
     enum Opt : int
     {
-        kFrameLimiter = 0, kMipMapping, kFullscreen, kAntiAlias, kUpscale,
+        kFrameRate = 0, kMipMapping, kFullscreen, kAntiAlias, kUpscale,
 #if GTA_HAVE_GS_SCALE
         kResolution,
 #endif
@@ -214,7 +222,7 @@ namespace gta_sa_pcmenu
     // min..max: the values a row steps through (0..1 = off / on).
     struct OptDef { const char *key, *label, *ini, *env; int min = 0, max = 1; };
     constexpr OptDef kOpts[kOptCount] = {
-        {"PCX_FRM", "Frame Limiter", "FrameLimiter", "PS2X_GTA_60FPS"},
+        {"PCX_FRM", "Frame Rate", "FrameRate", "PS2X_GTA_60FPS", 0, kFrameRateCount - 1},
         {"PCX_MIP", "Mip Mapping", "MipMapping", "PS2X_GS_GPU_MIPMAP"},
         {"PCX_FSC", "Fullscreen", "Fullscreen", "PS2X_FULLSCREEN"},
 #if GTA_HAVE_GS_SCALE
@@ -273,7 +281,7 @@ namespace gta_sa_pcmenu
     {
         switch (o)
         {
-        case kFrameLimiter: return g_frameLimiter.load(std::memory_order_relaxed) != 0;
+        case kFrameRate: return s_frameRate;
         case kMipMapping: return g_ps2xGpuMipmap.load(std::memory_order_relaxed) != 0;
         case kFullscreen: return g_ps2xFullscreen.load(std::memory_order_relaxed) != 0;
 #if GTA_HAVE_GS_SCALE
@@ -296,7 +304,12 @@ namespace gta_sa_pcmenu
         v = std::clamp(v, kOpts[o].min, kOpts[o].max);
         switch (o)
         {
-        case kFrameLimiter: g_frameLimiter.store(v, std::memory_order_relaxed); break;
+        case kFrameRate:
+            s_frameRate = v;
+            g_frameLimiter.store(v == 0 ? 1 : 0, std::memory_order_relaxed);
+            if (!s_capGiven && v > 0)
+                g_fpsCap.store(kFrameRates[v].fps, std::memory_order_relaxed);
+            break;
         case kMipMapping: g_ps2xGpuMipmap.store(v, std::memory_order_relaxed); break;
         case kFullscreen: g_ps2xFullscreen.store(v, std::memory_order_relaxed); break;
 #if GTA_HAVE_GS_SCALE
@@ -325,7 +338,7 @@ namespace gta_sa_pcmenu
     // The advanced page, top to bottom, in the PC version's order.
     enum : int { kRowWidescreen = -1, kRowBack = -2 };
     constexpr int kAdvancedRows[] = {
-        kFrameLimiter, kRowWidescreen, kMipMapping, kAntiAlias, kUpscale,
+        kFrameRate, kRowWidescreen, kMipMapping, kAntiAlias, kUpscale,
 #if GTA_HAVE_GS_SCALE
         kResolution,
 #endif
@@ -337,7 +350,8 @@ namespace gta_sa_pcmenu
 
     // Our labels and the values other than the game's own ON / OFF, in guest memory the game never touches (the
     // callback-stack area, as in gta_sa_hints.inc): kRowCount option labels, then these.
-    enum Text : uint32_t { kTextAdvanced = kRowCount, kTextBack, kTextFsr, kTextFxaa, kTextX2, kTextX4, kTextX8, kTextX16, kTextFirstRes,
+    enum Text : uint32_t { kTextAdvanced = kRowCount, kTextBack, kTextFsr, kTextFxaa, kTextX2, kTextX4, kTextX8, kTextX16, kTextFirstRate,
+        kTextFirstRes = kTextFirstRate + kFrameRateCount,
 #if GTA_HAVE_GS_SCALE
         kTextCount = kTextFirstRes + kResolutionCount
 #else
@@ -349,6 +363,8 @@ namespace gta_sa_pcmenu
     {
         if (i < kRowCount)
             return kOpts[i].label;
+        if (i >= kTextFirstRate && i < kTextFirstRes)
+            return kFrameRates[i - kTextFirstRate].text;
 #if GTA_HAVE_GS_SCALE
         if (i >= kTextFirstRes)
             return kResolutions[i - kTextFirstRes].text;
@@ -378,6 +394,8 @@ namespace gta_sa_pcmenu
     {
         if (o == kUpscale && optValue(o) != 0)
             return textAddr(kTextFsr);
+        if (o == kFrameRate)
+            return textAddr(kTextFirstRate + static_cast<uint32_t>(s_frameRate));
 #if GTA_HAVE_GS_SCALE
         if (o == kResolution)
             return textAddr(kTextFirstRes + static_cast<uint32_t>(s_resolution));
@@ -458,7 +476,10 @@ namespace gta_sa_pcmenu
                     continue;
                 }
 #endif
-                out << kOpts[o].ini << '=' << v << '\n';
+                if (o == kFrameRate) // as a number, 0 = no limit; the second line is the one of versions before 2027
+                    out << kOpts[o].ini << '=' << kFrameRates[v].fps << "\nFrameLimiter=" << (v == 0 ? 1 : 0) << '\n';
+                else
+                    out << kOpts[o].ini << '=' << v << '\n';
             }
             for (size_t i = 0; i < kFemCount; ++i)
                 out << kFemFields[i].ini << '=' << s.fem[i] << '\n';
@@ -483,7 +504,7 @@ namespace gta_sa_pcmenu
     // fields after the game's own init: on the first menu frame or, when the game starts without a menu (no save to
     // load), on the first gameplay frame (gta_sa_pcinput.inc).
     template <typename Fn>
-    void forEachSetting(Fn &&fn) // fn(name, value); Resolution (width x height): its place in the list, or left out
+    void forEachSetting(Fn &&fn) // fn(name, value); Resolution (width x height) and FrameRate: their place in the list, or left out
     {
         std::ifstream in(settingsPath());
         for (std::string line; in && std::getline(in, line);)
@@ -494,6 +515,13 @@ namespace gta_sa_pcmenu
             const std::string name = line.substr(0, eq);
             char *rest = nullptr;
             long value = std::strtol(line.c_str() + eq + 1, &rest, 10);
+            if (name == kOpts[kFrameRate].ini)
+            {
+                const auto *r = std::find_if(std::begin(kFrameRates), std::end(kFrameRates), [&](const FrameRate &e) { return e.fps == value; });
+                if (r == std::end(kFrameRates))
+                    continue;
+                value = static_cast<long>(r - std::begin(kFrameRates));
+            }
 #if GTA_HAVE_GS_SCALE
             if (name == kOpts[kResolution].ini)
             {
@@ -517,9 +545,10 @@ namespace gta_sa_pcmenu
         forEachSetting([&](const std::string &name, long v) {
             for (int o = 0; o < kOptCount; ++o)
             {
-                if (name != kOpts[o].ini)
+                const bool before2027 = o == kFrameRate && name == "FrameLimiter" && s_fileOpt[o] < 0; // 1 = 30, 0 = 60
+                if (name != kOpts[o].ini && !before2027)
                     continue;
-                s_fileOpt[o] = static_cast<int>(std::clamp<long>(v, kOpts[o].min, kOpts[o].max));
+                s_fileOpt[o] = before2027 ? (v != 0 ? 0 : 1) : static_cast<int>(std::clamp<long>(v, kOpts[o].min, kOpts[o].max));
                 if (std::getenv(kOpts[o].env) != nullptr)
                     continue;
                 setOpt(o, s_fileOpt[o]);
@@ -532,7 +561,7 @@ namespace gta_sa_pcmenu
         for (int o = 0; o < kOptCount; ++o)
             s_loadedOpt[o] = optValue(o);
         std::cout << "[gta_sa:pcmenu] settings " << (restored ? "loaded" : "not found, defaults") << " ("
-                  << settingsPath().string() << "): frame limiter=" << s_loadedOpt[kFrameLimiter] << " mipmaps="
+                  << settingsPath().string() << "): frame rate=" << kFrameRates[s_loadedOpt[kFrameRate]].text << " mipmaps="
                   << s_loadedOpt[kMipMapping] << " fullscreen=" << s_loadedOpt[kFullscreen] << " anti-aliasing="
                   << s_loadedOpt[kAntiAlias] << " upscaling=" << s_loadedOpt[kUpscale]
 #if GTA_HAVE_GS_SCALE
@@ -836,6 +865,8 @@ namespace gta_sa_pcmenu
         while (o == kAntiAlias && !levelFits(value)) // off always fits
             value = value == last ? first : value + (down ? -1 : 1);
 #endif
+        if (o == kFrameRate)
+            s_capGiven = false;
         setOpt(o, value);
 #if GTA_HAVE_GS_SCALE
         if (o == kResolution)

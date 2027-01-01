@@ -1,7 +1,7 @@
 // GTA San Andreas (SLUS_209.46) at frame rates that are not a divisor of 59.94 or lie above it.
 //
-//   PS2X_GTA_FPS_CAP=<n>     with the Frame Limiter off the game makes up to n frames a second (0 = as many as the PC can);
-//                            unset = 60, off = nothing here is on: 60 with the VBlanks, and what the game counts per frame
+//   PS2X_GTA_FPS_CAP=<n>     with a Frame Rate above 30 (gta_sa_pcmenu.inc) the game makes up to n frames a second (0 = as many as the PC can),
+//                            whatever the menu says until the player changes it there; unset = the menu's, off = nothing here is on: 60 with the VBlanks, and what the game counts per frame
 //                            (walking, engines, jumps ...) runs up to twice as fast as at its own 30.
 //   PS2X_GTA_STEP_MS=<ms>    test only, with the above: every frame is that much game time, however long it takes.
 //   PS2X_GTA_WHOLE_MS=0      the time step is not made a whole number of ms (see wholeMs).
@@ -19,7 +19,7 @@
 // The idea to run the game itself at the higher rate with a lower floor and an even step is that of the SA fork of PS2Recomp
 // (batinium/gta-sa-ps2-recompiled, docs/SA_PATCHES.md, GPL-3.0); this is written from its description, no code was copied.
 //
-// Addresses found in our own ELF (v3.00). gp = 0x66B870. The Display menu's Frame Limiter ON keeps the game's 30.
+// Addresses found in our own ELF (v3.00). gp = 0x66B870. The Display menu's Frame Rate 30 keeps the game's own way.
 
 #include "runtime/ee_checkpoint_hold.h"
 #include "runtime/ee_frame_pace.h"
@@ -296,8 +296,15 @@ inline void tick(uint8_t *rdram)
     gta_sa_diag_traffic::tick(rdram);
     if (!s_installed)
         return;
+    bool newCap = false;
+    if (const int cap = gta_sa_pcmenu::g_fpsCap.load(std::memory_order_relaxed); cap >= 0 && cap != s_cap)
+    {
+        s_cap = cap;
+        s_period = cap > 0 ? 1'000'000'000 / cap : 0;
+        newCap = true;
+    }
     const bool on = gta_sa_pcmenu::g_frameLimiter.load(std::memory_order_relaxed) == 0 && rdram[kCutscene] == 0u && rdram[kUserPause] == 0u && rdram[kCodePause] == 0u && rd<uint32_t>(rdram, kFrames) > 30u;
-    if (on != s_on)
+    if (on != s_on || newCap)
     {
         s_on = on;
         s_nextFlip = 0;

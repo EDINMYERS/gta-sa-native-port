@@ -18,7 +18,7 @@ A native Windows version of **Grand Theft Auto: San Andreas** for the PlayStatio
 
 Our own numbers, measured on our test PC. **100 % means that everything we test in that area passes, not that it has no faults.** Green is done; yellow would be work that is not finished yet.
 Not in the picture: controllers. We have played with a PS4 controller, but not for hours yet.
-Known faults and what changed last: [notes of 31 December](Documentation/changes_2026-12-31.md), [of 30 December](Documentation/changes_2026-12-30.md), [of 29 December](Documentation/changes_2026-12-29.md) and [of 28 December](Documentation/changes_2026-12-28.md).
+Known faults and what changed last: [notes of 1 January](Documentation/changes_2027-01-01.md), [of 31 December](Documentation/changes_2026-12-31.md), [of 30 December](Documentation/changes_2026-12-30.md), [of 29 December](Documentation/changes_2026-12-29.md) and [of 28 December](Documentation/changes_2026-12-28.md).
 
 **Did we get something wrong, or does it run differently for you?** [Tell us](https://github.com/EDINMYERS/gta-sa-native-port/issues): what you did, what you saw, your processor and graphics card. Corrections are welcome; here is [how you can help](#how-you-can-help). Please attach no game files.
 
@@ -55,7 +55,7 @@ Never done anything like this? The [guide](GUIDE.md) explains every click and wh
 
 You closed the window, or the PC was switched off? Open `Play GTA San Andreas.cmd` again and press **Go on**. It goes on where it stopped.
 
-The same window has **Settings** (resolution, 60 fps, mods on or off), **Controls** (the picture of all keys), **My saves** and **Help**. Once your disc has been read it shows the
+The same window has **Settings** (resolution, frame rate, mods on or off), **Controls** (the picture of all keys), **My saves** and **Help**. Once your disc has been read it shows the
 loading screens and the letters of the game. They come from your own disc; there is nothing of the game in this download.
 
 No window appears? Hold Shift, right-click the empty space in the folder, choose "Open in Terminal" or "Open PowerShell window here", and enter
@@ -105,10 +105,10 @@ In the window before the game: **Settings**. In the game: Esc, **Display**, then
 | Upscaling | FSR 1: draws smaller and enlarges it, for slow graphics cards |
 | Anti Aliasing | FXAA, or X2 to X16 (the higher, the slower) |
 | Widescreen | 16:9 picture |
-| Frame Limiter | On: 30 fps, as on the PS2. Off: 60 fps |
+| Frame Rate | 30 (as on the PS2), 60, up to 120, up to 144, or No limit. Above 60 is for fast PCs with a screen of more than 60 Hz. Menus and cutscenes stay at 60 at most |
 | FPS Counter | The frame rate in the top left corner (also F5) |
 
-**It is too slow?** Try in this order: Anti Aliasing to FXAA or off, a lower resolution with Upscaling on, then Frame Limiter on.
+**It is too slow?** Try in this order: Anti Aliasing to FXAA or off, a lower resolution with Upscaling on, then a lower Frame Rate (60, then 30).
 
 **Play without the mods?** Open `Play GTA San Andreas.cmd`, press **Settings** and take the tick at **Extras on** away. It counts from the next start. (The same as the line `Mods = 0` in `Runtime\run_2026-11-28\settings.ini`.) [MODS.md](MODS.md#switch-mods-off) says how to switch off a single one.
 
@@ -201,7 +201,7 @@ We test on one PC. You do not have to be a programmer; every item here helps.
 
 Work in progress. You can play in the whole map: the game boots, plays the intro, cutscenes and missions, saves and loads. 310 places have been visited in test tours; every
 mission has been started, most have not been played to the end yet. On a Ryzen 7 3700X with an RX 6900 XT at 1920 x 1080: 60 fps in nearly all places we measured,
-also in the centre of Los Santos in the rain, on the Las Venturas Strip at night and inside CJ's house. The hardest place we know, a pile-up with burning cars on the Strip at night, runs at 57 to 58 fps on average and falls to 45 to 53 for some seconds. A trained build on our own PC reaches 58.9 to 59.7 fps on average there ([what that is](Documentation/changes_2026-12-31.md#tried-on-our-own-pc-a-trained-build)). What changed last: [31 December](Documentation/changes_2026-12-31.md), [30 December](Documentation/changes_2026-12-30.md), [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
+also in the centre of Los Santos in the rain, on the Las Venturas Strip at night and inside CJ's house. The hardest place we know, a pile-up with burning cars on the Strip at night, runs at 57 to 58 fps on average and falls to 45 to 53 for some seconds. A trained build on our own PC reaches 58.9 to 59.7 fps on average there ([what that is](Documentation/changes_2026-12-31.md#tried-on-our-own-pc-a-trained-build)). What changed last: [1 January](Documentation/changes_2027-01-01.md), [31 December](Documentation/changes_2026-12-31.md), [30 December](Documentation/changes_2026-12-30.md), [29 December](Documentation/changes_2026-12-29.md), [28 December](Documentation/changes_2026-12-28.md), [26 December](Documentation/changes_2026-12-26.md).
 
 **Known faults in this version**
 

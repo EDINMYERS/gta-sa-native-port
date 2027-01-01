@@ -1,7 +1,7 @@
 # Display and Advanced page check (12-23). The pause menu opens on Map; RIGHT/LEFT only cycle inside a row of tabs (game brief
 # map stats / controller audio gallery display), so Display is one RIGHT (Stats) and one DOWN.
 # Display rows: 0 Brightness 1 Subtitles 2 Radar Mode 3 HUD Mode 4 Legend 5 Advanced.
-# Advanced rows: 0 Frame Limiter 1 Widescreen 2 Mip Mapping 3 Anti Aliasing 4 Upscaling 5 Resolution 6 Fullscreen 7 Back.
+# Advanced rows: 0 Frame Rate 1 Widescreen 2 Mip Mapping 3 Anti Aliasing 4 Upscaling 5 Resolution 6 Fullscreen 7 Back.
 # Steps through every Resolution (4:3 sizes, then 16:9 sizes; the picture and Widescreen follow), then changes the size of the
 # window outside fullscreen, and ends in fullscreen at 1920 x 1080.
 # Use with -ShotEvery 1 -Seconds 130. The settings stay in the settings file next to the save folder of the test.

@@ -435,11 +435,11 @@ namespace detail
         static const int s_force = []() { const char *e = std::getenv("PS2X_GTA_WIDESCREEN"); return e && *e ? (e[0] == '0' ? 0 : 1) : -1; }();
         if (s_force >= 0)
             rdram[kMenuWidescreen] = static_cast<uint8_t>(s_force);
-        // Frame Limiter OFF (Display menu, gta_sa_pcmenu.inc; PS2X_GTA_60FPS=1 starts with it off): the PCSX2 "60 FPS"
+        // Frame Rate above 30 (Display menu, gta_sa_pcmenu.inc; PS2X_GTA_60FPS=1 starts with 60): the PCSX2 "60 FPS"
         // patch (someother1ne). The VSync handler (0x34D728) lets a game frame through every N vblanks, N = the byte at
         // 0x66804C (gp-0x3824): 2 caps the game at 30 fps, 1 at 60.
         // Like the pnach, only the stock value 2 is changed, every frame (the game rewrites it), cutscenes included.
-        // Frame Limiter ON again: a 1 written here goes back to 2 (only our own write is undone).
+        // Frame Rate 30 again: a 1 written here goes back to 2 (only our own write is undone).
         // Cutscenes run by time, not by frames: the opening scenes last the same at 30 and at 60 (12-24).
         static bool s_fps60Set = false;
         if (gta_sa_pcmenu::g_frameLimiter.load(std::memory_order_relaxed) == 0)
@@ -573,6 +573,7 @@ inline void apply(PS2Runtime &runtime)
         gta_sa_framerate::apply(runtime);
         gta_sa_hints::apply(runtime);
         gta_sa_cheats::apply(runtime);
+        gta_sa_mods::apply(runtime);
         gta_sa_mouselook::apply(runtime);
         gta_sa_clouds::apply(runtime);
         if (const char *e = std::getenv("PS2X_GTA_WIDESCREEN_SCOPE"); e == nullptr || *e != '0')

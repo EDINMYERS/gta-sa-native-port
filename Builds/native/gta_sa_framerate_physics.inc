@@ -75,7 +75,7 @@ namespace detail
         kWalk = 1u << 0, kSwim = 1u << 1, kEngine = 1u << 2, kJump = 1u << 3, kBoat = 1u << 4, kSpin = 1u << 5, kDamper = 1u << 6,
         kStill = 1u << 7, kRoll = 1u << 8, kBurnout = 1u << 9, kReverse = 1u << 10, kAimWalk = 1u << 11, kSky = 1u << 12, kIdleCam = 1u << 13,
         kFly = 1u << 14, kLanding = 1u << 15, kHud = 1u << 16, kEngineSound = 1u << 17, kDoors = 1u << 18, kScripts = 1u << 19, kRotor = 1u << 20,
-        kStillOld = 1u << 21, kHorn = 1u << 22,
+        kStillOld = 1u << 21, kHorn = 1u << 22, kTraffic = 1u << 23,
     };
     constexpr struct
     {
@@ -84,7 +84,7 @@ namespace detail
     } kFixes[] = {{"walk", kWalk}, {"swim", kSwim}, {"engine", kEngine}, {"jump", kJump}, {"boat", kBoat}, {"spin", kSpin}, {"damper", kDamper},
                   {"still", kStill}, {"roll", kRoll}, {"burnout", kBurnout}, {"reverse", kReverse}, {"aimwalk", kAimWalk}, {"sky", kSky}, {"idlecam", kIdleCam},
                   {"fly", kFly}, {"landing", kLanding}, {"hud", kHud}, {"enginesound", kEngineSound}, {"doors", kDoors}, {"scripts", kScripts}, {"rotor", kRotor},
-                  {"horn", kHorn},
+                  {"horn", kHorn}, {"traffic", kTraffic},
                   {"stillold", kStill | kStillOld}};
     uint32_t s_fixes = ~static_cast<uint32_t>(kStillOld);
     bool fixOn(Fix fix) { return s_short && (s_fixes & fix) != 0u; }
@@ -204,6 +204,27 @@ namespace detail
             finishCall(ctx, getRegU32(ctx, 31), 0u); // no caller uses a result
         else
             s_waitingHorn(rdram, ctx, rt);
+    }
+
+    // ---- New cars on the road: while there are fewer than 30, the generator (0x1C0510) tries to add one twice a frame (0x1C0630, 0x1C0638).
+    // Two tries per PS2 frame; the filling of the streets after a black screen (0x1C0600) stays as it is.
+    GuestFn s_newCar = nullptr;
+    void newCarWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const uint32_t back = getRegU32(ctx, 31);
+        static float s_tries = 0.0f;
+        if (fixOn(kTraffic) && (back == 0x001C0638u || back == 0x001C0640u))
+        {
+            if (back == 0x001C0638u)
+                s_tries = std::min(s_tries + 2.0f * s_share, 2.0f);
+            if (s_tries < 0.999f)
+            {
+                finishCall(ctx, back, 0u); // the generator uses no result
+                return;
+            }
+            s_tries -= 1.0f;
+        }
+        s_newCar(rdram, ctx, rt);
     }
 
     void vehicleControl(GuestFn original, bool bike, uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
@@ -901,7 +922,7 @@ namespace detail
             {kFlashing[2], &s_flashing[2], &flashingWrap<2>}, {kFlashing[3], &s_flashing[3], &flashingWrap<3>}, {kFlashing[4], &s_flashing[4], &flashingWrap<4>},
             {kFlashing[5], &s_flashing[5], &flashingWrap<5>}, {0x00570B20u, &s_engineSound[0], &engineSoundWrap<0>},
             {0x00570E80u, &s_engineSound[1], &engineSoundWrap<1>}, {0x001F7830u, &s_collect, &collectWrap}, {0x001F8360u, &s_variable, &variableWrap},
-            {0x00157050u, &s_waitingHorn, &waitingHornWrap}};
+            {0x00157050u, &s_waitingHorn, &waitingHornWrap}, {0x001C0690u, &s_newCar, &newCarWrap}};
         bool ok = true;
         for (const auto &h : hooks)
         {

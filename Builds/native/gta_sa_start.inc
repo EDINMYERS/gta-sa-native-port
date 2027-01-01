@@ -628,7 +628,10 @@ namespace gta_sa_start
         }; };
         const auto onOff = [](int o, int on) { return [o, on] { return std::string(menu::optValue(o) == on ? "on" : "off"); }; };
         std::vector<Row> rows;
-        rows.push_back({"60 fps", onOff(menu::kFrameLimiter, 0), turn(menu::kFrameLimiter)});
+        rows.push_back({"frame rate", [] {
+            std::string text = menu::kFrameRates[menu::optValue(menu::kFrameRate)].text;
+            std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return text; }, turn(menu::kFrameRate)});
 #if GTA_HAVE_GS_SCALE
         rows.push_back({"resolution", [] { return std::string(menu::kResolutions[menu::optValue(menu::kResolution)].text); }, turn(menu::kResolution)});
         rows.push_back({"smooth edges", [] {

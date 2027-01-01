@@ -88,6 +88,7 @@ namespace detail
     constexpr uint32_t kTimeMs = 0x0066C19Cu, kUserPause = 0x0066C1BCu, kHour = 0x0066BF2Cu, kMinute = 0x0066BF30u;
     constexpr uint32_t kPedWeapons = 0x5E0u, kPedActiveSlot = 0x758u, kPedFlags = 0x4A4u, kDucking = 0x04000000u;
     constexpr uint32_t kCondition = 0xC5u, kArea = 0x2Fu; // of a script (0x307920 writes it), of an entity (0 = outside)
+    constexpr uint32_t kPedPool = 0x0066C098u, kPedSize = 0x810u;
     constexpr uint32_t kObjectPool = 0x0066C0A4u, kObjectSize = 0x19Cu, kAttachedTo = 0xFCu, kBrightness = 0x12Cu, kObjectType = 0x138u;
 
     inline int setting(const char *name, int normal)
@@ -278,6 +279,51 @@ namespace detail
             return 0;
         const uint32_t first = rd<uint32_t>(m, pool), flags = rd<uint32_t>(m, pool + 4u), object = first + index * kObjectSize;
         return validPtr(flags) && rd<uint8_t>(m, flags + index) == (handle & 0xFF) && validPtr(object) ? object : 0u;
+    }
+    // The person of a handle is there and on foot. Who sits in a vehicle is never asked to talk, to phone or to fight.
+    inline bool walks(const uint8_t *m, int32_t handle)
+    {
+        const uint32_t pool = rd<uint32_t>(m, kPedPool), index = static_cast<uint32_t>(handle) >> 8;
+        if (handle <= 0 || !validPtr(pool) || index >= rd<uint32_t>(m, pool + 8u))
+            return false;
+        const uint32_t ped = rd<uint32_t>(m, pool) + index * kPedSize, flags = rd<uint32_t>(m, pool + 4u);
+        return validPtr(flags) && rd<uint8_t>(m, flags + index) == (handle & 0xFF) && validPtr(ped) && (rd<uint8_t>(m, ped + kPedFlags + 1u) & 1u) == 0;
+    }
+    // Two different ones on foot among those that the game found; the others are its own again.
+    inline std::pair<int32_t, int32_t> twoWalkers(const uint8_t *m, State &s, const Results &r)
+    {
+        int32_t found[2] = {0, 0};
+        int n = 0;
+        for (int i = 0; i < 3; ++i)
+        {
+            const int32_t one = r.i[i];
+            if (n < 2 && walks(m, one) && (n == 0 || one != found[0]))
+                found[n++] = one;
+            else if (one > 0 && (n == 0 || one != found[0]) && (n < 2 || one != found[1]))
+                add(s, [one](Code &c) { c.op(0x01C2).i32(static_cast<uint32_t>(one)); });
+        }
+        if (n == 1)
+            add(s, [one = found[0]](Code &c) { c.op(0x01C2).i32(static_cast<uint32_t>(one)); });
+        return n == 2 ? std::make_pair(found[0], found[1]) : std::make_pair(0, 0);
+    }
+    // A script lets a person go (0x30B470, from 01C2): a driver's car then gets a new way from where it stands (0x1E0A50). One that
+    // drives along the lanes without physics keeps the time of its old stretch, so it stood up to 20 m further on at once, often on
+    // top of another car. Whom a piece of ours lets go drives on as before: with the mark for that (+0x4B0, bit 4) the game only counts him out.
+    inline PS2Runtime::RecompiledFunction s_letGo = nullptr;
+    inline void letGoWrap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const uint32_t ped = getRegU32(ctx, 4), script = getRegU32(ctx, 18);
+        if (getRegU32(ctx, 31) != 0x00319148u || !validPtr(ped) || !validPtr(script) || std::memcmp(rdram + script + kName, "mods", 5) != 0 ||
+            (rd<uint8_t>(rdram, ped + kPedFlags + 1u) & 1u) == 0)
+        {
+            s_letGo(rdram, ctx, rt);
+            return;
+        }
+        const ps2x_checkpoint::Hold hold; // the mark is for this call only
+        const uint8_t before = rd<uint8_t>(rdram, ped + 0x4B0u);
+        wr<uint8_t>(rdram, ped + 0x4B0u, static_cast<uint8_t>(before | 0x10u));
+        s_letGo(rdram, ctx, rt);
+        wr<uint8_t>(rdram, ped + 0x4B0u, static_cast<uint8_t>((rd<uint8_t>(rdram, ped + 0x4B0u) & ~0x10u) | (before & 0x10u)));
     }
     // 0 = saved games are written and loaded as before 2026-12-27, for tests.
     inline bool cleanSaves()
@@ -1313,11 +1359,15 @@ namespace detail
         add(s, [px, py, z](Code &c) {
             c.op(0x073F).f(px).f(py).f(z).f(14.0f).i8(1).i8(0).i8(0).local(0);
             c.op(0x073F).f(px).f(py).f(z).f(14.0f).i8(1).i8(0).i8(0).local(1);
-        }, [&s](const Results &r) {
-            const int32_t one = r.i[0], two = r.i[1];
-            if (one <= 0)
+        }, [&s, m](const Results &r) {
+            const int32_t first = r.i[0], second = r.i[1];
+            if (first <= 0)
                 return;
-            bool known = false;
+            int32_t one = walks(m, first) ? first : 0, two = walks(m, second) ? second : 0;
+            if (one == 0)
+                std::swap(one, two);
+            bool known = one == 0; // nobody on foot: nothing to do
+
             for (const int32_t h : s.met)
                 known = known || h == one || (two > 0 && h == two);
             const bool fight = !known && two > 0 && two != one && dice(s, 7) == 0;
@@ -1329,8 +1379,9 @@ namespace detail
                     s.met[s.metAt++ % 12u] = two;
             }
             if (logging())
-                std::fprintf(stderr, "[mods] people: %d %d %s\n", one, two, fight ? "fight" : talk ? "talk" : call ? "call" : "walk on");
-            add(s, [one, two, talk, call, fight](Code &c) {
+                std::fprintf(stderr, "[mods] people: %d %d %s, %d in vehicles\n", first, second, fight ? "fight" : talk ? "talk" : call ? "call" : "walk on",
+                             (first != one && first != two) + (second > 0 && second != one && second != two));
+            add(s, [one, two, first, second, talk, call, fight](Code &c) {
                 const uint32_t a = static_cast<uint32_t>(one), b = static_cast<uint32_t>(two);
                 if (talk)
                 {
@@ -1344,9 +1395,9 @@ namespace detail
                 }
                 else if (call)
                     c.op(0x0729).i32(a).i8(1);
-                c.op(0x01C2).i32(a); // the game's own again; it goes on with what it was told
-                if (two > 0)
-                    c.op(0x01C2).i32(b);
+                c.op(0x01C2).i32(static_cast<uint32_t>(first)); // the game's own again; it goes on with what it was told
+                if (second > 0)
+                    c.op(0x01C2).i32(static_cast<uint32_t>(second));
             });
         });
     }
@@ -1433,18 +1484,18 @@ namespace detail
         s.thief = s.victim = s.blip = 0;
         note(say, 4.0);
     }
-    inline void robbery(State &s, const float (&at)[3])
+    inline void robbery(const uint8_t *m, State &s, const float (&at)[3])
     {
         const float x = at[0], y = at[1], z = at[2];
         add(s, [x, y, z](Code &c) {
             c.op(0x073F).f(x).f(y).f(z).f(28.0f).i8(1).i8(0).i8(0).local(0);
             c.op(0x073F).f(x).f(y).f(z).f(28.0f).i8(1).i8(0).i8(0).local(1);
-        }, [&s](const Results &r) {
-            const int32_t one = r.i[0], two = r.i[1];
-            if (one <= 0 || two <= 0 || one == two)
+            c.op(0x073F).f(x).f(y).f(z).f(28.0f).i8(1).i8(0).i8(0).local(2);
+        }, [&s, m](const Results &r) {
+            const auto found = twoWalkers(m, s, r);
+            const int32_t one = found.first, two = found.second;
+            if (one == 0)
             {
-                if (one > 0)
-                    add(s, [one](Code &c) { c.op(0x01C2).i32(static_cast<uint32_t>(one)); });
                 s.nextEvent = seconds() + 15.0;
                 return;
             }
@@ -2038,7 +2089,7 @@ inline void tick(uint8_t *m, bool onFoot, bool inVehicle)
     {
         static const int every = setting("PS2X_GTA_MODS_EVENTS", 180); // seconds between two robberies
         if (s.nextEvent != 0 && every > 0)
-            robbery(s, at);
+            robbery(m, s, at);
         s.nextEvent = now + (every > 0 ? every * (0.6 + 0.01 * dice(s, 80)) : 1e9);
     }
 #else
@@ -2178,6 +2229,16 @@ inline void afterPads(uint8_t *m)
             wr<int16_t>(m, kPad + 2u * i, 0), wr<int16_t>(m, kPad + kPadSize + 2u * i, 0);
 #else
     (void)m;
+#endif
+}
+inline void apply(PS2Runtime &runtime)
+{
+#if defined(GTA_TOUR_SHOTS)
+    detail::s_letGo = runtime.hasFunction(0x0030B470u) ? runtime.lookupFunction(0x0030B470u) : nullptr;
+    if (detail::s_letGo == nullptr || !runtime.replaceFunction(0x0030B470u, &detail::letGoWrap))
+        std::fprintf(stderr, "[mods] FAILED to hook the letting go of people (0x30B470)\n");
+#else
+    (void)runtime;
 #endif
 }
 } // namespace gta_sa_mods

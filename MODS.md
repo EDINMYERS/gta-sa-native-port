@@ -73,6 +73,7 @@ The mods keep out of its way:
 
 ### Repaired
 
+- **1 January:** cars no longer jump onto other cars. "Livelier streets" had also taken drivers for its talks and calls; now it leaves everybody in a vehicle alone, and so do robberies and bets.
 - **31 December:** the start no longer gets stuck when a logo is skipped just as the first one ends. A motorcycle with an empty tank stops, as cars do. Short taps on the keyboard count in the lists of the mods. All of it: [notes of 31 December](Documentation/changes_2026-12-31.md).
 - **27 December:** the weapons on CJ's body and the marks of the mods on the map were written into the saves. Now they stay out. Copies and marks in an older save go away when you load it, and the next save is without them.
 

@@ -507,6 +507,7 @@ function Select-Disc {
 }
 
 # ---- the settings: the file the game itself writes, and settings.ini next to the files of the disc for the mods
+$frameRates = '30', '60', '120', '144', '0' # as in gta_sa_pcmenu.inc (kFrameRates); 0 = no limit
 $resolutions = '640x480', '800x600', '1024x768', '1280x960', '1600x1200', '1280x720', '1366x768', '1600x900', '1920x1080', '2560x1440', '3840x2160'
 $portSettings = if ($env:PS2X_MC0_DIR) { Join-Path (Split-Path -Parent $env:PS2X_MC0_DIR) 'gta_sa_port_settings.ini' }
     else { Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'GTA San Andreas User Files\gta_sa_port_settings.ini' }
@@ -536,7 +537,7 @@ function Show-Settings {
     $v = Read-Ini $portSettings
     $resolution = if ($v.Resolution -in $resolutions) { $v.Resolution } else { '640x480' }
     $ui.SetResolution.SelectedIndex = [Array]::IndexOf($resolutions, $resolution)
-    $ui.SetFps.SelectedIndex = if ($v.FrameLimiter -eq '0') { 1 } else { 0 }
+    $ui.SetFps.SelectedIndex = if ($v.FrameRate -in $frameRates) { [Array]::IndexOf($frameRates, $v.FrameRate) } elseif ($v.FrameLimiter -eq '0') { 1 } else { 0 }
     $ui.SetAa.SelectedIndex = [Math]::Max(0, [Math]::Min(5, [int]('0' + ($v.AntiAliasing -replace '\D'))))
     $ui.SetFull.IsChecked = $v.Fullscreen -eq '1'
     $ui.SetUps.IsChecked = $v.Upscaling -eq '1'
@@ -624,7 +625,7 @@ for ($i = 0; $i -lt $help.Count; $i += 2) {
 }
 
 foreach ($r in $resolutions) { [void]$ui.SetResolution.Items.Add(($r -replace 'x', ' x ') + $(if ($r -eq '640x480') { '  (as on the PS2)' })) }
-foreach ($t in '30 frames a second (as on the PS2)', '60 frames a second') { [void]$ui.SetFps.Items.Add($t) }
+foreach ($t in '30 frames a second (as on the PS2)', '60 frames a second', 'Up to 120 (fast PC)', 'Up to 144 (fast PC)', 'No limit (fast PC)') { [void]$ui.SetFps.Items.Add($t) }
 foreach ($t in 'Off', 'FXAA (fast)', 'X2', 'X4', 'X8', 'X16 (slowest)') { [void]$ui.SetAa.Items.Add($t) }
 
 # Said only before the game has run here once.
@@ -668,7 +669,7 @@ $ui.SetResolution.Add_SelectionChanged({
     $r = $resolutions[$ui.SetResolution.SelectedIndex]; $w, $h = $r -split 'x'
     Save-Setting ([ordered]@{ Resolution = $r; Widescreen = [int]([int]$w * 10 -gt [int]$h * 15) }) # as the menu of the game does
 })
-$ui.SetFps.Add_SelectionChanged({ Save-Setting @{ FrameLimiter = 1 - $ui.SetFps.SelectedIndex } })
+$ui.SetFps.Add_SelectionChanged({ Save-Setting @{ FrameRate = $frameRates[$ui.SetFps.SelectedIndex]; FrameLimiter = [int]($ui.SetFps.SelectedIndex -eq 0) } })
 $ui.SetAa.Add_SelectionChanged({ Save-Setting @{ AntiAliasing = $ui.SetAa.SelectedIndex } })
 $ui.SetFull.Add_Click({ Save-Setting @{ Fullscreen = [int][bool]$ui.SetFull.IsChecked } })
 $ui.SetUps.Add_Click({ Save-Setting @{ Upscaling = [int][bool]$ui.SetUps.IsChecked } })

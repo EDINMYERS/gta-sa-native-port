@@ -63,8 +63,8 @@ F3 and F11 are remembered.
 
 30 OR 60 FPS
 ------------
-The game starts with 30 fps, as on the PS2. For 60 fps: Esc, Display, Advanced, Frame Limiter off. It is remembered.
-Too slow? In the same place: Anti Aliasing to FXAA or off, a lower resolution with Upscaling on, then Frame Limiter on.
+The game starts with 30 fps, as on the PS2. For 60 fps or more: Esc, Display, Advanced, Frame Rate. It is remembered.
+Too slow? In the same place: Anti Aliasing to FXAA or off, a lower resolution with Upscaling on, then a lower Frame Rate.
 
 
 MODS

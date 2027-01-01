@@ -640,12 +640,12 @@ namespace detail
         add(s, [px, py, z](Code &c) {
             c.op(0x073F).f(px).f(py).f(z).f(35.0f).i8(1).i8(0).i8(0).local(0);
             c.op(0x073F).f(px).f(py).f(z).f(35.0f).i8(1).i8(0).i8(0).local(1);
-        }, [&s, &x](const Results &r) {
-            const int32_t a = r.i[0], b = r.i[1];
-            if (a <= 0 || b <= 0 || a == b)
+            c.op(0x073F).f(px).f(py).f(z).f(35.0f).i8(1).i8(0).i8(0).local(2);
+        }, [&s, &x, m](const Results &r) {
+            const auto found = twoWalkers(m, s, r);
+            const int32_t a = found.first, b = found.second;
+            if (a == 0)
             {
-                if (a > 0)
-                    add(s, [a](Code &c) { c.op(0x01C2).i32(static_cast<uint32_t>(a)); });
                 note("Nobody around here wants to fight");
                 return;
             }
