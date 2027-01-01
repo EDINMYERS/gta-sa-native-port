@@ -31,7 +31,7 @@ State: 31 December 2026.
 | Work on vehicles | Colour, wheels, nitro, hydraulics, repair | F7 in a vehicle | D-pad up + L1 |
 | Park for good | A vehicle stays where you leave it, also after loading. If it burns out, a new one stands there again later | F7 in a vehicle | D-pad up + L1 |
 | GTA 4 style handling | Softer springs, more roll, longer braking; off at the start | F7 in the vehicle | D-pad up + L1 |
-| Fuel | Every car and motorcycle has a tank and a gauge beside the radar. Empty means the engine stops. Stand still at a gas station to fill up | by itself | by itself |
+| Fuel | Every car and motorcycle has a tank and a gauge beside the radar. Empty means the engine stops. Stand still at a gas station to fill up. How full a tank is, is not saved: after loading a game every vehicle starts with 40 to 100 %, also a parked one | by itself | by itself |
 | Fuel can | Fills a third of the tank, $60 | F7 in the vehicle, or F9 on foot | D-pad up + L1, or up + Triangle |
 | Turn signals | Left, right, both together are the hazard lights | `,` and `.` | D-pad down + L1 / R1 |
 | High beams | Stronger headlights | B | D-pad down + Circle |
